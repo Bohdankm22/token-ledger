@@ -89,16 +89,16 @@ All 15 automated tests — including a **500-concurrent hold+settle chaos storm*
   ✓ test_http_api_full_lifecycle_and_demo_chaos_scenarios
 ```
 
-Measured locally with `services/ledger/benchmarks/bench_ingestion.py` (500 full `place_hold + ingest_usage` lifecycles = **1,000 serialized ACID double-entry transactions** at concurrency 25):
+Measured with `services/ledger/benchmarks/bench_ingestion.py` (500 full `place_hold + ingest_usage` lifecycles = **1,000 serialized ACID double-entry transactions** against a single contended org at concurrency 25):
 
-| Metric | Embedded SQLite WAL (Single-Node Dev) |
-|---|---|
-| Workload | 500 hold + settle lifecycles (1,000 ACID ledger tx) |
-| Throughput | **136.6 lifecycles/s** (**273.2 ledger tx/s**) |
-| End-to-End Hold+Settle Latency (p50 / p95 / p99) | **180.9 ms / 191.4 ms / 199.5 ms** |
-| Post-Run 3-Way Reconciliation | **`CLEAN` (`invariant_ok=True`, `diffs=0`)** |
+| Metric | Embedded SQLite WAL (Apple Silicon) | PostgreSQL 16 (`fsync=on`, 2-vCPU GH CI) |
+|---|---|---|
+| Workload | 500 hold + settle lifecycles (1,000 ACID tx) | 500 hold + settle lifecycles (1,000 ACID tx) |
+| Throughput (single hot org) | **136.6 lifecycles/s** (**273.2 tx/s**) | **46.5 lifecycles/s** (**93.0 tx/s**) |
+| End-to-End Latency (p50 / p95 / p99) | **180.9 ms / 191.4 ms / 199.5 ms** | **513.6 ms / 655.4 ms / 893.3 ms** |
+| Post-Run 3-Way Reconciliation | **`CLEAN` (`invariant_ok=True`, `diffs=0`)** | **`CLEAN` (`invariant_ok=True`, `diffs=0`)** |
 
-*(PostgreSQL 16 benchmark also executes automatically on every commit in GitHub Actions CI.)*
+*(Both numbers measure worst-case single-org hot-row contention where all 25 workers serialize on the exact same `org_bench` and `sys:usage_revenue` rows; see [ADR 0001](docs/adr/0001-integer-nanodollar-double-entry-ledger.md) for horizontal sharding of hot system accounts across multi-org workloads.)*
 
 ---
 
