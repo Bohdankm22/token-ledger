@@ -1,0 +1,57 @@
+"""Domain errors for TokenLedger with deterministic HTTP semantics."""
+
+from __future__ import annotations
+
+
+class TokenLedgerError(Exception):
+    status_code: int = 400
+    error_code: str = "ledger_error"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class UnbalancedEntryError(TokenLedgerError):
+    status_code = 500
+    error_code = "unbalanced_journal_entry"
+
+
+class EntityNotFoundError(TokenLedgerError):
+    status_code = 404
+    error_code = "not_found"
+
+
+class IdempotencyConflictError(TokenLedgerError):
+    status_code = 409
+    error_code = "idempotency_conflict"
+
+
+class InsufficientCreditsError(TokenLedgerError):
+    status_code = 402
+    error_code = "insufficient_credits"
+
+
+class SpendCapExceededError(TokenLedgerError):
+    status_code = 402
+    error_code = "spend_cap_exceeded"
+
+
+class OrganizationFrozenError(TokenLedgerError):
+    status_code = 403
+    error_code = "organization_frozen"
+
+
+class InvalidHoldStateError(TokenLedgerError):
+    status_code = 409
+    error_code = "invalid_hold_state"
+
+
+class WebhookSignatureError(TokenLedgerError):
+    status_code = 401
+    error_code = "invalid_webhook_signature"
+
+
+class PricingNotFoundError(TokenLedgerError):
+    status_code = 404
+    error_code = "pricing_not_found"

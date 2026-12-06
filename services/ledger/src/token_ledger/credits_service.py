@@ -1,0 +1,222 @@
+"""Credit grants, FIFO expiration drawdown, and spend-cap circuit breaker."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from token_ledger.db import Database
+from token_ledger.errors import (
+    EntityNotFoundError,
+    InsufficientCreditsError,
+    OrganizationFrozenError,
+    SpendCapExceededError,
+)
+from token_ledger.ledger_service import (
+    SYS_PROMO_EXPENSE,
+    SYS_STRIPE_CLEARING,
+    LedgerService,
+    PostingLine,
+    org_postpaid_ar_account,
+    org_prepaid_account,
+)
+from token_ledger.models import CreditGrant, Organization
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _norm(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class FundingAllocation:
+    prepaid_nanos: int
+    postpaid_nanos: int
+    grants_debited: list[tuple[str, int]]
+
+
+class CreditsService:
+    def __init__(self, db: Database, ledger: LedgerService) -> None:
+        self.db = db
+        self.ledger = ledger
+
+    async def grant_credits(
+        self,
+        *,
+        org_id: str,
+        amount_nanos: int,
+        grant_type: str = "PREPAID",
+        expires_at: datetime | None = None,
+        idempotency_key: str | None = None,
+        reference_id: str | None = None,
+        effective_at: datetime | None = None,
+    ) -> CreditGrant:
+        if amount_nanos <= 0:
+            raise ValueError("Grant amount must be positive")
+        if grant_type not in ("PREPAID", "PROMOTIONAL"):
+            raise ValueError(f"Unsupported grant_type: {grant_type}")
+
+        debit_account = SYS_PROMO_EXPENSE if grant_type == "PROMOTIONAL" else SYS_STRIPE_CLEARING
+        credit_account = org_prepaid_account(org_id)
+        priority = 1 if grant_type == "PROMOTIONAL" else 10
+        eff = _norm(effective_at) or _utcnow()
+
+        async with self.db.transaction(lock_keys=[org_id, debit_account, credit_account]) as session:
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            entry = await self.ledger.post_entry_in_tx(
+                session,
+                entry_type=f"CREDIT_GRANT_{grant_type}",
+                description=f"{grant_type.title()} credit grant for {org_id}",
+                org_id=org_id,
+                reference_id=reference_id,
+                idempotency_key=idempotency_key,
+                effective_at=eff,
+                lines=[
+                    PostingLine(debit_account, "DEBIT", amount_nanos),
+                    PostingLine(credit_account, "CREDIT", amount_nanos),
+                ],
+            )
+            existing_grant = (
+                await session.execute(
+                    select(CreditGrant).where(CreditGrant.journal_entry_id == entry.id)
+                )
+            ).scalar_one_or_none()
+            if existing_grant is not None:
+                return existing_grant
+
+            grant = CreditGrant(
+                id=f"cg_{uuid.uuid4().hex[:16]}",
+                org_id=org_id,
+                grant_type=grant_type,
+                priority=priority,
+                initial_nanos=amount_nanos,
+                remaining_nanos=amount_nanos,
+                effective_at=eff,
+                expires_at=_norm(expires_at),
+                journal_entry_id=entry.id,
+            )
+            session.add(grant)
+            await session.flush()
+            return grant
+
+    async def allocate_usage_funding_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        org_id: str,
+        amount_nanos: int,
+        as_of: datetime | None = None,
+        allow_postpaid: bool = True,
+        from_held_nanos: int = 0,
+    ) -> FundingAllocation:
+        """Allocate exact funding for `amount_nanos`:
+        1. Verify org is not frozen.
+        2. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
+        3. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
+        4. Enforce hard spend_limit_nanos circuit breaker if configured.
+        """
+        now = _norm(as_of) or _utcnow()
+        org = await session.get(Organization, org_id)
+        if org is None:
+            raise EntityNotFoundError(f"Organization not found: {org_id}")
+        if org.is_frozen:
+            raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+
+        prepaid_acc_id = org_prepaid_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
+        accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, postpaid_acc_id])
+
+        # Available prepaid backing includes any active hold being settled right now
+        available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos) + from_held_nanos
+        prepaid_portion = min(amount_nanos, available_prepaid)
+        postpaid_portion = amount_nanos - prepaid_portion
+
+        if postpaid_portion > 0:
+            if not allow_postpaid:
+                raise InsufficientCreditsError(
+                    f"Org {org_id} has insufficient prepaid credits "
+                    f"(needed={amount_nanos}, available={available_prepaid})."
+                )
+            remaining_credit_line = org.postpaid_credit_limit_nanos - accs[postpaid_acc_id].balance_nanos
+            if postpaid_portion > remaining_credit_line:
+                raise InsufficientCreditsError(
+                    f"Org {org_id} exceeded prepaid + postpaid limit "
+                    f"(needed={amount_nanos}, prepaid={available_prepaid}, "
+                    f"remaining_postpaid={remaining_credit_line})."
+                )
+
+        if org.spend_limit_nanos > 0 and accs[postpaid_acc_id].balance_nanos + postpaid_portion > org.spend_limit_nanos:
+            raise SpendCapExceededError(
+                f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
+            )
+
+        # FIFO drawdown across active unexpired grants
+        stmt = (
+            select(CreditGrant)
+            .where(CreditGrant.org_id == org_id, CreditGrant.remaining_nanos > 0)
+            .order_by(CreditGrant.priority.asc(), CreditGrant.created_at.asc())
+        )
+        if not self.db.is_sqlite:
+            stmt = stmt.with_for_update()
+
+        grants = list((await session.execute(stmt)).scalars().all())
+        # Filter unexpired & sort strictly by (priority, expires_at NULLS LAST, created_at)
+        active_grants = [
+            g for g in grants if g.expires_at is None or _norm(g.expires_at) > now  # type: ignore[operator]
+        ]
+        active_grants.sort(
+            key=lambda g: (
+                g.priority,
+                _norm(g.expires_at) if g.expires_at is not None else datetime.max.replace(tzinfo=timezone.utc),
+                _norm(g.created_at) or now,
+            )
+        )
+
+        to_draw = prepaid_portion
+        debited: list[tuple[str, int]] = []
+        for g in active_grants:
+            if to_draw <= 0:
+                break
+            take = min(g.remaining_nanos, to_draw)
+            g.remaining_nanos -= take
+            to_draw -= take
+            debited.append((g.id, take))
+
+        # If promotional grants expired after being credited, do not allow drawing expired grants
+        if to_draw > 0:
+            # Roll back in-memory grant mutations by raising InsufficientCreditsError (tx aborts)
+            raise InsufficientCreditsError(
+                f"Org {org_id} lacks unexpired credit grants to cover {prepaid_portion} nanos (shortfall={to_draw})."
+            )
+
+        await session.flush()
+        return FundingAllocation(
+            prepaid_nanos=prepaid_portion,
+            postpaid_nanos=postpaid_portion,
+            grants_debited=debited,
+        )
+
+    async def list_grants(self, org_id: str) -> list[CreditGrant]:
+        async with self.db.session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(CreditGrant)
+                    .where(CreditGrant.org_id == org_id)
+                    .order_by(CreditGrant.priority.asc(), CreditGrant.created_at.asc())
+                )
+            ).scalars().all()
+            return list(rows)
