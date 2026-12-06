@@ -1,0 +1,313 @@
+"""Signed Stripe webhook processor and dispute/chargeback accounting engine.
+
+Implements Stripe's `Stripe-Signature: t=...,v1=...` HMAC-SHA256 verification and
+idempotent double-entry accounting across:
+- `invoice.paid` / `payment_intent.succeeded` (settles postpaid AR first, then issues prepaid grant)
+- `charge.refunded` (reverses prepaid credits or recognized revenue cleanly)
+- `charge.dispute.created` (reclassifies clearing funds to disputed AR; optional auto-freeze)
+- `charge.dispute.won` (returns funds to Stripe clearing)
+- `charge.dispute.lost` (recognizes chargeback loss expense)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from token_ledger.db import Database
+from token_ledger.errors import EntityNotFoundError, WebhookSignatureError
+from token_ledger.ledger_service import (
+    SYS_CHARGEBACK_LOSS,
+    SYS_STRIPE_CLEARING,
+    SYS_USAGE_REVENUE,
+    LedgerService,
+    PostingLine,
+    org_disputed_ar_account,
+    org_postpaid_ar_account,
+    org_prepaid_account,
+)
+from token_ledger.models import CreditGrant, Organization, StripeEvent
+from token_ledger.money import cents_to_nanos
+
+
+def sign_stripe_payload(payload: bytes, secret: str, timestamp: int | None = None) -> str:
+    """Create a valid Stripe-Signature header value (useful for tests and local simulator)."""
+    ts = int(time.time()) if timestamp is None else timestamp
+    signed_payload = f"{ts}.".encode() + payload
+    sig = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
+
+
+def verify_stripe_signature(
+    payload: bytes,
+    signature_header: str,
+    secret: str,
+    tolerance_seconds: int = 300,
+    now_epoch: int | None = None,
+) -> None:
+    """Verify Stripe HMAC-SHA256 signature with constant-time comparison and replay window."""
+    if not signature_header:
+        raise WebhookSignatureError("Missing Stripe-Signature header.")
+
+    parts: dict[str, list[str]] = {}
+    for chunk in signature_header.split(","):
+        if "=" not in chunk:
+            continue
+        k, v = chunk.strip().split("=", 1)
+        parts.setdefault(k, []).append(v)
+
+    if "t" not in parts or "v1" not in parts:
+        raise WebhookSignatureError("Malformed Stripe-Signature header.")
+
+    try:
+        ts = int(parts["t"][0])
+    except ValueError as exc:
+        raise WebhookSignatureError("Invalid timestamp in Stripe-Signature header.") from exc
+
+    now = int(time.time()) if now_epoch is None else now_epoch
+    if tolerance_seconds > 0 and abs(now - ts) > tolerance_seconds:
+        raise WebhookSignatureError("Stripe webhook timestamp outside replay tolerance window.")
+
+    expected = hmac.new(
+        secret.encode("utf-8"), f"{ts}.".encode() + payload, hashlib.sha256
+    ).hexdigest()
+    if not any(hmac.compare_digest(expected, candidate) for candidate in parts["v1"]):
+        raise WebhookSignatureError("Stripe webhook HMAC signature verification failed.")
+
+
+@dataclass(frozen=True)
+class StripeWebhookResult:
+    event: StripeEvent
+    idempotent_replay: bool
+
+
+class StripeService:
+    def __init__(self, db: Database, ledger: LedgerService, webhook_secret: str) -> None:
+        self.db = db
+        self.ledger = ledger
+        self.webhook_secret = webhook_secret
+
+    async def process_webhook(
+        self,
+        *,
+        raw_body: bytes,
+        signature_header: str,
+        skip_timestamp_check: bool = False,
+    ) -> StripeWebhookResult:
+        verify_stripe_signature(
+            raw_body,
+            signature_header,
+            self.webhook_secret,
+            tolerance_seconds=0 if skip_timestamp_check else 300,
+        )
+        payload = json.loads(raw_body.decode("utf-8"))
+        stripe_event_id = str(payload["id"])
+        event_type = str(payload["type"])
+        data_obj = payload.get("data", {}).get("object", {})
+        metadata = data_obj.get("metadata", {}) or {}
+        org_id = metadata.get("org_id")
+        stripe_object_id = str(data_obj.get("id", stripe_event_id))
+
+        # Stripe expresses amounts in integer cents (amount_paid / amount_refunded / amount)
+        amount_cents = int(
+            data_obj.get("amount_paid")
+            or data_obj.get("amount_refunded")
+            or data_obj.get("amount")
+            or 0
+        )
+        amount_nanos = cents_to_nanos(amount_cents)
+        if amount_nanos <= 0:
+            raise ValueError(f"Stripe event {stripe_event_id} has non-positive amount: {amount_cents}")
+        if not org_id:
+            raise ValueError(f"Stripe event {stripe_event_id} missing metadata.org_id")
+
+        lock_keys = [
+            f"stripe:{stripe_event_id}",
+            org_id,
+            SYS_STRIPE_CLEARING,
+            SYS_USAGE_REVENUE,
+            SYS_CHARGEBACK_LOSS,
+            org_prepaid_account(org_id),
+            org_postpaid_ar_account(org_id),
+            org_disputed_ar_account(org_id),
+        ]
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
+            existing = (
+                await session.execute(
+                    select(StripeEvent).where(StripeEvent.stripe_event_id == stripe_event_id)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return StripeWebhookResult(event=existing, idempotent_replay=True)
+
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found for Stripe event: {org_id}")
+
+            now = datetime.now(timezone.utc)
+            journal_id: str | None = None
+
+            if event_type in ("invoice.paid", "payment_intent.succeeded"):
+                # Apply incoming payment to postpaid AR first, then credit surplus as prepaid grant
+                ar_acc_id = org_postpaid_ar_account(org_id)
+                prepaid_acc_id = org_prepaid_account(org_id)
+                accs = await self.ledger.lock_accounts(session, [ar_acc_id, prepaid_acc_id, SYS_STRIPE_CLEARING])
+                ar_owed = max(0, accs[ar_acc_id].balance_nanos)
+                ar_payment = min(amount_nanos, ar_owed)
+                prepaid_topup = amount_nanos - ar_payment
+
+                lines = [PostingLine(SYS_STRIPE_CLEARING, "DEBIT", amount_nanos)]
+                if ar_payment > 0:
+                    lines.append(PostingLine(ar_acc_id, "CREDIT", ar_payment))
+                if prepaid_topup > 0:
+                    lines.append(PostingLine(prepaid_acc_id, "CREDIT", prepaid_topup))
+
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="STRIPE_PAYMENT_SETTLED",
+                    description=f"Stripe {event_type} ({stripe_object_id}) for {org_id}",
+                    org_id=org_id,
+                    reference_id=stripe_object_id,
+                    idempotency_key=f"stripe:{stripe_event_id}",
+                    effective_at=now,
+                    lines=lines,
+                )
+                journal_id = entry.id
+
+                if prepaid_topup > 0:
+                    session.add(
+                        CreditGrant(
+                            id=f"cg_{uuid.uuid4().hex[:16]}",
+                            org_id=org_id,
+                            grant_type="PREPAID",
+                            priority=10,
+                            initial_nanos=prepaid_topup,
+                            remaining_nanos=prepaid_topup,
+                            effective_at=now,
+                            expires_at=None,
+                            journal_entry_id=entry.id,
+                        )
+                    )
+
+            elif event_type == "charge.refunded":
+                prepaid_acc_id = org_prepaid_account(org_id)
+                accs = await self.ledger.lock_accounts(
+                    session, [prepaid_acc_id, SYS_USAGE_REVENUE, SYS_STRIPE_CLEARING]
+                )
+                refundable_from_prepaid = min(amount_nanos, max(0, accs[prepaid_acc_id].balance_nanos))
+                from_revenue = amount_nanos - refundable_from_prepaid
+
+                lines = [PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos)]
+                if refundable_from_prepaid > 0:
+                    lines.append(PostingLine(prepaid_acc_id, "DEBIT", refundable_from_prepaid))
+                if from_revenue > 0:
+                    lines.append(PostingLine(SYS_USAGE_REVENUE, "DEBIT", from_revenue))
+
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="STRIPE_REFUND",
+                    description=f"Stripe refund ({stripe_object_id}) for {org_id}",
+                    org_id=org_id,
+                    reference_id=stripe_object_id,
+                    idempotency_key=f"stripe:{stripe_event_id}",
+                    effective_at=now,
+                    lines=lines,
+                )
+                journal_id = entry.id
+
+                # Reduce remaining PREPAID grants to keep grant invariant aligned
+                if refundable_from_prepaid > 0:
+                    grants = (
+                        await session.execute(
+                            select(CreditGrant)
+                            .where(
+                                CreditGrant.org_id == org_id,
+                                CreditGrant.grant_type == "PREPAID",
+                                CreditGrant.remaining_nanos > 0,
+                            )
+                            .order_by(CreditGrant.created_at.desc())
+                        )
+                    ).scalars().all()
+                    rem = refundable_from_prepaid
+                    for g in grants:
+                        if rem <= 0:
+                            break
+                        cut = min(g.remaining_nanos, rem)
+                        g.remaining_nanos -= cut
+                        rem -= cut
+
+            elif event_type == "charge.dispute.created":
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="STRIPE_DISPUTE_OPENED",
+                    description=f"Stripe dispute opened ({stripe_object_id}) for {org_id}",
+                    org_id=org_id,
+                    reference_id=stripe_object_id,
+                    idempotency_key=f"stripe:{stripe_event_id}",
+                    effective_at=now,
+                    lines=[
+                        PostingLine(org_disputed_ar_account(org_id), "DEBIT", amount_nanos),
+                        PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos),
+                    ],
+                )
+                journal_id = entry.id
+                if metadata.get("auto_freeze", "true").lower() == "true":
+                    org.is_frozen = True
+
+            elif event_type == "charge.dispute.won":
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="STRIPE_DISPUTE_WON",
+                    description=f"Stripe dispute won ({stripe_object_id}) for {org_id}",
+                    org_id=org_id,
+                    reference_id=stripe_object_id,
+                    idempotency_key=f"stripe:{stripe_event_id}",
+                    effective_at=now,
+                    lines=[
+                        PostingLine(SYS_STRIPE_CLEARING, "DEBIT", amount_nanos),
+                        PostingLine(org_disputed_ar_account(org_id), "CREDIT", amount_nanos),
+                    ],
+                )
+                journal_id = entry.id
+                org.is_frozen = False
+
+            elif event_type == "charge.dispute.lost":
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="STRIPE_DISPUTE_LOST",
+                    description=f"Stripe dispute lost / chargeback ({stripe_object_id}) for {org_id}",
+                    org_id=org_id,
+                    reference_id=stripe_object_id,
+                    idempotency_key=f"stripe:{stripe_event_id}",
+                    effective_at=now,
+                    lines=[
+                        PostingLine(SYS_CHARGEBACK_LOSS, "DEBIT", amount_nanos),
+                        PostingLine(org_disputed_ar_account(org_id), "CREDIT", amount_nanos),
+                    ],
+                )
+                journal_id = entry.id
+            else:
+                raise ValueError(f"Unsupported Stripe event type: {event_type}")
+
+            rec = StripeEvent(
+                id=f"se_{uuid.uuid4().hex[:16]}",
+                stripe_event_id=stripe_event_id,
+                event_type=event_type,
+                org_id=org_id,
+                amount_nanos=amount_nanos,
+                stripe_object_id=stripe_object_id,
+                status="PROCESSED",
+                journal_entry_id=journal_id,
+                raw_payload=raw_body.decode("utf-8"),
+            )
+            session.add(rec)
+            await session.flush()
+            return StripeWebhookResult(event=rec, idempotent_replay=False)

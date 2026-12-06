@@ -1,0 +1,522 @@
+"""FastAPI HTTP service exposing TokenLedger billing, holds, metering, Stripe webhooks & reconciliation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from fastapi import FastAPI, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import select
+
+from token_ledger.config import Settings, settings
+from token_ledger.credits_service import CreditsService
+from token_ledger.db import Database
+from token_ledger.errors import TokenLedgerError
+from token_ledger.holds_service import HoldsService
+from token_ledger.ledger_service import LedgerService
+from token_ledger.metering_service import MeteringService
+from token_ledger.models import (
+    CreditGrant,
+    CreditHold,
+    JournalEntry,
+    LedgerAccount,
+    LedgerLine,
+    Organization,
+    StripeEvent,
+    UsageEvent,
+)
+from token_ledger.money import nanos_to_usd_str, usd_to_nanos
+from token_ledger.pricing_service import PricingService
+from token_ledger.reconciliation_service import ReconciliationService
+from token_ledger.schemas import (
+    CreateOrgRequest,
+    GrantCreditsRequest,
+    IngestUsageRequest,
+    PlaceHoldRequest,
+    PublishPricingRequest,
+    ReleaseHoldRequest,
+    RunReconciliationRequest,
+    SimulateChaosRequest,
+)
+from token_ledger.stripe_service import StripeService, sign_stripe_payload
+
+
+@dataclass
+class LedgerContainer:
+    db: Database
+    ledger: LedgerService
+    credits: CreditsService
+    holds: HoldsService
+    pricing: PricingService
+    metering: MeteringService
+    stripe: StripeService
+    reconciliation: ReconciliationService
+
+
+def build_container(cfg: Settings | None = None) -> LedgerContainer:
+    c = cfg or settings
+    db = Database(c.database_url)
+    ledger = LedgerService(db)
+    credits = CreditsService(db, ledger)
+    holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
+    pricing = PricingService(db)
+    metering = MeteringService(db, ledger, credits, holds, pricing)
+    stripe = StripeService(db, ledger, webhook_secret=c.stripe_webhook_secret)
+    reconciliation = ReconciliationService(db, ledger)
+    return LedgerContainer(
+        db=db,
+        ledger=ledger,
+        credits=credits,
+        holds=holds,
+        pricing=pricing,
+        metering=metering,
+        stripe=stripe,
+        reconciliation=reconciliation,
+    )
+
+
+def create_app(cfg: Settings | None = None) -> FastAPI:
+    c = cfg or settings
+    container = build_container(c)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await container.db.init_schema()
+        await container.ledger.bootstrap_system_accounts()
+        await container.pricing.bootstrap_default_catalog()
+        yield
+        await container.db.dispose()
+
+    app = FastAPI(
+        title="TokenLedger API",
+        version="0.1.0",
+        description="Double-entry, idempotent usage metering, pre-flight credit holds & Stripe reconciliation for LLM billing.",
+        lifespan=lifespan,
+    )
+    app.state.container = container
+
+    origins = [o.strip() for o in c.cors_origins.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins or ["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(TokenLedgerError)
+    async def _domain_error_handler(_req: Request, exc: TokenLedgerError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": exc.error_code, "detail": exc.message},
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "token-ledger"}
+
+    # --- Organizations & Credits ---
+    @app.post("/v1/orgs", status_code=201)
+    async def create_org(body: CreateOrgRequest) -> dict[str, object]:
+        org = await container.ledger.create_organization(
+            org_id=body.org_id,
+            name=body.name,
+            spend_limit_nanos=usd_to_nanos(body.spend_limit_usd),
+            postpaid_credit_limit_nanos=usd_to_nanos(body.postpaid_credit_limit_usd),
+            soft_alert_threshold_bps=body.soft_alert_threshold_bps,
+        )
+        return {"org_id": org.id, "name": org.name, "summary": await container.ledger.get_org_summary(org.id)}
+
+    @app.get("/v1/orgs")
+    async def list_orgs() -> dict[str, object]:
+        async with container.db.session_factory() as session:
+            orgs = (
+                await session.execute(select(Organization).order_by(Organization.created_at.desc()))
+            ).scalars().all()
+        summaries = [await container.ledger.get_org_summary(o.id) for o in orgs]
+        return {"orgs": summaries}
+
+    @app.get("/v1/orgs/{org_id}/summary")
+    async def get_org_summary(org_id: str) -> dict[str, object]:
+        summary = await container.ledger.get_org_summary(org_id)
+        grants = await container.credits.list_grants(org_id)
+        return {
+            **summary,
+            "prepaid_credits_usd": nanos_to_usd_str(int(summary["prepaid_credits_nanos"])),
+            "held_credits_usd": nanos_to_usd_str(int(summary["held_credits_nanos"])),
+            "postpaid_ar_usd": nanos_to_usd_str(int(summary["postpaid_ar_nanos"])),
+            "disputed_ar_usd": nanos_to_usd_str(int(summary["disputed_ar_nanos"])),
+            "grants": [
+                {
+                    "id": g.id,
+                    "grant_type": g.grant_type,
+                    "priority": g.priority,
+                    "initial_nanos": g.initial_nanos,
+                    "remaining_nanos": g.remaining_nanos,
+                    "initial_usd": nanos_to_usd_str(g.initial_nanos),
+                    "remaining_usd": nanos_to_usd_str(g.remaining_nanos),
+                    "expires_at": g.expires_at.isoformat() if g.expires_at else None,
+                }
+                for g in grants
+            ],
+        }
+
+    @app.post("/v1/orgs/{org_id}/credits", status_code=201)
+    async def grant_credits(org_id: str, body: GrantCreditsRequest) -> dict[str, object]:
+        grant = await container.credits.grant_credits(
+            org_id=org_id,
+            amount_nanos=usd_to_nanos(body.amount_usd),
+            grant_type=body.grant_type,
+            expires_at=body.expires_at,
+            idempotency_key=body.idempotency_key,
+            reference_id=body.reference_id,
+        )
+        return {
+            "grant_id": grant.id,
+            "org_id": grant.org_id,
+            "grant_type": grant.grant_type,
+            "initial_nanos": grant.initial_nanos,
+            "remaining_nanos": grant.remaining_nanos,
+            "journal_entry_id": grant.journal_entry_id,
+        }
+
+    # --- Pre-Flight Credit Holds ---
+    @app.post("/v1/holds", status_code=201)
+    async def place_hold(body: PlaceHoldRequest) -> dict[str, object]:
+        hold = await container.holds.place_hold(
+            org_id=body.org_id,
+            model=body.model,
+            estimated_max_nanos=usd_to_nanos(body.estimated_max_usd),
+            idempotency_key=body.idempotency_key,
+            ttl_seconds=body.ttl_seconds,
+        )
+        return {
+            "hold_id": hold.id,
+            "org_id": hold.org_id,
+            "model": hold.model,
+            "status": hold.status,
+            "held_nanos": hold.held_nanos,
+            "held_usd": nanos_to_usd_str(hold.held_nanos),
+            "expires_at": hold.expires_at.isoformat(),
+            "hold_journal_id": hold.hold_journal_id,
+        }
+
+    @app.post("/v1/holds/{hold_id}/release")
+    async def release_hold(hold_id: str, body: ReleaseHoldRequest) -> dict[str, object]:
+        hold = await container.holds.release_hold(hold_id=hold_id, reason=body.reason)
+        return {
+            "hold_id": hold.id,
+            "status": hold.status,
+            "held_nanos": hold.held_nanos,
+            "settlement_journal_id": hold.settlement_journal_id,
+        }
+
+    @app.post("/v1/holds/sweep-expired")
+    async def sweep_expired_holds() -> dict[str, object]:
+        swept = await container.holds.sweep_expired_holds()
+        return {"expired_count": len(swept), "hold_ids": [h.id for h in swept]}
+
+    @app.get("/v1/holds")
+    async def list_holds(org_id: str | None = None, limit: int = 50) -> dict[str, object]:
+        async with container.db.session_factory() as session:
+            stmt = select(CreditHold).order_by(CreditHold.created_at.desc()).limit(limit)
+            if org_id:
+                stmt = stmt.where(CreditHold.org_id == org_id)
+            rows = (await session.execute(stmt)).scalars().all()
+        return {
+            "holds": [
+                {
+                    "hold_id": h.id,
+                    "org_id": h.org_id,
+                    "model": h.model,
+                    "status": h.status,
+                    "held_nanos": h.held_nanos,
+                    "held_usd": nanos_to_usd_str(h.held_nanos),
+                    "settled_nanos": h.settled_nanos,
+                    "settled_usd": nanos_to_usd_str(h.settled_nanos),
+                    "expires_at": h.expires_at.isoformat(),
+                    "created_at": h.created_at.isoformat(),
+                }
+                for h in rows
+            ]
+        }
+
+    # --- Pricing & Usage Metering ---
+    @app.get("/v1/pricing")
+    async def list_pricing() -> dict[str, object]:
+        versions = await container.pricing.list_versions()
+        return {
+            "pricing_versions": [
+                {
+                    "id": v.id,
+                    "model": v.model,
+                    "input_nanos_per_token": v.input_nanos_per_token,
+                    "output_nanos_per_token": v.output_nanos_per_token,
+                    "cache_write_nanos_per_token": v.cache_write_nanos_per_token,
+                    "cache_read_nanos_per_token": v.cache_read_nanos_per_token,
+                    "batch_discount_bps": v.batch_discount_bps,
+                    "effective_from": v.effective_from.isoformat(),
+                    "effective_to": v.effective_to.isoformat() if v.effective_to else None,
+                }
+                for v in versions
+            ]
+        }
+
+    @app.post("/v1/pricing", status_code=201)
+    async def publish_pricing(body: PublishPricingRequest) -> dict[str, object]:
+        pv = await container.pricing.publish_pricing_version(
+            model=body.model,
+            input_usd_per_mtok=body.input_usd_per_mtok,
+            output_usd_per_mtok=body.output_usd_per_mtok,
+            cache_write_usd_per_mtok=body.cache_write_usd_per_mtok,
+            cache_read_usd_per_mtok=body.cache_read_usd_per_mtok,
+            tool_call_usd=body.tool_call_usd,
+            batch_discount_bps=body.batch_discount_bps,
+            effective_from=body.effective_from,
+        )
+        return {"pricing_version_id": pv.id, "model": pv.model, "effective_from": pv.effective_from.isoformat()}
+
+    @app.post("/v1/usage/events", status_code=201)
+    async def ingest_usage(body: IngestUsageRequest) -> dict[str, object]:
+        res = await container.metering.ingest_usage(
+            org_id=body.org_id,
+            idempotency_key=body.idempotency_key,
+            request_id=body.request_id,
+            model=body.model,
+            input_tokens=body.input_tokens,
+            output_tokens=body.output_tokens,
+            cache_creation_input_tokens=body.cache_creation_input_tokens,
+            cache_read_input_tokens=body.cache_read_input_tokens,
+            tool_calls=body.tool_calls,
+            is_batch=body.is_batch,
+            hold_id=body.hold_id,
+            event_timestamp=body.event_timestamp,
+        )
+        return {
+            "event_id": res.event.id,
+            "idempotent_replay": res.idempotent_replay,
+            "pricing_version_id": res.event.pricing_version_id,
+            "computed_cost_nanos": res.event.computed_cost_nanos,
+            "computed_cost_usd": nanos_to_usd_str(res.event.computed_cost_nanos),
+            "journal_entry_id": res.event.journal_entry_id,
+            "hold_id": res.event.hold_id,
+        }
+
+    # --- Stripe Webhooks & 3-Way Reconciliation ---
+    @app.post("/v1/webhooks/stripe")
+    async def stripe_webhook(
+        request: Request,
+        stripe_signature: str = Header(default="", alias="Stripe-Signature"),
+    ) -> dict[str, object]:
+        raw = await request.body()
+        res = await container.stripe.process_webhook(raw_body=raw, signature_header=stripe_signature)
+        return {
+            "stripe_event_id": res.event.stripe_event_id,
+            "event_type": res.event.event_type,
+            "idempotent_replay": res.idempotent_replay,
+            "amount_nanos": res.event.amount_nanos,
+            "journal_entry_id": res.event.journal_entry_id,
+        }
+
+    @app.post("/v1/reconciliation/run")
+    async def run_reconciliation(body: RunReconciliationRequest | None = None) -> dict[str, object]:
+        ext = (
+            usd_to_nanos(body.external_stripe_net_settled_usd)
+            if body and body.external_stripe_net_settled_usd is not None
+            else None
+        )
+        rep = await container.reconciliation.run_reconciliation(external_stripe_net_settled_nanos=ext)
+        return {
+            "run_id": rep.run.id,
+            "status": rep.run.status,
+            "ledger_invariant_ok": rep.run.ledger_invariant_ok,
+            "usage_vs_ledger_diff_nanos": rep.run.usage_vs_ledger_diff_nanos,
+            "stripe_vs_ledger_diff_nanos": rep.run.stripe_vs_ledger_diff_nanos,
+            "active_holds_diff_nanos": rep.run.active_holds_diff_nanos,
+            "details": rep.details,
+        }
+
+    # --- Ledger Inspection (for Console & Audits) ---
+    @app.get("/v1/ledger/entries")
+    async def list_journal_entries(org_id: str | None = None, limit: int = 40) -> dict[str, object]:
+        async with container.db.session_factory() as session:
+            stmt = select(JournalEntry).order_by(JournalEntry.created_at.desc()).limit(limit)
+            if org_id:
+                stmt = stmt.where(JournalEntry.org_id == org_id)
+            entries = (await session.execute(stmt)).scalars().all()
+            e_ids = [e.id for e in entries]
+            lines = (
+                (await session.execute(select(LedgerLine).where(LedgerLine.journal_entry_id.in_(e_ids))))
+                .scalars()
+                .all()
+                if e_ids
+                else []
+            )
+        lines_by_je: dict[str, list[dict[str, object]]] = {}
+        for ln in lines:
+            lines_by_je.setdefault(ln.journal_entry_id, []).append(
+                {
+                    "account_id": ln.account_id,
+                    "side": ln.side,
+                    "amount_nanos": ln.amount_nanos,
+                    "amount_usd": nanos_to_usd_str(ln.amount_nanos),
+                }
+            )
+        return {
+            "entries": [
+                {
+                    "id": e.id,
+                    "entry_type": e.entry_type,
+                    "org_id": e.org_id,
+                    "reference_id": e.reference_id,
+                    "description": e.description,
+                    "effective_at": e.effective_at.isoformat(),
+                    "lines": lines_by_je.get(e.id, []),
+                }
+                for e in entries
+            ]
+        }
+
+    @app.get("/v1/ledger/overview")
+    async def ledger_overview() -> dict[str, object]:
+        invariants = await container.ledger.verify_global_invariants()
+        async with container.db.session_factory() as session:
+            sys_accs = (
+                await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None)))
+            ).scalars().all()
+            usage_cnt = len((await session.execute(select(UsageEvent.id))).scalars().all())
+            stripe_cnt = len((await session.execute(select(StripeEvent.id))).scalars().all())
+            grants_cnt = len((await session.execute(select(CreditGrant.id))).scalars().all())
+        return {
+            "invariants": invariants,
+            "system_accounts": {
+                a.id: {"balance_nanos": a.balance_nanos, "balance_usd": nanos_to_usd_str(a.balance_nanos)}
+                for a in sys_accs
+            },
+            "counts": {
+                "usage_events": usage_cnt,
+                "stripe_events": stripe_cnt,
+                "credit_grants": grants_cnt,
+            },
+        }
+
+    # --- Interactive Demo / Chaos Endpoints for the Live Console ---
+    @app.post("/v1/demo/simulate")
+    async def simulate_chaos(body: SimulateChaosRequest) -> dict[str, object]:
+        org_id = body.org_id
+        await container.ledger.create_organization(
+            org_id=org_id,
+            name="Acme Agentic AI (Demo)",
+            postpaid_credit_limit_nanos=0,
+        )
+        run_tag = uuid.uuid4().hex[:8]
+
+        if body.scenario == "concurrency_holds":
+            # Grant $10.00 promo (expiring soon) + $10.00 prepaid, then fire N concurrent $1.00 holds!
+            now = datetime.now(timezone.utc)
+            await container.credits.grant_credits(
+                org_id=org_id,
+                amount_nanos=usd_to_nanos("10.00"),
+                grant_type="PROMOTIONAL",
+                expires_at=now + timedelta(days=7),
+                idempotency_key=f"demo_promo:{run_tag}",
+            )
+            await container.credits.grant_credits(
+                org_id=org_id,
+                amount_nanos=usd_to_nanos("10.00"),
+                grant_type="PREPAID",
+                idempotency_key=f"demo_prepaid:{run_tag}",
+            )
+
+            async def _worker(i: int) -> str:
+                try:
+                    h = await container.holds.place_hold(
+                        org_id=org_id,
+                        model="claude-sonnet-4-5",
+                        estimated_max_nanos=usd_to_nanos("1.00"),
+                        idempotency_key=f"chaos_hold:{run_tag}:{i}",
+                    )
+                    await container.metering.ingest_usage(
+                        org_id=org_id,
+                        idempotency_key=f"chaos_usage:{run_tag}:{i}",
+                        request_id=f"req_{run_tag}_{i}",
+                        model="claude-sonnet-4-5",
+                        input_tokens=20_000,
+                        output_tokens=4_000,
+                        cache_read_input_tokens=50_000,
+                        hold_id=h.id,
+                    )
+                    return "settled"
+                except TokenLedgerError:
+                    return "rejected_budget_guard"
+
+            outcomes = await asyncio.gather(*[_worker(i) for i in range(body.concurrency)])
+            recon = await container.reconciliation.run_reconciliation()
+            return {
+                "scenario": body.scenario,
+                "attempted": body.concurrency,
+                "settled": outcomes.count("settled"),
+                "rejected_budget_guard": outcomes.count("rejected_budget_guard"),
+                "reconciliation_status": recon.run.status,
+                "ledger_invariant_ok": recon.run.ledger_invariant_ok,
+                "org_summary": await container.ledger.get_org_summary(org_id),
+            }
+
+        if body.scenario == "duplicate_webhooks":
+            ev_id = f"evt_demo_{run_tag}"
+            payload = json.dumps(
+                {
+                    "id": ev_id,
+                    "type": "invoice.paid",
+                    "data": {
+                        "object": {
+                            "id": f"in_{run_tag}",
+                            "amount_paid": 2500,  # $25.00
+                            "metadata": {"org_id": org_id},
+                        }
+                    },
+                }
+            ).encode()
+            sig = sign_stripe_payload(payload, c.stripe_webhook_secret)
+            results = await asyncio.gather(
+                *[container.stripe.process_webhook(raw_body=payload, signature_header=sig) for _ in range(15)]
+            )
+            replays = sum(1 for r in results if r.idempotent_replay)
+            recon = await container.reconciliation.run_reconciliation()
+            return {
+                "scenario": body.scenario,
+                "webhooks_sent": len(results),
+                "applied_once": len(results) - replays,
+                "idempotent_replays_blocked": replays,
+                "reconciliation_status": recon.run.status,
+                "org_summary": await container.ledger.get_org_summary(org_id),
+            }
+
+        # chargeback_lifecycle: Top-up $50 -> Dispute Created ($50, freezes org) -> Dispute Lost ($50 chargeback)
+        steps = [
+            ("invoice.paid", f"evt_pay_{run_tag}", {"id": f"in_{run_tag}", "amount_paid": 5000, "metadata": {"org_id": org_id}}),
+            ("charge.dispute.created", f"evt_disp_{run_tag}", {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id, "auto_freeze": "true"}}),
+            ("charge.dispute.lost", f"evt_lost_{run_tag}", {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id}}),
+        ]
+        for etype, eid, obj in steps:
+            raw = json.dumps({"id": eid, "type": etype, "data": {"object": obj}}).encode()
+            sig = sign_stripe_payload(raw, c.stripe_webhook_secret)
+            await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
+        recon = await container.reconciliation.run_reconciliation()
+        return {
+            "scenario": body.scenario,
+            "events_processed": [s[0] for s in steps],
+            "reconciliation_status": recon.run.status,
+            "org_summary": await container.ledger.get_org_summary(org_id),
+        }
+
+    return app
+
+
+app = create_app()
