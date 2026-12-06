@@ -1,0 +1,147 @@
+-- TokenLedger PostgreSQL 16 Production Schema
+-- All monetary quantities are stored as exact BIGINT nanodollars (1 USD = 1,000,000,000 nanodollars).
+-- Zero floating-point columns exist anywhere in financial tables.
+
+CREATE TABLE IF NOT EXISTS organizations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    spend_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (spend_limit_nanos >= 0),
+    postpaid_credit_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (postpaid_credit_limit_nanos >= 0),
+    soft_alert_threshold_bps INTEGER NOT NULL DEFAULT 8000 CHECK (soft_alert_threshold_bps BETWEEN 0 AND 10000),
+    is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ledger_accounts (
+    id TEXT PRIMARY KEY,
+    org_id TEXT REFERENCES organizations(id),
+    account_type TEXT NOT NULL CHECK (account_type IN ('ASSET', 'LIABILITY', 'REVENUE', 'EXPENSE', 'EQUITY')),
+    normal_side TEXT NOT NULL CHECK (normal_side IN ('DEBIT', 'CREDIT')),
+    balance_nanos BIGINT NOT NULL DEFAULT 0,
+    version BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_accounts_org_id ON ledger_accounts(org_id);
+
+CREATE TABLE IF NOT EXISTS journal_entries (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE,
+    entry_type TEXT NOT NULL,
+    org_id TEXT REFERENCES organizations(id),
+    reference_id TEXT,
+    description TEXT NOT NULL,
+    effective_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_journal_entries_org_effective ON journal_entries(org_id, effective_at);
+
+CREATE TABLE IF NOT EXISTS ledger_lines (
+    id BIGSERIAL PRIMARY KEY,
+    journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
+    account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
+    side TEXT NOT NULL CHECK (side IN ('DEBIT', 'CREDIT')),
+    amount_nanos BIGINT NOT NULL CHECK (amount_nanos > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_lines_account_created ON ledger_lines(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_lines_journal ON ledger_lines(journal_entry_id);
+
+CREATE TABLE IF NOT EXISTS credit_grants (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    grant_type TEXT NOT NULL CHECK (grant_type IN ('PROMOTIONAL', 'PREPAID')),
+    priority INTEGER NOT NULL DEFAULT 10,
+    initial_nanos BIGINT NOT NULL CHECK (initial_nanos > 0),
+    remaining_nanos BIGINT NOT NULL CHECK (remaining_nanos >= 0 AND remaining_nanos <= initial_nanos),
+    effective_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ,
+    journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_credit_grants_fifo ON credit_grants(org_id, priority, expires_at NULLS LAST);
+
+CREATE TABLE IF NOT EXISTS credit_holds (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    model TEXT NOT NULL,
+    held_nanos BIGINT NOT NULL CHECK (held_nanos > 0),
+    settled_nanos BIGINT NOT NULL DEFAULT 0 CHECK (settled_nanos >= 0),
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'SETTLED', 'RELEASED', 'EXPIRED')),
+    hold_journal_id TEXT NOT NULL REFERENCES journal_entries(id),
+    settlement_journal_id TEXT REFERENCES journal_entries(id),
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS pricing_versions (
+    id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    input_nanos_per_token BIGINT NOT NULL CHECK (input_nanos_per_token >= 0),
+    output_nanos_per_token BIGINT NOT NULL CHECK (output_nanos_per_token >= 0),
+    cache_write_nanos_per_token BIGINT NOT NULL CHECK (cache_write_nanos_per_token >= 0),
+    cache_read_nanos_per_token BIGINT NOT NULL CHECK (cache_read_nanos_per_token >= 0),
+    tool_call_nanos BIGINT NOT NULL DEFAULT 0 CHECK (tool_call_nanos >= 0),
+    batch_discount_bps INTEGER NOT NULL DEFAULT 5000 CHECK (batch_discount_bps BETWEEN 0 AND 10000),
+    long_context_threshold INTEGER NOT NULL DEFAULT 200000,
+    long_context_multiplier_bps INTEGER NOT NULL DEFAULT 20000,
+    effective_from TIMESTAMPTZ NOT NULL,
+    effective_to TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pricing_versions_lookup ON pricing_versions(model, effective_from, effective_to);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    payload_hash TEXT NOT NULL,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    request_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    pricing_version_id TEXT NOT NULL REFERENCES pricing_versions(id),
+    input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens BIGINT NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cache_creation_input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_creation_input_tokens >= 0),
+    cache_read_input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_read_input_tokens >= 0),
+    tool_calls INTEGER NOT NULL DEFAULT 0 CHECK (tool_calls >= 0),
+    is_batch BOOLEAN NOT NULL DEFAULT FALSE,
+    computed_cost_nanos BIGINT NOT NULL CHECK (computed_cost_nanos >= 0),
+    hold_id TEXT REFERENCES credit_holds(id),
+    journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
+    event_timestamp TIMESTAMPTZ NOT NULL,
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_events_org_time ON usage_events(org_id, event_timestamp);
+
+CREATE TABLE IF NOT EXISTS stripe_events (
+    id TEXT PRIMARY KEY,
+    stripe_event_id TEXT NOT NULL UNIQUE,
+    event_type TEXT NOT NULL,
+    org_id TEXT REFERENCES organizations(id),
+    amount_nanos BIGINT NOT NULL CHECK (amount_nanos >= 0),
+    stripe_object_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    journal_entry_id TEXT REFERENCES journal_entries(id),
+    raw_payload TEXT NOT NULL,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS reconciliation_runs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('CLEAN', 'DISCREPANCY_FOUND')),
+    ledger_invariant_ok BOOLEAN NOT NULL,
+    usage_vs_ledger_diff_nanos BIGINT NOT NULL,
+    stripe_vs_ledger_diff_nanos BIGINT NOT NULL,
+    active_holds_diff_nanos BIGINT NOT NULL,
+    report_json TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

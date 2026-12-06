@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Organization(Base):
+    __tablename__ = "organizations"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    spend_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    postpaid_credit_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    soft_alert_threshold_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=8000)
+    is_frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint("spend_limit_nanos >= 0", name="ck_org_spend_limit_nonneg"),
+        CheckConstraint("postpaid_credit_limit_nanos >= 0", name="ck_org_postpaid_limit_nonneg"),
+    )
+
+
+class LedgerAccount(Base):
+    __tablename__ = "ledger_accounts"
+
+    id: Mapped[str] = mapped_column(String(192), primary_key=True)
+    org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), nullable=True, index=True)
+    account_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    normal_side: Mapped[str] = mapped_column(String(16), nullable=False)
+    balance_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint(
+            "account_type IN ('ASSET', 'LIABILITY', 'REVENUE', 'EXPENSE', 'EQUITY')",
+            name="ck_account_type",
+        ),
+        CheckConstraint("normal_side IN ('DEBIT', 'CREDIT')", name="ck_normal_side"),
+    )
+
+
+class JournalEntry(Base):
+    __tablename__ = "journal_entries"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(256), unique=True, nullable=True)
+    entry_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    reference_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index("idx_journal_org_effective", "org_id", "effective_at"),
+    )
+
+
+class LedgerLine(Base):
+    __tablename__ = "ledger_lines"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    journal_entry_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False, index=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("ledger_accounts.id"), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint("side IN ('DEBIT', 'CREDIT')", name="ck_line_side"),
+        CheckConstraint("amount_nanos > 0", name="ck_line_amount_pos"),
+        Index("idx_ledger_lines_account_time", "account_id", "created_at"),
+    )
+
+
+class CreditGrant(Base):
+    __tablename__ = "credit_grants"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    grant_type: Mapped[str] = mapped_column(String(32), nullable=False)  # PROMOTIONAL | PREPAID
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    initial_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    remaining_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    effective_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    journal_entry_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint("grant_type IN ('PROMOTIONAL', 'PREPAID')", name="ck_grant_type"),
+        CheckConstraint("initial_nanos > 0", name="ck_grant_initial_pos"),
+        CheckConstraint("remaining_nanos >= 0 AND remaining_nanos <= initial_nanos", name="ck_grant_rem_bounds"),
+    )
+
+
+class CreditHold(Base):
+    __tablename__ = "credit_holds"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    held_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    settled_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
+    hold_journal_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    settlement_journal_id: Mapped[str | None] = mapped_column(ForeignKey("journal_entries.id"), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('ACTIVE', 'SETTLED', 'RELEASED', 'EXPIRED')", name="ck_hold_status"),
+        CheckConstraint("held_nanos > 0", name="ck_hold_pos"),
+        CheckConstraint("settled_nanos >= 0", name="ck_hold_settled_nonneg"),
+        Index("idx_holds_status_expiry", "status", "expires_at"),
+    )
+
+
+class PricingVersion(Base):
+    __tablename__ = "pricing_versions"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    input_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cache_write_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cache_read_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tool_call_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    batch_discount_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=5000)
+    long_context_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=200_000)
+    long_context_multiplier_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=20_000)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UsageEvent(Base):
+    __tablename__ = "usage_events"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    request_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    pricing_version_id: Mapped[str] = mapped_column(ForeignKey("pricing_versions.id"), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_creation_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_read_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    tool_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_batch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    computed_cost_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    hold_id: Mapped[str | None] = mapped_column(ForeignKey("credit_holds.id"), nullable=True)
+    journal_entry_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    event_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index("idx_usage_org_time", "org_id", "event_timestamp"),
+    )
+
+
+class StripeEvent(Base):
+    __tablename__ = "stripe_events"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    stripe_event_id: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stripe_object_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
+    journal_entry_id: Mapped[str | None] = mapped_column(ForeignKey("journal_entries.id"), nullable=True)
+    raw_payload: Mapped[str] = mapped_column(Text, nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ReconciliationRun(Base):
+    __tablename__ = "reconciliation_runs"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    ledger_invariant_ok: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    usage_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    stripe_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    active_holds_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    report_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
