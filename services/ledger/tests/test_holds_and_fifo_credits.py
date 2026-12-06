@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from token_ledger.api import LedgerContainer
+from token_ledger.errors import InsufficientCreditsError, InvalidHoldStateError
+from token_ledger.money import usd_to_nanos
+
+
+async def test_fifo_expiring_promo_credits_burn_before_prepaid(container: LedgerContainer) -> None:
+    await container.ledger.create_organization(org_id="org_fifo", name="FIFO Labs")
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+
+    g_prepaid = await container.credits.grant_credits(
+        org_id="org_fifo",
+        amount_nanos=usd_to_nanos("10.00"),
+        grant_type="PREPAID",
+        effective_at=now,
+    )
+    g_promo_later = await container.credits.grant_credits(
+        org_id="org_fifo",
+        amount_nanos=usd_to_nanos("2.00"),
+        grant_type="PROMOTIONAL",
+        expires_at=now + timedelta(days=30),
+        effective_at=now,
+    )
+    g_promo_soon = await container.credits.grant_credits(
+        org_id="org_fifo",
+        amount_nanos=usd_to_nanos("1.50"),
+        grant_type="PROMOTIONAL",
+        expires_at=now + timedelta(days=3),
+        effective_at=now,
+    )
+
+    # Spend $4.00 via Claude Sonnet (input=1M -> $3.00, output=66,667 -> ~$1.00; use exact 1M input + 200k input? Let's use 1M input ($3) + 0? No, use 100k output ($1.50) + 500k input ($1.50) = $3.00? Note long context >200k!)
+    # Use 100k input ($0.30) + 100k output ($1.50) = $1.80 -> drains $1.50 promo_soon + $0.30 promo_later!
+    res = await container.metering.ingest_usage(
+        org_id="org_fifo",
+        idempotency_key="fifo_u1",
+        request_id="req_fifo_1",
+        model="claude-sonnet-4-5",
+        input_tokens=100_000,
+        output_tokens=100_000,
+        event_timestamp=now + timedelta(minutes=5),
+    )
+    assert res.event.computed_cost_nanos == usd_to_nanos("1.80")
+
+    grants = {g.id: g.remaining_nanos for g in await container.credits.list_grants("org_fifo")}
+    assert grants[g_promo_soon.id] == 0
+    assert grants[g_promo_later.id] == usd_to_nanos("1.70")
+    assert grants[g_prepaid.id] == usd_to_nanos("10.00")
+
+
+async def test_preflight_hold_settle_release_and_ttl_expiry(container: LedgerContainer) -> None:
+    await container.ledger.create_organization(org_id="org_hld", name="Hold Corp")
+    await container.credits.grant_credits(org_id="org_hld", amount_nanos=usd_to_nanos("5.00"))
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    # 1. Place $2.00 hold -> prepaid becomes $3.00, held becomes $2.00
+    h1 = await container.holds.place_hold(
+        org_id="org_hld",
+        model="claude-sonnet-4-5",
+        estimated_max_nanos=usd_to_nanos("2.00"),
+        idempotency_key="h1",
+        ttl_seconds=60,
+        now=t0,
+    )
+    s1 = await container.ledger.get_org_summary("org_hld")
+    assert s1["prepaid_credits_nanos"] == usd_to_nanos("3.00")
+    assert s1["held_credits_nanos"] == usd_to_nanos("2.00")
+
+    # 2. Settle h1 via usage costing $0.45 -> $1.55 released back to prepaid ($4.55 total)
+    await container.metering.ingest_usage(
+        org_id="org_hld",
+        idempotency_key="u_h1",
+        request_id="req_h1",
+        model="claude-sonnet-4-5",
+        input_tokens=50_000,  # $0.15
+        output_tokens=20_000,  # $0.30
+        hold_id=h1.id,
+        event_timestamp=t0 + timedelta(seconds=10),
+    )
+    s2 = await container.ledger.get_org_summary("org_hld")
+    assert s2["prepaid_credits_nanos"] == usd_to_nanos("4.55")
+    assert s2["held_credits_nanos"] == 0
+
+    # Re-settling an already settled hold must fail cleanly
+    with pytest.raises(InvalidHoldStateError):
+        await container.holds.settle_hold(hold_id=h1.id, actual_cost_nanos=100)
+
+    # 3. Place $4.00 hold -> trying a second $1.00 hold fails (only $0.55 left)
+    h2 = await container.holds.place_hold(
+        org_id="org_hld",
+        model="claude-opus-4-5",
+        estimated_max_nanos=usd_to_nanos("4.00"),
+        idempotency_key="h2",
+        ttl_seconds=30,
+        now=t0,
+    )
+    with pytest.raises(InsufficientCreditsError):
+        await container.holds.place_hold(
+            org_id="org_hld",
+            model="claude-opus-4-5",
+            estimated_max_nanos=usd_to_nanos("1.00"),
+            idempotency_key="h3_over_budget",
+            ttl_seconds=30,
+            now=t0,
+        )
+
+    # 4. TTL sweeper expires h2 after 31s -> full $4.55 restored
+    swept = await container.holds.sweep_expired_holds(as_of=t0 + timedelta(seconds=31))
+    assert len(swept) == 1 and swept[0].id == h2.id and swept[0].status == "EXPIRED"
+    s3 = await container.ledger.get_org_summary("org_hld")
+    assert s3["prepaid_credits_nanos"] == usd_to_nanos("4.55")
+    assert s3["held_credits_nanos"] == 0
+
+    recon = await container.reconciliation.run_reconciliation()
+    assert recon.run.status == "CLEAN"
