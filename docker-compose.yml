@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tokenledger
+      POSTGRES_PASSWORD: tokenledger_dev_password
+      POSTGRES_DB: tokenledger
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./services/ledger/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tokenledger -d tokenledger"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  ledger-api:
+    build:
+      context: ./services/ledger
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://tokenledger:tokenledger_dev_password@postgres:5432/tokenledger
+      STRIPE_WEBHOOK_SECRET: whsec_local_dev_secret
+      CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  console:
+    build:
+      context: ./apps/console
+      dockerfile: Dockerfile
+    environment:
+      NEXT_PUBLIC_LEDGER_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - ledger-api
+
+volumes:
+  pgdata:
