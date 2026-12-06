@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,15 +50,15 @@ class PostingLine:
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _normalize_dt(dt: datetime | None) -> datetime:
     if dt is None:
         return _utcnow()
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class LedgerService:
@@ -249,10 +249,10 @@ class LedgerService:
             if org is None:
                 raise EntityNotFoundError(f"Organization not found: {org_id}")
             accs = (
-                await session.execute(
-                    select(LedgerAccount).where(LedgerAccount.org_id == org_id)
-                )
-            ).scalars().all()
+                (await session.execute(select(LedgerAccount).where(LedgerAccount.org_id == org_id)))
+                .scalars()
+                .all()
+            )
             by_id = {a.id: a.balance_nanos for a in accs}
             prepaid = by_id.get(org_prepaid_account(org_id), 0)
             held = by_id.get(org_held_account(org_id), 0)
@@ -287,9 +287,7 @@ class LedgerService:
                 delta = ln.amount_nanos if ln.side == normals[ln.account_id] else -ln.amount_nanos
                 replayed[ln.account_id] += delta
 
-            materialized_drift = sum(
-                abs(a.balance_nanos - replayed[a.id]) for a in accs
-            )
+            materialized_drift = sum(abs(a.balance_nanos - replayed[a.id]) for a in accs)
             return {
                 "balanced": (total_debits == total_credits) and (materialized_drift == 0),
                 "total_debits_nanos": total_debits,

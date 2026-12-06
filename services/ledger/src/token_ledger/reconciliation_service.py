@@ -79,7 +79,11 @@ class ReconciliationService:
             for se in stripe_events:
                 if se.journal_entry_id:
                     stripe_journal_ids.add(se.journal_entry_id)
-                if se.event_type in ("invoice.paid", "payment_intent.succeeded", "charge.dispute.won"):
+                if se.event_type in (
+                    "invoice.paid",
+                    "payment_intent.succeeded",
+                    "charge.dispute.won",
+                ):
                     stripe_webhook_net += se.amount_nanos
                 elif se.event_type in ("charge.refunded", "charge.dispute.created"):
                     stripe_webhook_net -= se.amount_nanos
@@ -97,30 +101,42 @@ class ReconciliationService:
 
             if external_stripe_net_settled_nanos is not None:
                 # Finance provided actual Stripe settlement export — detect any missing/unprocessed webhooks!
-                stripe_diff = (external_stripe_net_settled_nanos + direct_prepaid_grants) - actual_clearing
+                stripe_diff = (
+                    external_stripe_net_settled_nanos + direct_prepaid_grants
+                ) - actual_clearing
             else:
                 stripe_diff = expected_clearing - actual_clearing
 
             # 3. Active Holds vs. SUM(org:*:held_credits)
             active_holds = (
-                await session.execute(select(CreditHold).where(CreditHold.status == "ACTIVE"))
-            ).scalars().all()
+                (await session.execute(select(CreditHold).where(CreditHold.status == "ACTIVE")))
+                .scalars()
+                .all()
+            )
             active_holds_sum = sum(h.held_nanos for h in active_holds)
 
             held_accs = (
-                await session.execute(
-                    select(LedgerAccount).where(LedgerAccount.id.like("org:%:held_credits"))
+                (
+                    await session.execute(
+                        select(LedgerAccount).where(LedgerAccount.id.like("org:%:held_credits"))
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             ledger_held_sum = sum(a.balance_nanos for a in held_accs)
             holds_diff = active_holds_sum - ledger_held_sum
 
             # 4. Grant remaining conservation check: prepaid + held vs SUM(grants.remaining)
             prepaid_accs = (
-                await session.execute(
-                    select(LedgerAccount).where(LedgerAccount.id.like("org:%:prepaid_credits"))
+                (
+                    await session.execute(
+                        select(LedgerAccount).where(LedgerAccount.id.like("org:%:prepaid_credits"))
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             ledger_prepaid_sum = sum(a.balance_nanos for a in prepaid_accs)
             grants_remaining_sum = sum(g.remaining_nanos for g in grants)
             grant_backing_diff = (ledger_prepaid_sum + ledger_held_sum) - grants_remaining_sum
@@ -168,10 +184,14 @@ class ReconciliationService:
     async def list_runs(self, limit: int = 20) -> list[ReconciliationRun]:
         async with self.db.session_factory() as session:
             rows = (
-                await session.execute(
-                    select(ReconciliationRun)
-                    .order_by(ReconciliationRun.created_at.desc())
-                    .limit(limit)
+                (
+                    await session.execute(
+                        select(ReconciliationRun)
+                        .order_by(ReconciliationRun.created_at.desc())
+                        .limit(limit)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return list(rows)

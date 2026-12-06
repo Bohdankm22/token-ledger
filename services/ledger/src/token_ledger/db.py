@@ -67,6 +67,7 @@ class Database:
             connect_args=connect_args,
         )
         if self.is_sqlite:
+
             @event.listens_for(self.engine.sync_engine, "connect")
             def _set_sqlite_pragmas(dbapi_conn, _conn_record):  # type: ignore[no-untyped-def]
                 cursor = dbapi_conn.cursor()
@@ -98,9 +99,13 @@ class Database:
         On SQLite, the per-database write lock + sorted key locks provide identical linearizability.
         """
         if self.is_sqlite:
-            async with self._sqlite_write_lock, self.lock_manager.acquire_sorted(lock_keys):
-                async with self.session_factory() as session, session.begin():
-                    yield session
+            async with (
+                self._sqlite_write_lock,
+                self.lock_manager.acquire_sorted(lock_keys),
+                self.session_factory() as session,
+                session.begin(),
+            ):
+                yield session
         else:
             async with self.session_factory() as session, session.begin():
                 yield session

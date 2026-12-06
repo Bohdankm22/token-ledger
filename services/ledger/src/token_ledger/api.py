@@ -7,7 +7,7 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -131,14 +131,24 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             postpaid_credit_limit_nanos=usd_to_nanos(body.postpaid_credit_limit_usd),
             soft_alert_threshold_bps=body.soft_alert_threshold_bps,
         )
-        return {"org_id": org.id, "name": org.name, "summary": await container.ledger.get_org_summary(org.id)}
+        return {
+            "org_id": org.id,
+            "name": org.name,
+            "summary": await container.ledger.get_org_summary(org.id),
+        }
 
     @app.get("/v1/orgs")
     async def list_orgs() -> dict[str, object]:
         async with container.db.session_factory() as session:
             orgs = (
-                await session.execute(select(Organization).order_by(Organization.created_at.desc()))
-            ).scalars().all()
+                (
+                    await session.execute(
+                        select(Organization).order_by(Organization.created_at.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
         summaries = [await container.ledger.get_org_summary(o.id) for o in orgs]
         return {"orgs": summaries}
 
@@ -280,7 +290,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             batch_discount_bps=body.batch_discount_bps,
             effective_from=body.effective_from,
         )
-        return {"pricing_version_id": pv.id, "model": pv.model, "effective_from": pv.effective_from.isoformat()}
+        return {
+            "pricing_version_id": pv.id,
+            "model": pv.model,
+            "effective_from": pv.effective_from.isoformat(),
+        }
 
     @app.post("/v1/usage/events", status_code=201)
     async def ingest_usage(body: IngestUsageRequest) -> dict[str, object]:
@@ -315,7 +329,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         stripe_signature: str = Header(default="", alias="Stripe-Signature"),
     ) -> dict[str, object]:
         raw = await request.body()
-        res = await container.stripe.process_webhook(raw_body=raw, signature_header=stripe_signature)
+        res = await container.stripe.process_webhook(
+            raw_body=raw, signature_header=stripe_signature
+        )
         return {
             "stripe_event_id": res.event.stripe_event_id,
             "event_type": res.event.event_type,
@@ -331,7 +347,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             if body and body.external_stripe_net_settled_usd is not None
             else None
         )
-        rep = await container.reconciliation.run_reconciliation(external_stripe_net_settled_nanos=ext)
+        rep = await container.reconciliation.run_reconciliation(
+            external_stripe_net_settled_nanos=ext
+        )
         return {
             "run_id": rep.run.id,
             "status": rep.run.status,
@@ -352,7 +370,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             entries = (await session.execute(stmt)).scalars().all()
             e_ids = [e.id for e in entries]
             lines = (
-                (await session.execute(select(LedgerLine).where(LedgerLine.journal_entry_id.in_(e_ids))))
+                (
+                    await session.execute(
+                        select(LedgerLine).where(LedgerLine.journal_entry_id.in_(e_ids))
+                    )
+                )
                 .scalars()
                 .all()
                 if e_ids
@@ -388,15 +410,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         invariants = await container.ledger.verify_global_invariants()
         async with container.db.session_factory() as session:
             sys_accs = (
-                await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None)))
-            ).scalars().all()
+                (await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None))))
+                .scalars()
+                .all()
+            )
             usage_cnt = len((await session.execute(select(UsageEvent.id))).scalars().all())
             stripe_cnt = len((await session.execute(select(StripeEvent.id))).scalars().all())
             grants_cnt = len((await session.execute(select(CreditGrant.id))).scalars().all())
         return {
             "invariants": invariants,
             "system_accounts": {
-                a.id: {"balance_nanos": a.balance_nanos, "balance_usd": nanos_to_usd_str(a.balance_nanos)}
+                a.id: {
+                    "balance_nanos": a.balance_nanos,
+                    "balance_usd": nanos_to_usd_str(a.balance_nanos),
+                }
                 for a in sys_accs
             },
             "counts": {
@@ -419,7 +446,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
         if body.scenario == "concurrency_holds":
             # Grant $10.00 promo (expiring soon) + $10.00 prepaid, then fire N concurrent $1.00 holds!
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             await container.credits.grant_credits(
                 org_id=org_id,
                 amount_nanos=usd_to_nanos("10.00"),
@@ -485,7 +512,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             ).encode()
             sig = sign_stripe_payload(payload, c.stripe_webhook_secret)
             results = await asyncio.gather(
-                *[container.stripe.process_webhook(raw_body=payload, signature_header=sig) for _ in range(15)]
+                *[
+                    container.stripe.process_webhook(raw_body=payload, signature_header=sig)
+                    for _ in range(15)
+                ]
             )
             replays = sum(1 for r in results if r.idempotent_replay)
             recon = await container.reconciliation.run_reconciliation()
@@ -500,9 +530,25 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
         # chargeback_lifecycle: Top-up $50 -> Dispute Created ($50, freezes org) -> Dispute Lost ($50 chargeback)
         steps = [
-            ("invoice.paid", f"evt_pay_{run_tag}", {"id": f"in_{run_tag}", "amount_paid": 5000, "metadata": {"org_id": org_id}}),
-            ("charge.dispute.created", f"evt_disp_{run_tag}", {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id, "auto_freeze": "true"}}),
-            ("charge.dispute.lost", f"evt_lost_{run_tag}", {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id}}),
+            (
+                "invoice.paid",
+                f"evt_pay_{run_tag}",
+                {"id": f"in_{run_tag}", "amount_paid": 5000, "metadata": {"org_id": org_id}},
+            ),
+            (
+                "charge.dispute.created",
+                f"evt_disp_{run_tag}",
+                {
+                    "id": f"dp_{run_tag}",
+                    "amount": 5000,
+                    "metadata": {"org_id": org_id, "auto_freeze": "true"},
+                },
+            ),
+            (
+                "charge.dispute.lost",
+                f"evt_lost_{run_tag}",
+                {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id}},
+            ),
         ]
         for etype, eid, obj in steps:
             raw = json.dumps({"id": eid, "type": etype, "data": {"object": obj}}).encode()

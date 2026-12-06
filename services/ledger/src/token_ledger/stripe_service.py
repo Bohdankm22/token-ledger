@@ -17,7 +17,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 
@@ -124,7 +124,9 @@ class StripeService:
         )
         amount_nanos = cents_to_nanos(amount_cents)
         if amount_nanos <= 0:
-            raise ValueError(f"Stripe event {stripe_event_id} has non-positive amount: {amount_cents}")
+            raise ValueError(
+                f"Stripe event {stripe_event_id} has non-positive amount: {amount_cents}"
+            )
         if not org_id:
             raise ValueError(f"Stripe event {stripe_event_id} missing metadata.org_id")
 
@@ -152,14 +154,16 @@ class StripeService:
             if org is None:
                 raise EntityNotFoundError(f"Organization not found for Stripe event: {org_id}")
 
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             journal_id: str | None = None
 
             if event_type in ("invoice.paid", "payment_intent.succeeded"):
                 # Apply incoming payment to postpaid AR first, then credit surplus as prepaid grant
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 prepaid_acc_id = org_prepaid_account(org_id)
-                accs = await self.ledger.lock_accounts(session, [ar_acc_id, prepaid_acc_id, SYS_STRIPE_CLEARING])
+                accs = await self.ledger.lock_accounts(
+                    session, [ar_acc_id, prepaid_acc_id, SYS_STRIPE_CLEARING]
+                )
                 ar_owed = max(0, accs[ar_acc_id].balance_nanos)
                 ar_payment = min(amount_nanos, ar_owed)
                 prepaid_topup = amount_nanos - ar_payment
@@ -202,7 +206,9 @@ class StripeService:
                 accs = await self.ledger.lock_accounts(
                     session, [prepaid_acc_id, SYS_USAGE_REVENUE, SYS_STRIPE_CLEARING]
                 )
-                refundable_from_prepaid = min(amount_nanos, max(0, accs[prepaid_acc_id].balance_nanos))
+                refundable_from_prepaid = min(
+                    amount_nanos, max(0, accs[prepaid_acc_id].balance_nanos)
+                )
                 from_revenue = amount_nanos - refundable_from_prepaid
 
                 lines = [PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos)]
@@ -226,16 +232,20 @@ class StripeService:
                 # Reduce remaining PREPAID grants to keep grant invariant aligned
                 if refundable_from_prepaid > 0:
                     grants = (
-                        await session.execute(
-                            select(CreditGrant)
-                            .where(
-                                CreditGrant.org_id == org_id,
-                                CreditGrant.grant_type == "PREPAID",
-                                CreditGrant.remaining_nanos > 0,
+                        (
+                            await session.execute(
+                                select(CreditGrant)
+                                .where(
+                                    CreditGrant.org_id == org_id,
+                                    CreditGrant.grant_type == "PREPAID",
+                                    CreditGrant.remaining_nanos > 0,
+                                )
+                                .order_by(CreditGrant.created_at.desc())
                             )
-                            .order_by(CreditGrant.created_at.desc())
                         )
-                    ).scalars().all()
+                        .scalars()
+                        .all()
+                    )
                     rem = refundable_from_prepaid
                     for g in grants:
                         if rem <= 0:

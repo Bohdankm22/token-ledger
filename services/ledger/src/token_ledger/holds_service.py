@@ -14,7 +14,7 @@ Applies payment-card authorization-hold semantics to streaming LLM & agentic AI 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,13 +39,13 @@ from token_ledger.models import CreditHold, Organization
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _norm(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 class HoldsService:
@@ -273,7 +273,9 @@ class HoldsService:
 
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
-        async with self.db.transaction(lock_keys=[org_id, hold_id, prepaid_acc_id, held_acc_id]) as session:
+        async with self.db.transaction(
+            lock_keys=[org_id, hold_id, prepaid_acc_id, held_acc_id]
+        ) as session:
             stmt = select(CreditHold).where(CreditHold.id == hold_id)
             if not self.db.is_sqlite:
                 stmt = stmt.with_for_update()
@@ -312,10 +314,10 @@ class HoldsService:
         now = _norm(as_of) if as_of is not None else _utcnow()
         async with self.db.session_factory() as session:
             active_holds = (
-                await session.execute(
-                    select(CreditHold).where(CreditHold.status == "ACTIVE")
-                )
-            ).scalars().all()
+                (await session.execute(select(CreditHold).where(CreditHold.status == "ACTIVE")))
+                .scalars()
+                .all()
+            )
             expired_ids = [h.id for h in active_holds if _norm(h.expires_at) <= now]
 
         swept: list[CreditHold] = []

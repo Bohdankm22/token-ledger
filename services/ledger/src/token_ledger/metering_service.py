@@ -16,7 +16,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 
@@ -39,10 +39,10 @@ from token_ledger.pricing_service import PricingService
 
 def _norm(dt: datetime | None) -> datetime:
     if dt is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def compute_payload_hash(
@@ -57,7 +57,7 @@ def compute_payload_hash(
     tool_calls: int,
     is_batch: bool,
     hold_id: str | None,
-    event_timestamp: datetime,
+    event_timestamp: datetime | None,
 ) -> str:
     canonical = json.dumps(
         {
@@ -71,7 +71,9 @@ def compute_payload_hash(
             "tool_calls": tool_calls,
             "is_batch": is_batch,
             "hold_id": hold_id,
-            "event_timestamp": _norm(event_timestamp).isoformat(),
+            "event_timestamp": _norm(event_timestamp).isoformat()
+            if event_timestamp is not None
+            else None,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -129,7 +131,7 @@ class MeteringService:
             tool_calls=tool_calls,
             is_batch=is_batch,
             hold_id=hold_id,
-            event_timestamp=eff_ts,
+            event_timestamp=event_timestamp,
         )
 
         # Resolve effective-dated rate before entering write lock
@@ -193,9 +195,13 @@ class MeteringService:
                     PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
                 ]
                 if alloc.prepaid_nanos > 0:
-                    lines.append(PostingLine(org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos))
+                    lines.append(
+                        PostingLine(org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos)
+                    )
                 if alloc.postpaid_nanos > 0:
-                    lines.append(PostingLine(org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos))
+                    lines.append(
+                        PostingLine(org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos)
+                    )
 
                 entry = await self.ledger.post_entry_in_tx(
                     session,

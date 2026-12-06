@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,15 +28,15 @@ from token_ledger.models import CreditGrant, Organization
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _norm(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,9 @@ class CreditsService:
         priority = 1 if grant_type == "PROMOTIONAL" else 10
         eff = _norm(effective_at) or _utcnow()
 
-        async with self.db.transaction(lock_keys=[org_id, debit_account, credit_account]) as session:
+        async with self.db.transaction(
+            lock_keys=[org_id, debit_account, credit_account]
+        ) as session:
             org = await session.get(Organization, org_id)
             if org is None:
                 raise EntityNotFoundError(f"Organization not found: {org_id}")
@@ -151,7 +153,9 @@ class CreditsService:
                     f"Org {org_id} has insufficient prepaid credits "
                     f"(needed={amount_nanos}, available={available_prepaid})."
                 )
-            remaining_credit_line = org.postpaid_credit_limit_nanos - accs[postpaid_acc_id].balance_nanos
+            remaining_credit_line = (
+                org.postpaid_credit_limit_nanos - accs[postpaid_acc_id].balance_nanos
+            )
             if postpaid_portion > remaining_credit_line:
                 raise InsufficientCreditsError(
                     f"Org {org_id} exceeded prepaid + postpaid limit "
@@ -159,7 +163,10 @@ class CreditsService:
                     f"remaining_postpaid={remaining_credit_line})."
                 )
 
-        if org.spend_limit_nanos > 0 and accs[postpaid_acc_id].balance_nanos + postpaid_portion > org.spend_limit_nanos:
+        if (
+            org.spend_limit_nanos > 0
+            and accs[postpaid_acc_id].balance_nanos + postpaid_portion > org.spend_limit_nanos
+        ):
             raise SpendCapExceededError(
                 f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
             )
@@ -176,12 +183,16 @@ class CreditsService:
         grants = list((await session.execute(stmt)).scalars().all())
         # Filter unexpired & sort strictly by (priority, expires_at NULLS LAST, created_at)
         active_grants = [
-            g for g in grants if g.expires_at is None or _norm(g.expires_at) > now  # type: ignore[operator]
+            g
+            for g in grants
+            if g.expires_at is None or _norm(g.expires_at) > now  # type: ignore[operator]
         ]
         active_grants.sort(
             key=lambda g: (
                 g.priority,
-                _norm(g.expires_at) if g.expires_at is not None else datetime.max.replace(tzinfo=timezone.utc),
+                _norm(g.expires_at)
+                if g.expires_at is not None
+                else datetime.max.replace(tzinfo=UTC),
                 _norm(g.created_at) or now,
             )
         )
@@ -213,10 +224,14 @@ class CreditsService:
     async def list_grants(self, org_id: str) -> list[CreditGrant]:
         async with self.db.session_factory() as session:
             rows = (
-                await session.execute(
-                    select(CreditGrant)
-                    .where(CreditGrant.org_id == org_id)
-                    .order_by(CreditGrant.priority.asc(), CreditGrant.created_at.asc())
+                (
+                    await session.execute(
+                        select(CreditGrant)
+                        .where(CreditGrant.org_id == org_id)
+                        .order_by(CreditGrant.priority.asc(), CreditGrant.created_at.asc())
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return list(rows)

@@ -8,7 +8,7 @@ active when the API request actually occurred.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 
@@ -22,8 +22,8 @@ def _norm(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 DEFAULT_CLAUDE_RATES: list[dict[str, object]] = [
@@ -71,7 +71,7 @@ class PricingService:
         self.db = db
 
     async def bootstrap_default_catalog(self) -> None:
-        epoch = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        epoch = datetime(2025, 1, 1, tzinfo=UTC)
         async with self.db.transaction(lock_keys=["pricing_catalog"]) as session:
             for item in DEFAULT_CLAUDE_RATES:
                 if await session.get(PricingVersion, str(item["id"])) is None:
@@ -119,12 +119,16 @@ class PricingService:
         assert eff is not None
         async with self.db.transaction(lock_keys=[f"pricing:{model}"]) as session:
             existing = (
-                await session.execute(
-                    select(PricingVersion)
-                    .where(PricingVersion.model == model)
-                    .order_by(PricingVersion.effective_from.asc())
+                (
+                    await session.execute(
+                        select(PricingVersion)
+                        .where(PricingVersion.model == model)
+                        .order_by(PricingVersion.effective_from.asc())
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             for pv in existing:
                 if pv.effective_to is None and _norm(pv.effective_from) < eff:  # type: ignore[operator]
                     pv.effective_to = eff
@@ -134,7 +138,9 @@ class PricingService:
                 model=model,
                 input_nanos_per_token=usd_per_mtok_to_nanos_per_token(input_usd_per_mtok),
                 output_nanos_per_token=usd_per_mtok_to_nanos_per_token(output_usd_per_mtok),
-                cache_write_nanos_per_token=usd_per_mtok_to_nanos_per_token(cache_write_usd_per_mtok),
+                cache_write_nanos_per_token=usd_per_mtok_to_nanos_per_token(
+                    cache_write_usd_per_mtok
+                ),
                 cache_read_nanos_per_token=usd_per_mtok_to_nanos_per_token(cache_read_usd_per_mtok),
                 tool_call_nanos=usd_to_nanos(tool_call_usd),
                 batch_discount_bps=batch_discount_bps,
@@ -147,17 +153,23 @@ class PricingService:
             await session.flush()
             return new_pv
 
-    async def resolve_rate(self, model: str, event_timestamp: datetime) -> tuple[PricingVersion, TokenPricingRate]:
+    async def resolve_rate(
+        self, model: str, event_timestamp: datetime
+    ) -> tuple[PricingVersion, TokenPricingRate]:
         ts = _norm(event_timestamp)
         assert ts is not None
         async with self.db.session_factory() as session:
             versions = (
-                await session.execute(
-                    select(PricingVersion)
-                    .where(PricingVersion.model == model)
-                    .order_by(PricingVersion.effective_from.desc())
+                (
+                    await session.execute(
+                        select(PricingVersion)
+                        .where(PricingVersion.model == model)
+                        .order_by(PricingVersion.effective_from.desc())
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
 
             for pv in versions:
                 start = _norm(pv.effective_from)
@@ -174,15 +186,21 @@ class PricingService:
                         long_context_threshold=pv.long_context_threshold,
                         long_context_multiplier_bps=pv.long_context_multiplier_bps,
                     )
-        raise PricingNotFoundError(f"No active pricing version for model '{model}' at {ts.isoformat()}")
+        raise PricingNotFoundError(
+            f"No active pricing version for model '{model}' at {ts.isoformat()}"
+        )
 
     async def list_versions(self) -> list[PricingVersion]:
         async with self.db.session_factory() as session:
             rows = (
-                await session.execute(
-                    select(PricingVersion).order_by(
-                        PricingVersion.model.asc(), PricingVersion.effective_from.desc()
+                (
+                    await session.execute(
+                        select(PricingVersion).order_by(
+                            PricingVersion.model.asc(), PricingVersion.effective_from.desc()
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             return list(rows)

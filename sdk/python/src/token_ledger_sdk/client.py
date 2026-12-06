@@ -14,7 +14,7 @@ Usage:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -61,7 +61,9 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def release_hold(self, hold_id: str, reason: str = "upstream_llm_error") -> dict[str, Any]:
+    async def release_hold(
+        self, hold_id: str, reason: str = "upstream_llm_error"
+    ) -> dict[str, Any]:
         resp = await self._client.post(
             f"/v1/holds/{hold_id}/release",
             json={"reason": reason},
@@ -143,7 +145,7 @@ class MeteredAnthropicClient:
             "tool_calls": tool_calls,
             "is_batch": is_batch,
             "hold_id": hold_id,
-            "event_timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_timestamp": datetime.now(UTC).isoformat(),
         }
         settlement = await self.dlq.send_with_retry(
             idempotency_key=payload["idempotency_key"],
