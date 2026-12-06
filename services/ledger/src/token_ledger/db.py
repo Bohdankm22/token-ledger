@@ -14,7 +14,7 @@ import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -59,13 +59,22 @@ class Database:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.is_sqlite = database_url.startswith("sqlite")
-        connect_args = {"timeout": 30} if self.is_sqlite else {}
-        self.engine: AsyncEngine = create_async_engine(
-            database_url,
-            echo=False,
-            pool_pre_ping=True,
-            connect_args=connect_args,
-        )
+        if self.is_sqlite:
+            self.engine: AsyncEngine = create_async_engine(
+                database_url,
+                echo=False,
+                pool_pre_ping=True,
+                connect_args={"timeout": 30},
+            )
+        else:
+            self.engine = create_async_engine(
+                database_url,
+                echo=False,
+                pool_pre_ping=True,
+                pool_size=20,
+                max_overflow=30,
+                pool_timeout=60,
+            )
         if self.is_sqlite:
 
             @event.listens_for(self.engine.sync_engine, "connect")
@@ -88,6 +97,11 @@ class Database:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
+    async def reset_schema(self) -> None:
+        async with self.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+
     async def dispose(self) -> None:
         await self.engine.dispose()
 
@@ -95,7 +109,9 @@ class Database:
     async def transaction(self, lock_keys: Iterable[str] = ()) -> AsyncIterator[AsyncSession]:
         """Execute a serialized, deadlock-free ACID transaction.
 
-        On PostgreSQL, rows are locked with `SELECT ... FOR UPDATE` in sorted account_id order.
+        On PostgreSQL, transaction-scoped advisory locks (`pg_advisory_xact_lock`) are acquired
+        in sorted key order before row mutations (plus `SELECT ... FOR UPDATE` on ledger accounts),
+        eliminating deadlocks and duplicate-insert races across multiple API replicas.
         On SQLite, the per-database write lock + sorted key locks provide identical linearizability.
         """
         if self.is_sqlite:
@@ -107,5 +123,11 @@ class Database:
             ):
                 yield session
         else:
+            sorted_keys = sorted(set(lock_keys))
             async with self.session_factory() as session, session.begin():
+                for key in sorted_keys:
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
+                        {"k": key},
+                    )
                 yield session

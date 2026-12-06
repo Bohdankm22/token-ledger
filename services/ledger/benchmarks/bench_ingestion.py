@@ -25,7 +25,10 @@ async def run_benchmark(n_events: int = 500, concurrency: int = 25) -> None:
             os.environ.get("BENCH_DATABASE_URL") or f"sqlite+aiosqlite:///{Path(tmp) / 'bench.db'}"
         )
         c = build_container(Settings(database_url=db_url))
-        await c.db.init_schema()
+        if not c.db.is_sqlite:
+            await c.db.reset_schema()
+        else:
+            await c.db.init_schema()
         await c.ledger.bootstrap_system_accounts()
         await c.pricing.bootstrap_default_catalog()
         await c.ledger.create_organization(org_id="org_bench", name="Benchmark Org")

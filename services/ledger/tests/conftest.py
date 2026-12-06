@@ -20,7 +20,10 @@ async def container(tmp_path: Path) -> AsyncIterator[LedgerContainer]:
         default_hold_ttl_seconds=60,
     )
     c = build_container(cfg)
-    await c.db.init_schema()
+    if not c.db.is_sqlite:
+        await c.db.reset_schema()
+    else:
+        await c.db.init_schema()
     await c.ledger.bootstrap_system_accounts()
     await c.pricing.bootstrap_default_catalog()
     yield c

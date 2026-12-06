@@ -21,7 +21,7 @@ bench:
 	PYTHONPATH=services/ledger/src:sdk/python/src $(PYTHON) services/ledger/benchmarks/bench_ingestion.py
 
 lint:
-	$(RUFF) check services/ledger/src services/ledger/tests sdk/python/src
+	$(RUFF) check --config services/ledger/pyproject.toml services/ledger/src services/ledger/tests services/ledger/benchmarks sdk/python/src
 
 docker-up:
 	docker compose up --build
