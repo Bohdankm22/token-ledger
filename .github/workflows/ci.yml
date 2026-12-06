@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ledger-ci:
+    name: Python Ledger + SDK (SQLite WAL & PostgreSQL 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tokenledger
+          POSTGRES_PASSWORD: tokenledger_ci_password
+          POSTGRES_DB: tokenledger_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tokenledger -d tokenledger_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ledger service and SDK dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./services/ledger[dev]" -e "./sdk/python"
+
+      - name: Lint and format check (ruff)
+        run: |
+          ruff check --config services/ledger/pyproject.toml services/ledger/src services/ledger/tests services/ledger/benchmarks sdk/python/src
+          ruff format --config services/ledger/pyproject.toml --check services/ledger/src services/ledger/tests services/ledger/benchmarks sdk/python/src
+
+      - name: Run pytest suite against embedded SQLite WAL
+        env:
+          PYTHONPATH: services/ledger/src:sdk/python/src
+        run: pytest services/ledger/tests -v
+
+      - name: Run pytest suite against PostgreSQL 16 (SELECT ... FOR UPDATE)
+        env:
+          PYTHONPATH: services/ledger/src:sdk/python/src
+          TEST_DATABASE_URL: postgresql+asyncpg://tokenledger:tokenledger_ci_password@localhost:5432/tokenledger_test
+        run: pytest services/ledger/tests -v
+
+      - name: Run hold+settle latency benchmark against PostgreSQL 16
+        env:
+          PYTHONPATH: services/ledger/src:sdk/python/src
+          BENCH_DATABASE_URL: postgresql+asyncpg://tokenledger:tokenledger_ci_password@localhost:5432/tokenledger_test
+        run: python services/ledger/benchmarks/bench_ingestion.py
+
+  console-ci:
+    name: Next.js TypeScript Console Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/console
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript & production build check
+        run: npm run build
