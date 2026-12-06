@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "token-ledger-sdk"
+version = "0.1.0"
+description = "Drop-in MeteredAnthropicClient wrapper for pre-flight credit holds, streaming usage capture, and idempotent retries."
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
