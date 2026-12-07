@@ -107,3 +107,119 @@ async def test_dlq_captures_and_replays_failed_metering_delivery() -> None:
     assert drained == 1
     assert len(dlq.dead_letters) == 0
     assert delivered == ["k1"]
+
+
+async def test_durable_dlq_persists_across_restart_and_streaming_client(
+    api_client: httpx.AsyncClient,
+    tmp_path,  # type: ignore[no-untyped-def]
+) -> None:
+    await api_client.post("/v1/orgs", json={"org_id": "org_stream", "name": "Stream Corp"})
+    await api_client.post("/v1/orgs/org_stream/credits", json={"amount_usd": "10.00"})
+
+    # 1. Durable JSONL DLQ survives restart
+    dlq_file = tmp_path / "dlq" / "events.jsonl"
+    dlq1 = RetryDeadLetterQueue(max_attempts=2, base_backoff_seconds=0.001, storage_path=dlq_file)
+
+    async def fail_once(_p: dict) -> dict:
+        raise ConnectionError("ledger_down")
+
+    await dlq1.send_with_retry(
+        idempotency_key="persist_k1",
+        payload={"idempotency_key": "persist_k1", "value": 42},
+        sender=fail_once,
+    )
+    assert dlq_file.exists()
+
+    # Simulate process restart by constructing a new RetryDeadLetterQueue on same storage_path
+    dlq2 = RetryDeadLetterQueue(storage_path=dlq_file)
+    assert len(dlq2.dead_letters) == 1
+    assert dlq2.dead_letters[0].idempotency_key == "persist_k1"
+    replayed: list[str] = []
+
+    async def ok_sender(p: dict) -> dict:
+        replayed.append(p["idempotency_key"])
+        return {"ok": True}
+
+    assert await dlq2.replay_all(ok_sender) == 1
+    assert len(RetryDeadLetterQueue(storage_path=dlq_file).dead_letters) == 0
+    assert replayed == ["persist_k1"]
+
+    # 2. Streaming context manager: happy path + upstream error auto-release
+    class _FakeStreamCtx:
+        def __init__(self, fail_midstream: bool = False) -> None:
+            self.fail_midstream = fail_midstream
+
+        async def __aenter__(self):  # type: ignore[no-untyped-def]
+            return self
+
+        async def __aexit__(self, *_args):  # type: ignore[no-untyped-def]
+            return None
+
+        async def get_final_message(self) -> _FakeResponse:
+            return _FakeResponse(
+                id="msg_stream_001",
+                usage=_FakeUsage(input_tokens=10_000, output_tokens=2_000),
+            )
+
+    class _FakeStreamMessages:
+        def stream(self, **_kwargs):  # type: ignore[no-untyped-def]
+            return _FakeStreamCtx()
+
+    class _FakeStreamAnthropic:
+        def __init__(self) -> None:
+            self.messages = _FakeStreamMessages()
+
+    async with TokenLedgerClient(http_client=api_client) as ledger_client:
+        metered = MeteredAnthropicClient(
+            _FakeStreamAnthropic(), ledger=ledger_client, org_id="org_stream"
+        )
+        async with metered.messages_stream(
+            model="claude-sonnet-4-5",
+            estimated_max_usd="1.00",
+            messages=[{"role": "user", "content": "stream me"}],
+        ) as stream:
+            assert stream.hold_id is not None
+
+        assert stream.settlement is not None
+        assert stream.settlement["computed_cost_usd"] == "0.060000"
+
+        # Stream raises mid-way -> hold released cleanly & original exception propagates
+        with pytest.raises(RuntimeError, match="client_aborted_stream"):
+            async with metered.messages_stream(
+                model="claude-sonnet-4-5",
+                estimated_max_usd="1.00",
+                messages=[{"role": "user", "content": "abort"}],
+            ):
+                raise RuntimeError("client_aborted_stream")
+
+    summary = (await api_client.get("/v1/orgs/org_stream/summary")).json()
+    assert summary["held_credits_usd"] == "0.000000"
+    assert summary["prepaid_credits_usd"] == "9.940000"
+
+
+async def test_release_hold_network_failure_does_not_mask_upstream_llm_error(
+    api_client: httpx.AsyncClient,
+) -> None:
+    await api_client.post("/v1/orgs", json={"org_id": "org_mask", "name": "Mask Co"})
+    await api_client.post("/v1/orgs/org_mask/credits", json={"amount_usd": "10.00"})
+
+    class _BrokenReleaseLedger(TokenLedgerClient):
+        async def release_hold(self, hold_id: str, reason: str = "", *, org_id: str | None = None):  # type: ignore[override]
+            raise ConnectionError("ledger_unreachable_on_release")
+
+    dlq = RetryDeadLetterQueue(max_attempts=2, base_backoff_seconds=0.001)
+    ledger = _BrokenReleaseLedger(http_client=api_client)
+    metered = MeteredAnthropicClient(
+        _FakeAnthropic(should_fail=True), ledger=ledger, org_id="org_mask", dlq=dlq
+    )
+
+    # Caller MUST still receive the original Anthropic upstream error, NOT ConnectionError
+    with pytest.raises(RuntimeError, match="anthropic_upstream_529_overloaded"):
+        await metered.messages_create(
+            model="claude-sonnet-4-5",
+            estimated_max_usd="1.00",
+            messages=[{"role": "user", "content": "fail"}],
+        )
+    # Failed release_hold was captured safely in the DLQ
+    assert len(dlq.dead_letters) == 1
+    assert dlq.dead_letters[0].operation == "release_hold"
