@@ -225,6 +225,66 @@ class CreditsService:
                 swept.extend(await self.expire_org_grants_in_tx(session, org_id=org_id, as_of=now))
         return swept
 
+    async def offset_excess_ar_from_prepaid_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        org_id: str,
+        effective_at: datetime | None = None,
+    ) -> int:
+        """If `postpaid_ar` exceeds `postpaid_credit_limit_nanos` (e.g., refund under active hold),
+        automatically apply newly available unheld `PREPAID` credits toward the deficit.
+        """
+        org = await session.get(Organization, org_id)
+        if org is None:
+            return 0
+        ar_acc_id = org_postpaid_ar_account(org_id)
+        prepaid_acc_id = org_prepaid_account(org_id)
+        accs = await self.ledger.lock_accounts(session, [ar_acc_id, prepaid_acc_id])
+
+        excess_ar = max(0, accs[ar_acc_id].balance_nanos - org.postpaid_credit_limit_nanos)
+        unheld_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
+        if excess_ar <= 0 or unheld_prepaid <= 0:
+            return 0
+
+        stmt = (
+            select(CreditGrant)
+            .where(
+                CreditGrant.org_id == org_id,
+                CreditGrant.grant_type == "PREPAID",
+                CreditGrant.remaining_nanos > 0,
+            )
+            .order_by(CreditGrant.created_at.desc())
+        )
+        if not self.db.is_sqlite:
+            stmt = stmt.with_for_update()
+        grants = list((await session.execute(stmt)).scalars().all())
+        prepaid_grant_sum = sum(g.remaining_nanos for g in grants)
+        offset = min(excess_ar, unheld_prepaid, prepaid_grant_sum)
+        if offset <= 0:
+            return 0
+
+        rem = offset
+        for g in grants:
+            if rem <= 0:
+                break
+            cut = min(g.remaining_nanos, rem)
+            g.remaining_nanos -= cut
+            rem -= cut
+
+        await self.ledger.post_entry_in_tx(
+            session,
+            entry_type="AR_PREPAID_OFFSET",
+            description=f"Auto-offset refund/AR deficit from released prepaid credits for {org_id}",
+            org_id=org_id,
+            effective_at=_norm(effective_at) or _utcnow(),
+            lines=[
+                PostingLine(prepaid_acc_id, "DEBIT", offset),
+                PostingLine(ar_acc_id, "CREDIT", offset),
+            ],
+        )
+        return offset
+
     async def allocate_usage_funding_in_tx(
         self,
         session: AsyncSession,

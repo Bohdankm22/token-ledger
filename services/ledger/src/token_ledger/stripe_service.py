@@ -3,10 +3,12 @@
 Implements Stripe's `Stripe-Signature: t=...,v1=...` HMAC-SHA256 verification and
 idempotent double-entry accounting across:
 - `invoice.paid` / `payment_intent.succeeded` (settles postpaid AR first, then issues prepaid grant)
-- `charge.refunded` (reverses prepaid credits or recognized revenue cleanly)
+- `charge.refunded` (reverses unheld PREPAID grants cleanly, books refund contra-revenue up to
+  actual recognized org usage, and records customer AR if refunded funds are still locked in holds)
 - `charge.dispute.created` (reclassifies clearing funds to disputed AR; optional auto-freeze)
-- `charge.dispute.won` (returns funds to Stripe clearing)
-- `charge.dispute.lost` (recognizes chargeback loss expense)
+- `charge.dispute.won` (returns funds to Stripe clearing and unfreezes org)
+- `charge.dispute.lost` (claws back unspent PREPAID credits first so `sys:chargeback_loss`
+  reflects true unrecovered consumption loss and deferred revenue is never overstated)
 """
 
 from __future__ import annotations
@@ -19,21 +21,29 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
 from token_ledger.errors import EntityNotFoundError, WebhookSignatureError
 from token_ledger.ledger_service import (
     SYS_CHARGEBACK_LOSS,
+    SYS_REFUND_CONTRA_REVENUE,
     SYS_STRIPE_CLEARING,
-    SYS_USAGE_REVENUE,
     LedgerService,
     PostingLine,
     org_disputed_ar_account,
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import CreditGrant, Organization, StripeEvent
+from token_ledger.models import (
+    CreditGrant,
+    JournalEntry,
+    LedgerLine,
+    Organization,
+    StripeEvent,
+    UsageEvent,
+)
 from token_ledger.money import cents_to_nanos
 
 
@@ -94,6 +104,57 @@ class StripeService:
         self.ledger = ledger
         self.webhook_secret = webhook_secret
 
+    async def _lock_prepaid_grants(self, session: AsyncSession, org_id: str) -> list[CreditGrant]:
+        stmt = (
+            select(CreditGrant)
+            .where(
+                CreditGrant.org_id == org_id,
+                CreditGrant.grant_type == "PREPAID",
+                CreditGrant.remaining_nanos > 0,
+            )
+            .order_by(CreditGrant.created_at.desc())
+        )
+        if not self.db.is_sqlite:
+            stmt = stmt.with_for_update()
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    def _cut_grants(grants: list[CreditGrant], amount_nanos: int) -> None:
+        rem = amount_nanos
+        for g in grants:
+            if rem <= 0:
+                break
+            cut = min(g.remaining_nanos, rem)
+            g.remaining_nanos -= cut
+            rem -= cut
+
+    async def _org_refundable_usage_nanos(self, session: AsyncSession, org_id: str) -> int:
+        recognized = int(
+            (
+                await session.execute(
+                    select(func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0)).where(
+                        UsageEvent.org_id == org_id
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        already_refunded = int(
+            (
+                await session.execute(
+                    select(func.coalesce(func.sum(LedgerLine.amount_nanos), 0))
+                    .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                    .where(
+                        JournalEntry.org_id == org_id,
+                        LedgerLine.account_id == SYS_REFUND_CONTRA_REVENUE,
+                        LedgerLine.side == "DEBIT",
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        return max(0, recognized - already_refunded)
+
     async def process_webhook(
         self,
         *,
@@ -115,7 +176,6 @@ class StripeService:
         org_id = metadata.get("org_id")
         stripe_object_id = str(data_obj.get("id", stripe_event_id))
 
-        # Stripe expresses amounts in integer cents (amount_paid / amount_refunded / amount)
         amount_cents = int(
             data_obj.get("amount_paid")
             or data_obj.get("amount_refunded")
@@ -134,7 +194,7 @@ class StripeService:
             f"stripe:{stripe_event_id}",
             org_id,
             SYS_STRIPE_CLEARING,
-            SYS_USAGE_REVENUE,
+            SYS_REFUND_CONTRA_REVENUE,
             SYS_CHARGEBACK_LOSS,
             org_prepaid_account(org_id),
             org_postpaid_ar_account(org_id),
@@ -158,7 +218,6 @@ class StripeService:
             journal_id: str | None = None
 
             if event_type in ("invoice.paid", "payment_intent.succeeded"):
-                # Apply incoming payment to postpaid AR first, then credit surplus as prepaid grant
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 prepaid_acc_id = org_prepaid_account(org_id)
                 accs = await self.ledger.lock_accounts(
@@ -203,19 +262,36 @@ class StripeService:
 
             elif event_type == "charge.refunded":
                 prepaid_acc_id = org_prepaid_account(org_id)
+                ar_acc_id = org_postpaid_ar_account(org_id)
                 accs = await self.ledger.lock_accounts(
-                    session, [prepaid_acc_id, SYS_USAGE_REVENUE, SYS_STRIPE_CLEARING]
+                    session,
+                    [ar_acc_id, prepaid_acc_id, SYS_REFUND_CONTRA_REVENUE, SYS_STRIPE_CLEARING],
                 )
+                prepaid_grants = await self._lock_prepaid_grants(session, org_id)
+                prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
+
                 refundable_from_prepaid = min(
-                    amount_nanos, max(0, accs[prepaid_acc_id].balance_nanos)
+                    amount_nanos,
+                    max(0, accs[prepaid_acc_id].balance_nanos),
+                    prepaid_grants_sum,
                 )
-                from_revenue = amount_nanos - refundable_from_prepaid
+                remainder = amount_nanos - refundable_from_prepaid
+
+                refundable_usage = (
+                    await self._org_refundable_usage_nanos(session, org_id) if remainder > 0 else 0
+                )
+                from_contra_revenue = min(remainder, refundable_usage)
+                to_customer_ar = remainder - from_contra_revenue
 
                 lines = [PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos)]
                 if refundable_from_prepaid > 0:
                     lines.append(PostingLine(prepaid_acc_id, "DEBIT", refundable_from_prepaid))
-                if from_revenue > 0:
-                    lines.append(PostingLine(SYS_USAGE_REVENUE, "DEBIT", from_revenue))
+                if from_contra_revenue > 0:
+                    lines.append(
+                        PostingLine(SYS_REFUND_CONTRA_REVENUE, "DEBIT", from_contra_revenue)
+                    )
+                if to_customer_ar > 0:
+                    lines.append(PostingLine(ar_acc_id, "DEBIT", to_customer_ar))
 
                 entry = await self.ledger.post_entry_in_tx(
                     session,
@@ -229,30 +305,8 @@ class StripeService:
                 )
                 journal_id = entry.id
 
-                # Reduce remaining PREPAID grants to keep grant invariant aligned
                 if refundable_from_prepaid > 0:
-                    grants = (
-                        (
-                            await session.execute(
-                                select(CreditGrant)
-                                .where(
-                                    CreditGrant.org_id == org_id,
-                                    CreditGrant.grant_type == "PREPAID",
-                                    CreditGrant.remaining_nanos > 0,
-                                )
-                                .order_by(CreditGrant.created_at.desc())
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
-                    rem = refundable_from_prepaid
-                    for g in grants:
-                        if rem <= 0:
-                            break
-                        cut = min(g.remaining_nanos, rem)
-                        g.remaining_nanos -= cut
-                        rem -= cut
+                    self._cut_grants(prepaid_grants, refundable_from_prepaid)
 
             elif event_type == "charge.dispute.created":
                 entry = await self.ledger.post_entry_in_tx(
@@ -290,6 +344,27 @@ class StripeService:
                 org.is_frozen = False
 
             elif event_type == "charge.dispute.lost":
+                disputed_acc_id = org_disputed_ar_account(org_id)
+                prepaid_acc_id = org_prepaid_account(org_id)
+                accs = await self.ledger.lock_accounts(
+                    session, [disputed_acc_id, prepaid_acc_id, SYS_CHARGEBACK_LOSS]
+                )
+                prepaid_grants = await self._lock_prepaid_grants(session, org_id)
+                prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
+
+                clawback_prepaid = min(
+                    amount_nanos,
+                    max(0, accs[prepaid_acc_id].balance_nanos),
+                    prepaid_grants_sum,
+                )
+                net_loss = amount_nanos - clawback_prepaid
+
+                lines = [PostingLine(disputed_acc_id, "CREDIT", amount_nanos)]
+                if clawback_prepaid > 0:
+                    lines.append(PostingLine(prepaid_acc_id, "DEBIT", clawback_prepaid))
+                if net_loss > 0:
+                    lines.append(PostingLine(SYS_CHARGEBACK_LOSS, "DEBIT", net_loss))
+
                 entry = await self.ledger.post_entry_in_tx(
                     session,
                     entry_type="STRIPE_DISPUTE_LOST",
@@ -298,12 +373,11 @@ class StripeService:
                     reference_id=stripe_object_id,
                     idempotency_key=f"stripe:{stripe_event_id}",
                     effective_at=now,
-                    lines=[
-                        PostingLine(SYS_CHARGEBACK_LOSS, "DEBIT", amount_nanos),
-                        PostingLine(org_disputed_ar_account(org_id), "CREDIT", amount_nanos),
-                    ],
+                    lines=lines,
                 )
                 journal_id = entry.id
+                if clawback_prepaid > 0:
+                    self._cut_grants(prepaid_grants, clawback_prepaid)
             else:
                 raise ValueError(f"Unsupported Stripe event type: {event_type}")
 

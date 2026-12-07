@@ -17,6 +17,7 @@ SYS_STRIPE_CLEARING = "sys:stripe_clearing"
 SYS_PROMO_EXPENSE = "sys:promo_marketing_expense"
 SYS_USAGE_REVENUE = "sys:usage_revenue"
 SYS_CHARGEBACK_LOSS = "sys:chargeback_loss"
+SYS_REFUND_CONTRA_REVENUE = "sys:refund_contra_revenue"
 SYS_EXPIRED_CREDIT_BREAKAGE = "sys:expired_credit_breakage"
 
 SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
@@ -24,6 +25,7 @@ SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
     (SYS_PROMO_EXPENSE, "EXPENSE", "DEBIT"),
     (SYS_USAGE_REVENUE, "REVENUE", "CREDIT"),
     (SYS_CHARGEBACK_LOSS, "EXPENSE", "DEBIT"),
+    (SYS_REFUND_CONTRA_REVENUE, "EXPENSE", "DEBIT"),
     (SYS_EXPIRED_CREDIT_BREAKAGE, "REVENUE", "CREDIT"),
 ]
 
