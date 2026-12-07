@@ -158,6 +158,7 @@ class LedgerService:
         reference_id: str | None = None,
         idempotency_key: str | None = None,
         effective_at: datetime | None = None,
+        locked_accounts: dict[str, LedgerAccount] | None = None,
     ) -> JournalEntry:
         """Atomically validate and post a balanced double-entry journal within an active tx."""
         if len(lines) < 2:
@@ -191,7 +192,13 @@ class LedgerService:
             if existing is not None:
                 return existing
 
-        accounts = await self.lock_accounts(session, [line.account_id for line in lines])
+        needed_ids = sorted({line.account_id for line in lines})
+        accounts: dict[str, LedgerAccount] = {}
+        if locked_accounts:
+            accounts.update(locked_accounts)
+        unloaded_ids = [aid for aid in needed_ids if aid not in accounts]
+        if unloaded_ids:
+            accounts.update(await self.lock_accounts(session, unloaded_ids))
         entry = JournalEntry(
             id=f"je_{uuid.uuid4().hex[:20]}",
             idempotency_key=idempotency_key,

@@ -242,6 +242,7 @@ class StripeService:
                     idempotency_key=f"stripe:{stripe_event_id}",
                     effective_at=now,
                     lines=lines,
+                    locked_accounts=accs,
                 )
                 journal_id = entry.id
 
@@ -270,6 +271,7 @@ class StripeService:
                 prepaid_grants = await self._lock_prepaid_grants(session, org_id)
                 prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
 
+                # Only reverse up to unheld PREPAID balance backed by actual PREPAID grants
                 refundable_from_prepaid = min(
                     amount_nanos,
                     max(0, accs[prepaid_acc_id].balance_nanos),
@@ -277,6 +279,8 @@ class StripeService:
                 )
                 remainder = amount_nanos - refundable_from_prepaid
 
+                # Any remainder up to actual recognized org usage books to contra-revenue;
+                # anything still uncovered (e.g., locked in active holds) books to customer AR.
                 refundable_usage = (
                     await self._org_refundable_usage_nanos(session, org_id) if remainder > 0 else 0
                 )
@@ -302,6 +306,7 @@ class StripeService:
                     idempotency_key=f"stripe:{stripe_event_id}",
                     effective_at=now,
                     lines=lines,
+                    locked_accounts=accs,
                 )
                 journal_id = entry.id
 
@@ -352,6 +357,8 @@ class StripeService:
                 prepaid_grants = await self._lock_prepaid_grants(session, org_id)
                 prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
 
+                # Claw back any remaining unspent PREPAID credits first so deferred revenue
+                # isn't overstated and chargeback_loss reflects true unrecovered consumption.
                 clawback_prepaid = min(
                     amount_nanos,
                     max(0, accs[prepaid_acc_id].balance_nanos),
@@ -374,6 +381,7 @@ class StripeService:
                     idempotency_key=f"stripe:{stripe_event_id}",
                     effective_at=now,
                     lines=lines,
+                    locked_accounts=accs,
                 )
                 journal_id = entry.id
                 if clawback_prepaid > 0:

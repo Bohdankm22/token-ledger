@@ -1,14 +1,15 @@
 """Pre-flight credit reservation engine (HOLD -> SETTLE / RELEASE / EXPIRE).
 
 Applies payment-card authorization-hold semantics to streaming LLM & agentic AI calls:
-1. Before launching an LLM call, reserve worst-case estimated budget (`HOLD`),
-   moving funds from `org:{id}:prepaid_credits` -> `org:{id}:held_credits`.
+1. Before launching an LLM call, reserve worst-case estimated budget (`HOLD`) across
+   unexpired prepaid credits (`prepaid_credits -> held_credits`) and/or enterprise postpaid
+   credit-line headroom (`held_postpaid_nanos`), enforcing `is_frozen` and `spend_limit_nanos`.
 2. When the stream finishes, atomically `SETTLE` exact token cost:
-   - If actual <= held: credit `sys:usage_revenue` with actual and release surplus back to prepaid.
-   - If actual > held: consume the full hold + draw additional prepaid/postpaid funds for overage.
-   - If actual == 0: cleanly release the entire hold back to prepaid.
-3. If the client crashes or cancels before settlement, `RELEASE` or the TTL `sweep_expired_holds`
-   job returns held funds to `org:{id}:prepaid_credits` so customer balances are never stranded.
+   - Enforces hold ownership (`hold.org_id == org_id`).
+   - Permits capturing already-authorized holds even if `org.is_frozen` flipped mid-stream.
+   - Releases unused prepaid surplus or draws extra prepaid/postpaid funding on overage.
+3. If the client crashes or cancels before settlement, `RELEASE` or the SQL-pushed TTL
+   `sweep_expired_holds` job returns held funds cleanly so customer balances are never stranded.
 """
 
 from __future__ import annotations
@@ -82,9 +83,13 @@ class HoldsService:
         held_acc_id = org_held_account(org_id)
         postpaid_acc_id = org_postpaid_ar_account(org_id)
 
-        async with self.db.transaction(
-            lock_keys=[org_id, prepaid_acc_id, held_acc_id, postpaid_acc_id]
-        ) as session:
+        lock_keys = [
+            org_id,
+            prepaid_acc_id,
+            held_acc_id,
+            postpaid_acc_id,
+        ]
+        async with self.db.transaction(lock_keys=lock_keys) as session:
             existing = (
                 await session.execute(
                     select(CreditHold).where(CreditHold.idempotency_key == idempotency_key)
@@ -99,7 +104,7 @@ class HoldsService:
             if org.is_frozen:
                 raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
-            # Lazily sweep expired grants before checking spendable balance
+            # Lazily expire past-due promo/prepaid grants BEFORE evaluating available balance
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
 
             accs = await self.ledger.lock_accounts(
@@ -119,6 +124,7 @@ class HoldsService:
             active_holds_total = int(active_hold_sums[0] or 0)
             active_held_postpaid = int(active_hold_sums[1] or 0)
 
+            # Enforce spend cap across cumulative settled spend + active holds + this hold
             if (
                 org.spend_limit_nanos > 0
                 and org.cumulative_spend_nanos + active_holds_total + estimated_max_nanos
@@ -128,6 +134,7 @@ class HoldsService:
                     f"Org {org_id} would exceed hard spend cap ({org.spend_limit_nanos} nanos)."
                 )
 
+            # Block new holds if org has an uncovered AR deficit exceeding its postpaid credit line
             ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
             effective_prepaid = max(0, available_prepaid - ar_deficit)
             remaining_postpaid = max(
@@ -157,6 +164,7 @@ class HoldsService:
                         PostingLine(prepaid_acc_id, "DEBIT", held_prepaid_nanos),
                         PostingLine(held_acc_id, "CREDIT", held_prepaid_nanos),
                     ],
+                    locked_accounts=accs,
                 )
                 hold_journal_id = entry.id
 
@@ -242,8 +250,8 @@ class HoldsService:
                 )
             return hold, journal_id
 
-        # Allocate FIFO grants valid when the hold was authorized (`hold.created_at`);
-        # permit capturing already-authorized ACTIVE holds even if org froze mid-stream.
+        # Allocate FIFO grants valid when the hold was authorized (`hold.created_at`)
+        # and permit settling already-authorized holds even if org was frozen mid-stream.
         alloc = await self.credits.allocate_usage_funding_in_tx(
             session,
             org_id=org_id,
@@ -288,11 +296,14 @@ class HoldsService:
         hold.settlement_journal_id = entry.id
         hold.resolved_at = ts
         await session.flush()
+
+        # If unused prepaid surplus returned to prepaid_credits, expire past-due grants / offset AR
         if alloc.prepaid_nanos < hold.held_prepaid_nanos:
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
             await self.credits.offset_excess_ar_from_prepaid_in_tx(
                 session, org_id=org_id, effective_at=ts
             )
+
         return hold, entry.id
 
     async def settle_hold(
@@ -304,12 +315,13 @@ class HoldsService:
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
     ) -> CreditHold:
-        # Look up org_id first for deterministic lock keys
-        async with self.db.session_factory() as s:
-            h = await s.get(CreditHold, hold_id)
-            if h is None:
-                raise EntityNotFoundError(f"Hold not found: {hold_id}")
-            org_id = h.org_id
+        org_id = expected_org_id
+        if org_id is None:
+            async with self.db.session_factory() as s:
+                h = await s.get(CreditHold, hold_id)
+                if h is None:
+                    raise EntityNotFoundError(f"Hold not found: {hold_id}")
+                org_id = h.org_id
 
         lock_keys = [
             org_id,
@@ -340,11 +352,13 @@ class HoldsService:
         expected_org_id: str | None = None,
     ) -> CreditHold:
         ts = _norm(now) if now is not None else _utcnow()
-        async with self.db.session_factory() as s:
-            h = await s.get(CreditHold, hold_id)
-            if h is None:
-                raise EntityNotFoundError(f"Hold not found: {hold_id}")
-            org_id = h.org_id
+        org_id = expected_org_id
+        if org_id is None:
+            async with self.db.session_factory() as s:
+                h = await s.get(CreditHold, hold_id)
+                if h is None:
+                    raise EntityNotFoundError(f"Hold not found: {hold_id}")
+                org_id = h.org_id
 
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
@@ -386,10 +400,12 @@ class HoldsService:
                     ],
                 )
                 settlement_journal_id = entry.id
+
             hold.status = target_status
             hold.settlement_journal_id = settlement_journal_id
             hold.resolved_at = ts
             await session.flush()
+
             if hold.held_prepaid_nanos > 0:
                 await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
                 await self.credits.offset_excess_ar_from_prepaid_in_tx(
@@ -401,7 +417,7 @@ class HoldsService:
         self, as_of: datetime | None = None, batch_size: int = 500
     ) -> list[CreditHold]:
         """Expire ACTIVE holds whose `expires_at <= as_of` using SQL index pushdown."""
-        now = _norm(as_of) if as_of is not None else _utcnow()
+        now = _norm(as_of) or _utcnow()
         async with self.db.session_factory() as session:
             stmt = (
                 select(CreditHold.id, CreditHold.org_id)
@@ -426,6 +442,5 @@ class HoldsService:
                     )
                 )
             except InvalidHoldStateError:
-                # Hold was concurrently settled right before sweep locked it — safe no-op
                 continue
         return swept

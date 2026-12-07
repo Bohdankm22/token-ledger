@@ -1,4 +1,4 @@
-"""Credit grants, FIFO expiration drawdown, and spend-cap circuit breaker."""
+"""Credit grants, FIFO expiration drawdown, grant expiry sweeper, and spend-cap circuit breaker."""
 
 from __future__ import annotations
 
@@ -131,7 +131,11 @@ class CreditsService:
         org_id: str,
         as_of: datetime | None = None,
     ) -> list[GrantExpirationResult]:
-        """Reverse expired grants out of `org:<id>:prepaid_credits` up to unheld prepaid balance."""
+        """Reverse expired grants out of `org:<id>:prepaid_credits` up to unheld prepaid balance.
+
+        Preserves `prepaid + held == SUM(credit_grants.remaining_nanos)` and prevents expired
+        promotional grants from authorizing new holds or causing infinite free-compute loops.
+        """
         now = _norm(as_of) or _utcnow()
         stmt = (
             select(CreditGrant)
@@ -179,6 +183,7 @@ class CreditsService:
                     PostingLine(prepaid_acc_id, "DEBIT", expire_amt),
                     PostingLine(contra_account, "CREDIT", expire_amt),
                 ],
+                locked_accounts=accs,
             )
             results.append(
                 GrantExpirationResult(
@@ -282,6 +287,7 @@ class CreditsService:
                 PostingLine(prepaid_acc_id, "DEBIT", offset),
                 PostingLine(ar_acc_id, "CREDIT", offset),
             ],
+            locked_accounts=accs,
         )
         return offset
 
@@ -302,17 +308,19 @@ class CreditsService:
         1. Reject frozen orgs on new/unheld charges (allow settling already-authorized holds).
         2. Lazily expire past-due grants on unheld charges.
         3. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
-        4. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
-        5. Enforce hard spend_limit_nanos across cumulative spend (prepaid + postpaid).
+        4. Spill shortfall to postpaid AR within available postpaid credit headroom.
+        5. Enforce hard `spend_limit_nanos` across total cumulative spend (prepaid + postpaid).
         """
         now = _norm(as_of) or _utcnow()
         grant_cutoff = _norm(grant_validity_as_of) or now
+
         org = await session.get(Organization, org_id)
         if org is None:
             raise EntityNotFoundError(f"Organization not found: {org_id}")
         if org.is_frozen and not allow_frozen_settlement:
             raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
+        # On unheld usage, lazily sweep expired grants so expired promo balances cannot be spent
         if from_held_nanos == 0 and from_held_postpaid_nanos == 0:
             await self.expire_org_grants_in_tx(session, org_id=org_id, as_of=now)
 
@@ -320,6 +328,7 @@ class CreditsService:
         postpaid_acc_id = org_postpaid_ar_account(org_id)
         accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, postpaid_acc_id])
 
+        # Hard spend cap applies to cumulative org usage (both prepaid and postpaid)
         if (
             not allow_frozen_settlement
             and org.spend_limit_nanos > 0
@@ -329,7 +338,7 @@ class CreditsService:
                 f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
             )
 
-        # Available prepaid backing includes any active hold being settled right now
+        # Available prepaid backing includes any active prepaid hold being settled right now
         available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos) + from_held_nanos
         prepaid_portion = min(amount_nanos, available_prepaid)
         postpaid_portion = amount_nanos - prepaid_portion
@@ -364,7 +373,7 @@ class CreditsService:
                     f"remaining_postpaid={remaining_credit_line})."
                 )
 
-        # FIFO drawdown across active unexpired grants
+        # FIFO drawdown across active grants valid as of `grant_cutoff`
         stmt = (
             select(CreditGrant)
             .where(CreditGrant.org_id == org_id, CreditGrant.remaining_nanos > 0)
@@ -374,7 +383,6 @@ class CreditsService:
             stmt = stmt.with_for_update()
 
         grants = list((await session.execute(stmt)).scalars().all())
-        # Filter unexpired & sort strictly by (priority, expires_at NULLS LAST, created_at)
         active_grants = [
             g
             for g in grants
@@ -400,11 +408,10 @@ class CreditsService:
             to_draw -= take
             debited.append((g.id, take))
 
-        # If promotional grants expired after being credited, do not allow drawing expired grants
         if to_draw > 0:
-            # Roll back in-memory grant mutations by raising InsufficientCreditsError (tx aborts)
             raise InsufficientCreditsError(
-                f"Org {org_id} lacks unexpired credit grants to cover {prepaid_portion} nanos (shortfall={to_draw})."
+                f"Org {org_id} lacks unexpired credit grants to cover {prepaid_portion} nanos "
+                f"(shortfall={to_draw})."
             )
 
         await session.flush()
