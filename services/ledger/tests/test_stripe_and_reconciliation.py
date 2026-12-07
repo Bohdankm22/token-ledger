@@ -232,3 +232,42 @@ async def test_stripe_refund_during_active_hold_preserves_invariants_and_offsets
     recon = await container.reconciliation.run_reconciliation()
     assert recon.run.status == "CLEAN"
     assert recon.run.grant_backing_diff_nanos == 0
+
+
+async def test_live_concurrent_reconciliation_no_phantom_discrepancies(
+    container: LedgerContainer,
+) -> None:
+    await container.ledger.create_organization(org_id="org_live_rec", name="Live Recon Co")
+    await container.credits.grant_credits(
+        org_id="org_live_rec", amount_nanos=usd_to_nanos("100.00")
+    )
+
+    async def writer(idx: int) -> None:
+        h = await container.holds.place_hold(
+            org_id="org_live_rec",
+            model="claude-haiku-4-5",
+            estimated_max_nanos=usd_to_nanos("0.20"),
+            idempotency_key=f"lr_h_{idx}",
+        )
+        await container.metering.ingest_usage(
+            org_id="org_live_rec",
+            idempotency_key=f"lr_u_{idx}",
+            request_id=f"req_lr_{idx}",
+            model="claude-haiku-4-5",
+            input_tokens=5_000,
+            output_tokens=1_000,
+            hold_id=h.id,
+        )
+
+    async def reconciler() -> list[str]:
+        statuses: list[str] = []
+        for _ in range(10):
+            rep = await container.reconciliation.run_reconciliation()
+            statuses.append(rep.run.status)
+        return statuses
+
+    _, statuses = await asyncio.gather(
+        asyncio.gather(*[writer(i) for i in range(40)]),
+        reconciler(),
+    )
+    assert all(s == "CLEAN" for s in statuses)

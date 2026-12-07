@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
@@ -227,24 +227,58 @@ class LedgerService:
             return acc.balance_nanos
 
     async def get_point_in_time_balance(self, account_id: str, as_of: datetime) -> int:
-        """Reconstruct exact historical balance at `as_of` from immutable ledger lines."""
+        """Reconstruct exact historical balance at `as_of` via SQL aggregation."""
         cutoff = _normalize_dt(as_of)
         async with self.db.session_factory() as session:
             acc = await session.get(LedgerAccount, account_id)
             if acc is None:
                 raise EntityNotFoundError(f"Account not found: {account_id}")
-            rows = (
-                await session.execute(
-                    select(LedgerLine.side, LedgerLine.amount_nanos, JournalEntry.effective_at)
-                    .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
-                    .where(LedgerLine.account_id == account_id)
+            signed_amount = case(
+                (LedgerLine.side == acc.normal_side, LedgerLine.amount_nanos),
+                else_=-LedgerLine.amount_nanos,
+            )
+            stmt = (
+                select(func.coalesce(func.sum(signed_amount), 0))
+                .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                .where(
+                    LedgerLine.account_id == account_id,
+                    JournalEntry.effective_at <= cutoff,
                 )
-            ).all()
-            bal = 0
-            for side, amt, eff in rows:
-                if _normalize_dt(eff) <= cutoff:
-                    bal += amt if side == acc.normal_side else -amt
-            return bal
+            )
+            result = await session.execute(stmt)
+            return int(result.scalar_one() or 0)
+
+    def _build_org_summary(
+        self,
+        org: Organization,
+        by_id: dict[str, int],
+        held_postpaid: int,
+    ) -> dict[str, int | bool | str]:
+        prepaid = by_id.get(org_prepaid_account(org.id), 0)
+        held = by_id.get(org_held_account(org.id), 0)
+        postpaid_ar = by_id.get(org_postpaid_ar_account(org.id), 0)
+        disputed_ar = by_id.get(org_disputed_ar_account(org.id), 0)
+        remaining_postpaid = max(0, org.postpaid_credit_limit_nanos - postpaid_ar - held_postpaid)
+        ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
+        available_spend = max(0, prepaid - ar_deficit) + remaining_postpaid
+        soft_alert = org.spend_limit_nanos > 0 and (org.cumulative_spend_nanos * 10_000) >= (
+            org.spend_limit_nanos * org.soft_alert_threshold_bps
+        )
+        return {
+            "org_id": org.id,
+            "name": org.name,
+            "is_frozen": org.is_frozen,
+            "prepaid_credits_nanos": prepaid,
+            "held_credits_nanos": held,
+            "held_postpaid_nanos": held_postpaid,
+            "postpaid_ar_nanos": postpaid_ar,
+            "disputed_ar_nanos": disputed_ar,
+            "postpaid_credit_limit_nanos": org.postpaid_credit_limit_nanos,
+            "spend_limit_nanos": org.spend_limit_nanos,
+            "cumulative_spend_nanos": org.cumulative_spend_nanos,
+            "soft_alert_triggered": soft_alert,
+            "available_to_spend_nanos": available_spend,
+        }
 
     async def get_org_summary(self, org_id: str) -> dict[str, int | bool | str]:
         async with self.db.session_factory() as session:
@@ -257,10 +291,6 @@ class LedgerService:
                 .all()
             )
             by_id = {a.id: a.balance_nanos for a in accs}
-            prepaid = by_id.get(org_prepaid_account(org_id), 0)
-            held = by_id.get(org_held_account(org_id), 0)
-            postpaid_ar = by_id.get(org_postpaid_ar_account(org_id), 0)
-            disputed_ar = by_id.get(org_disputed_ar_account(org_id), 0)
             held_postpaid = int(
                 (
                     await session.execute(
@@ -272,51 +302,110 @@ class LedgerService:
                 ).scalar_one()
                 or 0
             )
-            remaining_postpaid = max(
-                0, org.postpaid_credit_limit_nanos - postpaid_ar - held_postpaid
+            return self._build_org_summary(org, by_id, held_postpaid)
+
+    async def list_org_summaries(
+        self, *, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, int | bool | str]]:
+        """Fetch paginated org summaries in 3 constant SQL queries (no N+1)."""
+        async with self.db.session_factory() as session:
+            orgs = (
+                (
+                    await session.execute(
+                        select(Organization)
+                        .order_by(Organization.created_at.desc())
+                        .limit(limit)
+                        .offset(offset)
+                    )
+                )
+                .scalars()
+                .all()
             )
-            ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
-            available_spend = max(0, prepaid - ar_deficit) + remaining_postpaid
-            soft_alert = org.spend_limit_nanos > 0 and (org.cumulative_spend_nanos * 10_000) >= (
-                org.spend_limit_nanos * org.soft_alert_threshold_bps
+            if not orgs:
+                return []
+
+            org_ids = [o.id for o in orgs]
+            accs = (
+                (
+                    await session.execute(
+                        select(LedgerAccount).where(LedgerAccount.org_id.in_(org_ids))
+                    )
+                )
+                .scalars()
+                .all()
             )
-            return {
-                "org_id": org.id,
-                "name": org.name,
-                "is_frozen": org.is_frozen,
-                "prepaid_credits_nanos": prepaid,
-                "held_credits_nanos": held,
-                "held_postpaid_nanos": held_postpaid,
-                "postpaid_ar_nanos": postpaid_ar,
-                "disputed_ar_nanos": disputed_ar,
-                "postpaid_credit_limit_nanos": org.postpaid_credit_limit_nanos,
-                "spend_limit_nanos": org.spend_limit_nanos,
-                "cumulative_spend_nanos": org.cumulative_spend_nanos,
-                "soft_alert_triggered": soft_alert,
-                "available_to_spend_nanos": available_spend,
-            }
+            by_org: dict[str, dict[str, int]] = {}
+            for a in accs:
+                if a.org_id is not None:
+                    by_org.setdefault(a.org_id, {})[a.id] = a.balance_nanos
+
+            held_pp_rows = (
+                await session.execute(
+                    select(
+                        CreditHold.org_id,
+                        func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0),
+                    )
+                    .where(CreditHold.org_id.in_(org_ids), CreditHold.status == "ACTIVE")
+                    .group_by(CreditHold.org_id)
+                )
+            ).all()
+            held_pp_by_org = {row[0]: int(row[1] or 0) for row in held_pp_rows}
+
+            return [
+                self._build_org_summary(
+                    o,
+                    by_org.get(o.id, {}),
+                    held_pp_by_org.get(o.id, 0),
+                )
+                for o in orgs
+            ]
+
+    async def verify_global_invariants_in_session(
+        self, session: AsyncSession
+    ) -> dict[str, int | bool]:
+        """Verify fundamental double-entry accounting identities via SQL aggregation."""
+        debit_expr = func.coalesce(
+            func.sum(case((LedgerLine.side == "DEBIT", LedgerLine.amount_nanos), else_=0)), 0
+        )
+        credit_expr = func.coalesce(
+            func.sum(case((LedgerLine.side == "CREDIT", LedgerLine.amount_nanos), else_=0)), 0
+        )
+        line_stats = (
+            await session.execute(select(func.count(LedgerLine.id), debit_expr, credit_expr))
+        ).one()
+        line_count = int(line_stats[0] or 0)
+        total_debits = int(line_stats[1] or 0)
+        total_credits = int(line_stats[2] or 0)
+
+        signed_line = case(
+            (LedgerLine.id.is_(None), 0),
+            (LedgerLine.side == LedgerAccount.normal_side, LedgerLine.amount_nanos),
+            else_=-LedgerLine.amount_nanos,
+        )
+        replay_rows = (
+            await session.execute(
+                select(
+                    LedgerAccount.balance_nanos,
+                    func.coalesce(func.sum(signed_line), 0),
+                )
+                .outerjoin(LedgerLine, LedgerLine.account_id == LedgerAccount.id)
+                .group_by(LedgerAccount.id, LedgerAccount.balance_nanos, LedgerAccount.normal_side)
+            )
+        ).all()
+
+        materialized_drift = sum(
+            abs(int(bal) - int(replayed or 0)) for bal, replayed in replay_rows
+        )
+        return {
+            "balanced": (total_debits == total_credits) and (materialized_drift == 0),
+            "total_debits_nanos": total_debits,
+            "total_credits_nanos": total_credits,
+            "imbalance_nanos": total_debits - total_credits,
+            "materialized_drift_nanos": materialized_drift,
+            "line_count": line_count,
+        }
 
     async def verify_global_invariants(self) -> dict[str, int | bool]:
-        """Verify fundamental double-entry accounting identities across the entire ledger."""
-        async with self.db.session_factory() as session:
-            lines = (await session.execute(select(LedgerLine))).scalars().all()
-            total_debits = sum(ln.amount_nanos for ln in lines if ln.side == "DEBIT")
-            total_credits = sum(ln.amount_nanos for ln in lines if ln.side == "CREDIT")
-
-            # Also verify every account's materialized balance matches replay of its lines
-            accs = (await session.execute(select(LedgerAccount))).scalars().all()
-            replayed: dict[str, int] = {a.id: 0 for a in accs}
-            normals = {a.id: a.normal_side for a in accs}
-            for ln in lines:
-                delta = ln.amount_nanos if ln.side == normals[ln.account_id] else -ln.amount_nanos
-                replayed[ln.account_id] += delta
-
-            materialized_drift = sum(abs(a.balance_nanos - replayed[a.id]) for a in accs)
-            return {
-                "balanced": (total_debits == total_credits) and (materialized_drift == 0),
-                "total_debits_nanos": total_debits,
-                "total_credits_nanos": total_credits,
-                "imbalance_nanos": total_debits - total_credits,
-                "materialized_drift_nanos": materialized_drift,
-                "line_count": len(lines),
-            }
+        """Verify global ledger invariants inside a consistent snapshot transaction."""
+        async with self.db.read_snapshot() as session:
+            return await self.verify_global_invariants_in_session(session)

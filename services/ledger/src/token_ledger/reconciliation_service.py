@@ -1,12 +1,16 @@
-"""Continuous 3-way financial reconciliation engine.
+"""Continuous 3-way (5-assertion) financial reconciliation engine.
 
-Cross-checks four independent sources of truth before month-end close:
+Executes inside a single consistent `REPEATABLE READ READ ONLY` snapshot (no `READ COMMITTED`
+phantom discrepancies under live traffic) using pure SQL aggregations (no O(N) full-table loads):
 1. Global double-entry identity: SUM(debits) == SUM(credits) and materialized == replayed balances.
-2. Usage Events <-> Recognized Revenue: SUM(usage_events.computed_cost_nanos) vs. usage/settlement
-   credits posted to `sys:usage_revenue`.
+2. Usage Events <-> Recognized Revenue: SUM(usage_events.computed_cost_nanos) == sys:usage_revenue
+   (with zero unexpected debits on sys:usage_revenue).
 3. Stripe Cash Flows <-> Stripe Clearing Ledger: Net Stripe webhook flows (+ direct non-Stripe
    prepaid grants) vs. `sys:stripe_clearing`, plus optional external Stripe payout export check.
-4. Active Credit Holds <-> Held Credits Liability: SUM(ACTIVE holds) vs. SUM(org:*:held_credits).
+4. Active Credit Holds <-> Held Credits Liability: SUM(ACTIVE holds.held_prepaid_nanos) ==
+   SUM(org:*:held_credits).
+5. Grant Backing Identity: SUM(org:*:prepaid_credits + org:*:held_credits) ==
+   SUM(credit_grants.remaining_nanos).
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import json
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from token_ledger.db import Database
 from token_ledger.ledger_service import (
@@ -51,95 +55,153 @@ class ReconciliationService:
         *,
         external_stripe_net_settled_nanos: int | None = None,
     ) -> ReconciliationReport:
-        invariants = await self.ledger.verify_global_invariants()
+        async with self.db.read_snapshot() as session:
+            invariants = await self.ledger.verify_global_invariants_in_session(session)
 
-        async with self.db.session_factory() as session:
-            # 1. Raw Usage Events vs. Ledger usage revenue credits
-            usage_events = (await session.execute(select(UsageEvent))).scalars().all()
-            raw_usage_total = sum(ev.computed_cost_nanos for ev in usage_events)
-
-            usage_rev_rows = (
+            # 1. Raw Usage Events vs. Ledger usage revenue (SQL aggregates)
+            usage_stats = (
                 await session.execute(
-                    select(LedgerLine.side, LedgerLine.amount_nanos, JournalEntry.entry_type)
+                    select(
+                        func.count(UsageEvent.id),
+                        func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0),
+                    )
+                )
+            ).one()
+            usage_events_count = int(usage_stats[0] or 0)
+            raw_usage_total = int(usage_stats[1] or 0)
+
+            rev_credit_expr = func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (LedgerLine.side == "CREDIT")
+                            & (JournalEntry.entry_type.in_(("USAGE_CHARGE", "CREDIT_HOLD_SETTLE"))),
+                            LedgerLine.amount_nanos,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+            rev_debit_expr = func.coalesce(
+                func.sum(
+                    case(
+                        (LedgerLine.side == "DEBIT", LedgerLine.amount_nanos),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+            rev_stats = (
+                await session.execute(
+                    select(rev_credit_expr, rev_debit_expr)
                     .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
                     .where(LedgerLine.account_id == SYS_USAGE_REVENUE)
                 )
-            ).all()
-            ledger_usage_revenue = sum(
-                amt
-                for side, amt, etype in usage_rev_rows
-                if side == "CREDIT" and etype in ("USAGE_CHARGE", "CREDIT_HOLD_SETTLE")
-            )
-            unexpected_rev_debits = sum(amt for side, amt, _ in usage_rev_rows if side == "DEBIT")
+            ).one()
+            ledger_usage_revenue = int(rev_stats[0] or 0)
+            unexpected_rev_debits = int(rev_stats[1] or 0)
             usage_diff = raw_usage_total - (ledger_usage_revenue - unexpected_rev_debits)
 
             # 2. Stripe Events (+ direct prepaid grants) vs. sys:stripe_clearing
-            stripe_events = (await session.execute(select(StripeEvent))).scalars().all()
-            stripe_webhook_net = 0
-            stripe_journal_ids = set()
-            for se in stripe_events:
-                if se.journal_entry_id:
-                    stripe_journal_ids.add(se.journal_entry_id)
-                if se.event_type in (
-                    "invoice.paid",
-                    "payment_intent.succeeded",
-                    "charge.dispute.won",
-                ):
-                    stripe_webhook_net += se.amount_nanos
-                elif se.event_type in ("charge.refunded", "charge.dispute.created"):
-                    stripe_webhook_net -= se.amount_nanos
+            stripe_net_expr = func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            StripeEvent.event_type.in_(
+                                ("invoice.paid", "payment_intent.succeeded", "charge.dispute.won")
+                            ),
+                            StripeEvent.amount_nanos,
+                        ),
+                        (
+                            StripeEvent.event_type.in_(
+                                ("charge.refunded", "charge.dispute.created")
+                            ),
+                            -StripeEvent.amount_nanos,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+            stripe_stats = (
+                await session.execute(select(func.count(StripeEvent.id), stripe_net_expr))
+            ).one()
+            stripe_events_count = int(stripe_stats[0] or 0)
+            stripe_webhook_net = int(stripe_stats[1] or 0)
 
-            # Direct prepaid grants posted outside Stripe webhooks also debit sys:stripe_clearing
-            grants = (await session.execute(select(CreditGrant))).scalars().all()
-            direct_prepaid_grants = sum(
-                g.initial_nanos
-                for g in grants
-                if g.grant_type == "PREPAID" and g.journal_entry_id not in stripe_journal_ids
+            direct_prepaid_grants = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditGrant.initial_nanos), 0))
+                        .outerjoin(
+                            StripeEvent,
+                            StripeEvent.journal_entry_id == CreditGrant.journal_entry_id,
+                        )
+                        .where(
+                            CreditGrant.grant_type == "PREPAID",
+                            StripeEvent.id.is_(None),
+                        )
+                    )
+                ).scalar_one()
+                or 0
             )
             expected_clearing = stripe_webhook_net + direct_prepaid_grants
             clearing_acc = await session.get(LedgerAccount, SYS_STRIPE_CLEARING)
             actual_clearing = clearing_acc.balance_nanos if clearing_acc else 0
 
             if external_stripe_net_settled_nanos is not None:
-                # Finance provided actual Stripe settlement export — detect any missing/unprocessed webhooks!
                 stripe_diff = (
                     external_stripe_net_settled_nanos + direct_prepaid_grants
                 ) - actual_clearing
             else:
                 stripe_diff = expected_clearing - actual_clearing
 
-            # 3. Active Holds vs. SUM(org:*:held_credits)
-            active_holds = (
-                (await session.execute(select(CreditHold).where(CreditHold.status == "ACTIVE")))
-                .scalars()
-                .all()
-            )
-            active_holds_sum = sum(h.held_prepaid_nanos for h in active_holds)
+            # 3. Active Holds (prepaid portion) vs. SUM(org:*:held_credits)
+            hold_stats = (
+                await session.execute(
+                    select(
+                        func.count(CreditHold.id),
+                        func.coalesce(func.sum(CreditHold.held_prepaid_nanos), 0),
+                        func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0),
+                    ).where(CreditHold.status == "ACTIVE")
+                )
+            ).one()
+            active_holds_count = int(hold_stats[0] or 0)
+            active_holds_prepaid_sum = int(hold_stats[1] or 0)
+            active_holds_postpaid_sum = int(hold_stats[2] or 0)
 
-            held_accs = (
+            ledger_held_sum = int(
                 (
                     await session.execute(
-                        select(LedgerAccount).where(LedgerAccount.id.like("org:%:held_credits"))
+                        select(func.coalesce(func.sum(LedgerAccount.balance_nanos), 0)).where(
+                            LedgerAccount.id.like("org:%:held_credits")
+                        )
                     )
-                )
-                .scalars()
-                .all()
+                ).scalar_one()
+                or 0
             )
-            ledger_held_sum = sum(a.balance_nanos for a in held_accs)
-            holds_diff = active_holds_sum - ledger_held_sum
+            holds_diff = active_holds_prepaid_sum - ledger_held_sum
 
-            # 4. Grant remaining conservation check: prepaid + held vs SUM(grants.remaining)
-            prepaid_accs = (
+            # 4. Grant backing conservation: SUM(prepaid + held) == SUM(grants.remaining)
+            ledger_prepaid_sum = int(
                 (
                     await session.execute(
-                        select(LedgerAccount).where(LedgerAccount.id.like("org:%:prepaid_credits"))
+                        select(func.coalesce(func.sum(LedgerAccount.balance_nanos), 0)).where(
+                            LedgerAccount.id.like("org:%:prepaid_credits")
+                        )
                     )
-                )
-                .scalars()
-                .all()
+                ).scalar_one()
+                or 0
             )
-            ledger_prepaid_sum = sum(a.balance_nanos for a in prepaid_accs)
-            grants_remaining_sum = sum(g.remaining_nanos for g in grants)
+            grants_remaining_sum = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditGrant.remaining_nanos), 0))
+                    )
+                ).scalar_one()
+                or 0
+            )
             grant_backing_diff = (ledger_prepaid_sum + ledger_held_sum) - grants_remaining_sum
 
         is_clean = (
@@ -152,18 +214,20 @@ class ReconciliationService:
 
         details: dict[str, object] = {
             "ledger_invariants": invariants,
-            "usage_events_count": len(usage_events),
+            "usage_events_count": usage_events_count,
             "raw_usage_total_nanos": raw_usage_total,
             "ledger_usage_revenue_nanos": ledger_usage_revenue,
+            "unexpected_revenue_debits_nanos": unexpected_rev_debits,
             "usage_vs_ledger_diff_nanos": usage_diff,
-            "stripe_events_count": len(stripe_events),
+            "stripe_events_count": stripe_events_count,
             "stripe_webhook_net_nanos": stripe_webhook_net,
             "direct_prepaid_grants_nanos": direct_prepaid_grants,
             "actual_stripe_clearing_nanos": actual_clearing,
             "external_stripe_net_settled_nanos": external_stripe_net_settled_nanos,
             "stripe_vs_ledger_diff_nanos": stripe_diff,
-            "active_holds_count": len(active_holds),
-            "active_holds_sum_nanos": active_holds_sum,
+            "active_holds_count": active_holds_count,
+            "active_holds_sum_nanos": active_holds_prepaid_sum,
+            "active_holds_postpaid_sum_nanos": active_holds_postpaid_sum,
             "ledger_held_sum_nanos": ledger_held_sum,
             "active_holds_diff_nanos": holds_diff,
             "grant_backing_diff_nanos": grant_backing_diff,

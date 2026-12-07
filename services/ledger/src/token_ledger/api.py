@@ -9,10 +9,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
@@ -27,7 +27,6 @@ from token_ledger.models import (
     JournalEntry,
     LedgerAccount,
     LedgerLine,
-    Organization,
     StripeEvent,
     UsageEvent,
 )
@@ -138,19 +137,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/v1/orgs")
-    async def list_orgs() -> dict[str, object]:
-        async with container.db.session_factory() as session:
-            orgs = (
-                (
-                    await session.execute(
-                        select(Organization).order_by(Organization.created_at.desc())
-                    )
-                )
-                .scalars()
-                .all()
-            )
-        summaries = [await container.ledger.get_org_summary(o.id) for o in orgs]
-        return {"orgs": summaries}
+    async def list_orgs(
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        summaries = await container.ledger.list_org_summaries(limit=limit, offset=offset)
+        return {"orgs": summaries, "limit": limit, "offset": offset}
 
     @app.get("/v1/orgs/{org_id}/summary")
     async def get_org_summary(org_id: str) -> dict[str, object]:
@@ -259,9 +251,18 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {"expired_count": len(swept), "hold_ids": [h.id for h in swept]}
 
     @app.get("/v1/holds")
-    async def list_holds(org_id: str | None = None, limit: int = 50) -> dict[str, object]:
+    async def list_holds(
+        org_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
         async with container.db.session_factory() as session:
-            stmt = select(CreditHold).order_by(CreditHold.created_at.desc()).limit(limit)
+            stmt = (
+                select(CreditHold)
+                .order_by(CreditHold.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
             if org_id:
                 stmt = stmt.where(CreditHold.org_id == org_id)
             rows = (await session.execute(stmt)).scalars().all()
@@ -391,9 +392,18 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     # --- Ledger Inspection (for Console & Audits) ---
     @app.get("/v1/ledger/entries")
-    async def list_journal_entries(org_id: str | None = None, limit: int = 40) -> dict[str, object]:
+    async def list_journal_entries(
+        org_id: str | None = None,
+        limit: int = Query(default=40, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
         async with container.db.session_factory() as session:
-            stmt = select(JournalEntry).order_by(JournalEntry.created_at.desc()).limit(limit)
+            stmt = (
+                select(JournalEntry)
+                .order_by(JournalEntry.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
             if org_id:
                 stmt = stmt.where(JournalEntry.org_id == org_id)
             entries = (await session.execute(stmt)).scalars().all()
@@ -436,16 +446,22 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/ledger/overview")
     async def ledger_overview() -> dict[str, object]:
-        invariants = await container.ledger.verify_global_invariants()
-        async with container.db.session_factory() as session:
+        async with container.db.read_snapshot() as session:
+            invariants = await container.ledger.verify_global_invariants_in_session(session)
             sys_accs = (
                 (await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None))))
                 .scalars()
                 .all()
             )
-            usage_cnt = len((await session.execute(select(UsageEvent.id))).scalars().all())
-            stripe_cnt = len((await session.execute(select(StripeEvent.id))).scalars().all())
-            grants_cnt = len((await session.execute(select(CreditGrant.id))).scalars().all())
+            usage_cnt = int(
+                (await session.execute(select(func.count(UsageEvent.id)))).scalar_one() or 0
+            )
+            stripe_cnt = int(
+                (await session.execute(select(func.count(StripeEvent.id)))).scalar_one() or 0
+            )
+            grants_cnt = int(
+                (await session.execute(select(func.count(CreditGrant.id)))).scalar_one() or 0
+            )
         return {
             "invariants": invariants,
             "system_accounts": {
