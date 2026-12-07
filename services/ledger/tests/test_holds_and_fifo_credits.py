@@ -5,7 +5,12 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from token_ledger.api import LedgerContainer
-from token_ledger.errors import HoldOwnershipError, InsufficientCreditsError, InvalidHoldStateError
+from token_ledger.errors import (
+    HoldOwnershipError,
+    InsufficientCreditsError,
+    InvalidHoldStateError,
+    OrganizationFrozenError,
+)
 from token_ledger.money import usd_to_nanos
 
 
@@ -153,3 +158,76 @@ async def test_cross_org_hold_hijacking_rejected(container: LedgerContainer) -> 
     victim_summary = await container.ledger.get_org_summary("org_victim")
     assert victim_summary["prepaid_credits_nanos"] == usd_to_nanos("15.00")
     assert victim_summary["held_credits_nanos"] == usd_to_nanos("5.00")
+
+
+async def test_frozen_org_captures_inflight_active_hold_but_blocks_new_holds(
+    container: LedgerContainer,
+) -> None:
+    import json
+
+    from token_ledger.stripe_service import sign_stripe_payload
+
+    await container.ledger.create_organization(org_id="org_freeze_cap", name="Freeze Capture Co")
+    await container.credits.grant_credits(
+        org_id="org_freeze_cap", amount_nanos=usd_to_nanos("50.00")
+    )
+
+    inflight_hold = await container.holds.place_hold(
+        org_id="org_freeze_cap",
+        model="claude-sonnet-4-5",
+        estimated_max_nanos=usd_to_nanos("2.00"),
+        idempotency_key="inflight_h1",
+    )
+
+    raw = json.dumps(
+        {
+            "id": "evt_disp_midstream",
+            "type": "charge.dispute.created",
+            "data": {
+                "object": {
+                    "id": "dp_mid",
+                    "amount": 5000,
+                    "metadata": {"org_id": "org_freeze_cap", "auto_freeze": "true"},
+                }
+            },
+        }
+    ).encode()
+    await container.stripe.process_webhook(
+        raw_body=raw,
+        signature_header=sign_stripe_payload(raw, container.stripe.webhook_secret),
+    )
+
+    with pytest.raises(OrganizationFrozenError):
+        await container.holds.place_hold(
+            org_id="org_freeze_cap",
+            model="claude-sonnet-4-5",
+            estimated_max_nanos=usd_to_nanos("1.00"),
+            idempotency_key="blocked_after_freeze",
+        )
+    with pytest.raises(OrganizationFrozenError):
+        await container.metering.ingest_usage(
+            org_id="org_freeze_cap",
+            idempotency_key="unheld_after_freeze",
+            request_id="req_unheld_frozen",
+            model="claude-sonnet-4-5",
+            input_tokens=10_000,
+            output_tokens=1_000,
+        )
+
+    res = await container.metering.ingest_usage(
+        org_id="org_freeze_cap",
+        idempotency_key="inflight_u1",
+        request_id="req_inflight_1",
+        model="claude-sonnet-4-5",
+        input_tokens=100_000,
+        output_tokens=20_000,
+        hold_id=inflight_hold.id,
+    )
+    assert res.event.computed_cost_nanos == usd_to_nanos("0.60")
+    summary = await container.ledger.get_org_summary("org_freeze_cap")
+    assert summary["is_frozen"] is True
+    assert summary["held_credits_nanos"] == 0
+    assert summary["prepaid_credits_nanos"] == usd_to_nanos("49.40")
+
+    recon = await container.reconciliation.run_reconciliation()
+    assert recon.run.status == "CLEAN"
