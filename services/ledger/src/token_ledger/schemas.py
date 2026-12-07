@@ -71,3 +71,14 @@ class SimulateChaosRequest(BaseModel):
         default="concurrency_holds",
         pattern="^(concurrency_holds|duplicate_webhooks|chargeback_lifecycle)$",
     )
+
+
+class DemoStripeWebhookRequest(BaseModel):
+    org_id: str
+    event_type: str = Field(
+        ...,
+        pattern="^(invoice\\.paid|payment_intent\\.succeeded|charge\\.refunded|charge\\.dispute\\.created|charge\\.dispute\\.won|charge\\.dispute\\.lost)$",
+    )
+    amount_usd: str
+    event_id: str | None = None
+    auto_freeze: bool = True

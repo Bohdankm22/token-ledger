@@ -6,11 +6,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  CreditCard,
   Flame,
+  Hourglass,
   Lock,
+  PlusCircle,
   RefreshCw,
   Scale,
   ShieldAlert,
+  Sliders,
   Zap,
 } from "lucide-react";
 import {
@@ -25,6 +29,7 @@ import {
   type OrgSummary,
   type PricingVersionItem,
   type ReconciliationResult,
+  type UsageEventItem,
 } from "@/lib/api";
 
 function formatShortTime(iso: string): string {
@@ -46,6 +51,7 @@ function StatusBadge({ status }: { status: string }) {
     RELEASED: "bg-zinc-700/40 text-zinc-300 border-zinc-600/40",
     EXPIRED: "bg-rose-500/15 text-rose-300 border-rose-500/30",
     CLEAN: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+    DISCREPANCY_FOUND: "bg-rose-500/15 text-rose-300 border-rose-500/30",
     FROZEN: "bg-rose-500/15 text-rose-300 border-rose-500/30",
   };
   return (
@@ -59,15 +65,45 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
+type ActivityTab = "holds" | "usage" | "recon";
+type WorkbenchTab = "org_grant" | "hold_usage" | "stripe";
+
 export default function ConsolePage() {
   const [overview, setOverview] = useState<LedgerOverview | null>(null);
   const [orgs, setOrgs] = useState<OrgSummary[]>([]);
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
   const [selectedOrgDetail, setSelectedOrgDetail] = useState<OrgDetail | null>(null);
   const [holds, setHolds] = useState<HoldItem[]>([]);
+  const [usageEvents, setUsageEvents] = useState<UsageEventItem[]>([]);
+  const [reconRuns, setReconRuns] = useState<ReconciliationResult[]>([]);
   const [entries, setEntries] = useState<JournalEntryItem[]>([]);
   const [pricing, setPricing] = useState<PricingVersionItem[]>([]);
   const [recon, setRecon] = useState<ReconciliationResult | null>(null);
+  const [highlightedJournalId, setHighlightedJournalId] = useState<string | null>(null);
+
+  const [activityTab, setActivityTab] = useState<ActivityTab>("holds");
+  const [showWorkbench, setShowWorkbench] = useState(false);
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("org_grant");
+
+  // Workbench form state
+  const [newOrgId, setNewOrgId] = useState("org_qa_sandbox");
+  const [newOrgName, setNewOrgName] = useState("QA Sandbox Labs");
+  const [newOrgSpendLimit, setNewOrgSpendLimit] = useState("100.00");
+  const [newOrgPostpaidLimit, setNewOrgPostpaidLimit] = useState("25.00");
+  const [grantAmount, setGrantAmount] = useState("15.00");
+  const [grantType, setGrantType] = useState<"PREPAID" | "PROMOTIONAL">("PROMOTIONAL");
+  const [grantExpiryDays, setGrantExpiryDays] = useState("7");
+
+  const [holdModel, setHoldModel] = useState("claude-sonnet-4-5");
+  const [holdMaxUsd, setHoldMaxUsd] = useState("1.50");
+  const [usageInputTok, setUsageInputTok] = useState("25000");
+  const [usageOutputTok, setUsageOutputTok] = useState("4000");
+  const [usageCacheReadTok, setUsageCacheReadTok] = useState("50000");
+  const [usageIsBatch, setUsageIsBatch] = useState(false);
+
+  const [stripeEventType, setStripeEventType] = useState("invoice.paid");
+  const [stripeAmountUsd, setStripeAmountUsd] = useState("25.00");
+
   const [lastAction, setLastAction] = useState<{
     title: string;
     payload: Record<string, unknown>;
@@ -75,34 +111,45 @@ export default function ConsolePage() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const refreshAll = useCallback(async (orgToInspect?: string | null) => {
-    try {
-      setError(null);
-      const [ov, orgRes, holdsRes, entriesRes, pricingRes] = await Promise.all([
-        api.getOverview(),
-        api.listOrgs(),
-        api.listHolds(20),
-        api.listEntries(20),
-        api.listPricing(),
-      ]);
-      setOverview(ov);
-      setOrgs(orgRes.orgs);
-      setHolds(holdsRes.holds);
-      setEntries(entriesRes.entries);
-      setPricing(pricingRes.pricing_versions);
+  const refreshAll = useCallback(
+    async (orgToInspect?: string | null) => {
+      try {
+        setError(null);
+        const [ov, orgRes, holdsRes, usageRes, reconRes, entriesRes, pricingRes] =
+          await Promise.all([
+            api.getOverview(),
+            api.listOrgs(),
+            api.listHolds(20),
+            api.listUsageEvents(20),
+            api.listReconRuns(12),
+            api.listEntries(25),
+            api.listPricing(),
+          ]);
+        setOverview(ov);
+        setOrgs(orgRes.orgs);
+        setHolds(holdsRes.holds);
+        setUsageEvents(usageRes.events);
+        setReconRuns(reconRes.runs);
+        if (reconRes.runs[0]) {
+          setRecon(reconRes.runs[0]);
+        }
+        setEntries(entriesRes.entries);
+        setPricing(pricingRes.pricing_versions);
 
-      const targetOrg = orgToInspect ?? selectedOrgId ?? orgRes.orgs[0]?.org_id ?? null;
-      if (targetOrg) {
-        setSelectedOrgId(targetOrg);
-        const detail = await api.getOrgDetail(targetOrg);
-        setSelectedOrgDetail(detail);
-      } else {
-        setSelectedOrgDetail(null);
+        const targetOrg = orgToInspect ?? selectedOrgId ?? orgRes.orgs[0]?.org_id ?? null;
+        if (targetOrg) {
+          setSelectedOrgId(targetOrg);
+          const detail = await api.getOrgDetail(targetOrg);
+          setSelectedOrgDetail(detail);
+        } else {
+          setSelectedOrgDetail(null);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to reach TokenLedger API");
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach TokenLedger API");
-    }
-  }, [selectedOrgId]);
+    },
+    [selectedOrgId],
+  );
 
   useEffect(() => {
     void refreshAll(null);
@@ -118,60 +165,90 @@ export default function ConsolePage() {
     }
   };
 
-  const runSimulation = async (scenario: ChaosScenario, label: string, orgId: string) => {
-    setBusyAction(scenario);
+  const runAction = async (
+    key: string,
+    title: string,
+    fn: () => Promise<Record<string, unknown>>,
+    focusOrgId?: string | null,
+  ) => {
+    setBusyAction(key);
     try {
-      const res = await api.simulateChaos(scenario, orgId, 60);
-      setLastAction({ title: label, payload: res });
-      await refreshAll(orgId);
+      setError(null);
+      const res = await fn();
+      setLastAction({ title, payload: res });
+      await refreshAll(focusOrgId ?? selectedOrgId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Simulation failed");
+      setError(err instanceof Error ? err.message : `${title} failed`);
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleRunReconciliation = async () => {
-    setBusyAction("reconcile");
-    try {
+  const runSimulation = (scenario: ChaosScenario, label: string, orgId: string) =>
+    runAction(scenario, label, () => api.simulateChaos(scenario, orgId, 60), orgId);
+
+  const handleRunReconciliation = () =>
+    runAction("reconcile", "5-Assertion Financial Reconciliation", async () => {
       const res = await api.runReconciliation();
       setRecon(res);
-      setLastAction({
-        title: "3-Way Financial Reconciliation",
-        payload: res as unknown as Record<string, unknown>,
-      });
-      await refreshAll(selectedOrgId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Reconciliation failed");
-    } finally {
-      setBusyAction(null);
-    }
-  };
+      return res as unknown as Record<string, unknown>;
+    });
 
-  const handleSweepHolds = async () => {
-    setBusyAction("sweep");
-    try {
-      const res = await api.sweepExpiredHolds();
-      setLastAction({ title: "TTL Expired Hold Sweeper", payload: res });
-      await refreshAll(selectedOrgId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Hold sweep failed");
-    } finally {
-      setBusyAction(null);
-    }
-  };
+  const handleSweepHolds = () =>
+    runAction("sweep_holds", "TTL Expired Hold Sweeper", () => api.sweepExpiredHolds());
+
+  const handleSweepGrants = () =>
+    runAction("sweep_grants", "Expired Credit Grant Sweeper", () => api.sweepExpiredGrants());
+
+  const handleQuickSettleHold = (hold: HoldItem) =>
+    runAction(
+      `settle_${hold.hold_id}`,
+      `Settle Hold ${hold.hold_id}`,
+      () =>
+        api.ingestUsage({
+          org_id: hold.org_id,
+          idempotency_key: `qa_settle_${hold.hold_id}_${Date.now()}`,
+          request_id: `req_qa_${Date.now()}`,
+          model: hold.model,
+          input_tokens: Number(usageInputTok) || 10_000,
+          output_tokens: Number(usageOutputTok) || 2_000,
+          cache_read_input_tokens: Number(usageCacheReadTok) || 0,
+          is_batch: usageIsBatch,
+          hold_id: hold.hold_id,
+        }),
+      hold.org_id,
+    );
+
+  const handleQuickReleaseHold = (hold: HoldItem) =>
+    runAction(
+      `release_${hold.hold_id}`,
+      `Release Hold ${hold.hold_id}`,
+      () => api.releaseHold(hold.hold_id, hold.org_id),
+      hold.org_id,
+    );
 
   const balanced = overview?.invariants.balanced ?? true;
-  const stripeClearing = overview?.system_accounts["sys:stripe_clearing"]?.balance_nanos ?? 0;
-  const usageRevenue = overview?.system_accounts["sys:usage_revenue"]?.balance_nanos ?? 0;
-  const chargebackLoss = overview?.system_accounts["sys:chargeback_loss"]?.balance_nanos ?? 0;
+  const stripeClearing =
+    overview?.system_accounts["sys:stripe_clearing"]?.balance_nanos_str ??
+    overview?.system_accounts["sys:stripe_clearing"]?.balance_nanos ??
+    "0";
+  const usageRevenue =
+    overview?.system_accounts["sys:usage_revenue"]?.balance_nanos_str ??
+    overview?.system_accounts["sys:usage_revenue"]?.balance_nanos ??
+    "0";
+  const chargebackLoss =
+    overview?.system_accounts["sys:chargeback_loss"]?.balance_nanos_str ??
+    overview?.system_accounts["sys:chargeback_loss"]?.balance_nanos ??
+    "0";
+
+  const activeOrgForForms = selectedOrgId || newOrgId;
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
       {/* Header */}
       <header className="mb-6 flex flex-col gap-4 border-b border-zinc-800/80 pb-5 lg:flex-row lg:items-center lg:justify-between">
         <div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 ring-1 ring-emerald-500/30">
               <Scale className="h-4 w-4 text-emerald-400" />
             </div>
@@ -188,7 +265,7 @@ export default function ConsolePage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           {overview && (
             <div
               className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
@@ -204,8 +281,8 @@ export default function ConsolePage() {
               )}
               <span className="font-mono tabular-nums">
                 {balanced
-                  ? `INVARIANT OK · Δ ${overview.invariants.imbalance_nanos} nanos`
-                  : `DRIFT DETECTED · Δ ${overview.invariants.imbalance_nanos}`}
+                  ? `INVARIANT OK · Δ ${overview.invariants.imbalance_nanos_str ?? overview.invariants.imbalance_nanos} nanos`
+                  : `DRIFT DETECTED · Δ ${overview.invariants.imbalance_nanos_str ?? overview.invariants.imbalance_nanos}`}
               </span>
             </div>
           )}
@@ -222,12 +299,35 @@ export default function ConsolePage() {
 
           <button
             type="button"
+            onClick={() => void handleSweepGrants()}
+            disabled={busyAction !== null}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <Hourglass className="h-3.5 w-3.5 text-purple-400" />
+            Sweep Grants
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleSweepHolds()}
             disabled={busyAction !== null}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:bg-zinc-800 disabled:opacity-50"
           >
             <Clock className="h-3.5 w-3.5 text-amber-400" />
-            Sweep TTL Holds
+            Sweep Holds
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowWorkbench((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              showWorkbench
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                : "border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-zinc-500 hover:bg-zinc-800"
+            }`}
+          >
+            <Sliders className="h-3.5 w-3.5" />
+            QA Workbench
           </button>
 
           <button
@@ -248,19 +348,8 @@ export default function ConsolePage() {
           <div className="flex items-start gap-3">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
             <div>
-              <p className="font-medium">Could not reach TokenLedger API at {API_BASE_URL}</p>
+              <p className="font-medium">API Error ({API_BASE_URL})</p>
               <p className="mt-1 font-mono text-xs text-rose-300/80">{error}</p>
-              <p className="mt-2 text-xs text-zinc-300">
-                Start the API locally with{" "}
-                <code className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-emerald-300">
-                  make dev-api
-                </code>{" "}
-                or run the full PostgreSQL 16 stack with{" "}
-                <code className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-emerald-300">
-                  docker compose up --build
-                </code>
-                .
-              </p>
             </div>
           </div>
         </div>
@@ -300,7 +389,7 @@ export default function ConsolePage() {
             {formatNanosUsd(chargebackLoss)}
           </p>
           <p className="mt-1 font-mono text-[11px] text-zinc-500">
-            sys:chargeback_loss · dispute write-offs
+            sys:chargeback_loss · net unrecovered burn
           </p>
         </div>
 
@@ -312,11 +401,315 @@ export default function ConsolePage() {
             {(overview?.invariants.line_count ?? 0).toLocaleString("en-US")}
           </p>
           <p className="mt-1 font-mono text-[11px] text-zinc-500">
-            drift: {overview?.invariants.materialized_drift_nanos ?? 0} nanos ·{" "}
+            drift: {overview?.invariants.materialized_drift_nanos_str ?? 0} nanos ·{" "}
             {recon ? `recon: ${recon.status}` : `${overview?.counts.credit_grants ?? 0} grants`}
           </p>
         </div>
       </section>
+
+      {/* Interactive QA & Testing Workbench (Collapsible) */}
+      {showWorkbench && (
+        <section className="mb-6 rounded-xl border border-emerald-500/30 bg-zinc-900/70 p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+            <div className="flex items-center gap-2">
+              <PlusCircle className="h-4 w-4 text-emerald-400" />
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Interactive QA &amp; Manual Testing Workbench
+              </h2>
+            </div>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  ["org_grant", "Org & Grants"],
+                  ["hold_usage", "Hold & Usage Metering"],
+                  ["stripe", "Signed Stripe Webhook"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setWorkbenchTab(id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                    workbenchTab === id
+                      ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/30"
+                      : "bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {workbenchTab === "org_grant" && (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  Create Organization
+                </h3>
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <input
+                    value={newOrgId}
+                    onChange={(e) => setNewOrgId(e.target.value)}
+                    placeholder="org_id"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={newOrgName}
+                    onChange={(e) => setNewOrgName(e.target.value)}
+                    placeholder="Org Name"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-zinc-100"
+                  />
+                  <input
+                    value={newOrgSpendLimit}
+                    onChange={(e) => setNewOrgSpendLimit(e.target.value)}
+                    placeholder="Spend Limit USD"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={newOrgPostpaidLimit}
+                    onChange={(e) => setNewOrgPostpaidLimit(e.target.value)}
+                    placeholder="Postpaid Line USD"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      "create_org",
+                      `Create Organization ${newOrgId}`,
+                      () =>
+                        api.createOrg({
+                          org_id: newOrgId,
+                          name: newOrgName,
+                          spend_limit_usd: newOrgSpendLimit,
+                          postpaid_credit_limit_usd: newOrgPostpaidLimit,
+                        }),
+                      newOrgId,
+                    )
+                  }
+                  className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  POST /v1/orgs
+                </button>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  Grant Credits to <span className="font-mono text-emerald-400">{activeOrgForForms}</span>
+                </h3>
+                <div className="grid grid-cols-3 gap-2.5 text-xs">
+                  <input
+                    value={grantAmount}
+                    onChange={(e) => setGrantAmount(e.target.value)}
+                    placeholder="Amount USD"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                  <select
+                    value={grantType}
+                    onChange={(e) => setGrantType(e.target.value as "PREPAID" | "PROMOTIONAL")}
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  >
+                    <option value="PROMOTIONAL">PROMOTIONAL</option>
+                    <option value="PREPAID">PREPAID</option>
+                  </select>
+                  <input
+                    value={grantExpiryDays}
+                    onChange={(e) => setGrantExpiryDays(e.target.value)}
+                    placeholder="Expiry days (opt)"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => {
+                    const days = Number(grantExpiryDays);
+                    const expiresAt =
+                      grantExpiryDays.trim() && !Number.isNaN(days)
+                        ? new Date(Date.now() + days * 86_400_000).toISOString()
+                        : null;
+                    void runAction(
+                      "grant_credits",
+                      `Grant $${grantAmount} ${grantType} to ${activeOrgForForms}`,
+                      () =>
+                        api.grantCredits(activeOrgForForms, {
+                          amount_usd: grantAmount,
+                          grant_type: grantType,
+                          expires_at: expiresAt,
+                          idempotency_key: `qa_grant_${Date.now()}`,
+                        }),
+                      activeOrgForForms,
+                    );
+                  }}
+                  className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  POST /v1/orgs/{activeOrgForForms}/credits
+                </button>
+              </div>
+            </div>
+          )}
+
+          {workbenchTab === "hold_usage" && (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  1. Place Pre-Flight Hold ({activeOrgForForms})
+                </h3>
+                <div className="grid grid-cols-2 gap-2.5 text-xs">
+                  <select
+                    value={holdModel}
+                    onChange={(e) => setHoldModel(e.target.value)}
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  >
+                    <option value="claude-sonnet-4-5">claude-sonnet-4-5</option>
+                    <option value="claude-opus-4-5">claude-opus-4-5</option>
+                    <option value="claude-haiku-4-5">claude-haiku-4-5</option>
+                  </select>
+                  <input
+                    value={holdMaxUsd}
+                    onChange={(e) => setHoldMaxUsd(e.target.value)}
+                    placeholder="Estimated Max USD"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void runAction(
+                      "place_hold",
+                      `Place $${holdMaxUsd} Hold on ${activeOrgForForms}`,
+                      () =>
+                        api.placeHold({
+                          org_id: activeOrgForForms,
+                          model: holdModel,
+                          estimated_max_usd: holdMaxUsd,
+                          idempotency_key: `qa_hold_${Date.now()}`,
+                        }),
+                      activeOrgForForms,
+                    )
+                  }
+                  className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+                >
+                  POST /v1/holds
+                </button>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  2. Direct Usage Metering (or Settle ACTIVE Hold Below)
+                </h3>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <input
+                    value={usageInputTok}
+                    onChange={(e) => setUsageInputTok(e.target.value)}
+                    placeholder="Input tok"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageOutputTok}
+                    onChange={(e) => setUsageOutputTok(e.target.value)}
+                    placeholder="Output tok"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageCacheReadTok}
+                    onChange={(e) => setUsageCacheReadTok(e.target.value)}
+                    placeholder="Cache read"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <label className="flex items-center gap-1.5 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={usageIsBatch}
+                      onChange={(e) => setUsageIsBatch(e.target.checked)}
+                    />
+                    Batch API (-50%)
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void runAction(
+                        "ingest_usage",
+                        `Ingest Usage on ${activeOrgForForms}`,
+                        () =>
+                          api.ingestUsage({
+                            org_id: activeOrgForForms,
+                            idempotency_key: `qa_usage_${Date.now()}`,
+                            request_id: `req_qa_${Date.now()}`,
+                            model: holdModel,
+                            input_tokens: Number(usageInputTok) || 0,
+                            output_tokens: Number(usageOutputTok) || 0,
+                            cache_read_input_tokens: Number(usageCacheReadTok) || 0,
+                            is_batch: usageIsBatch,
+                          }),
+                        activeOrgForForms,
+                      )
+                    }
+                    className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    POST /v1/usage/events
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {workbenchTab === "stripe" && (
+            <div className="flex flex-wrap items-end gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4 text-xs">
+              <div>
+                <p className="mb-1 text-zinc-400">Event Type</p>
+                <select
+                  value={stripeEventType}
+                  onChange={(e) => setStripeEventType(e.target.value)}
+                  className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                >
+                  <option value="invoice.paid">invoice.paid</option>
+                  <option value="charge.refunded">charge.refunded</option>
+                  <option value="charge.dispute.created">charge.dispute.created</option>
+                  <option value="charge.dispute.won">charge.dispute.won</option>
+                  <option value="charge.dispute.lost">charge.dispute.lost</option>
+                </select>
+              </div>
+              <div>
+                <p className="mb-1 text-zinc-400">Amount USD</p>
+                <input
+                  value={stripeAmountUsd}
+                  onChange={(e) => setStripeAmountUsd(e.target.value)}
+                  className="w-28 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  void runAction(
+                    "demo_stripe",
+                    `Signed Stripe ${stripeEventType} ($${stripeAmountUsd})`,
+                    () =>
+                      api.sendDemoStripeWebhook({
+                        org_id: activeOrgForForms,
+                        event_type: stripeEventType,
+                        amount_usd: stripeAmountUsd,
+                      }),
+                    activeOrgForForms,
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                <CreditCard className="h-3.5 w-3.5" />
+                Sign &amp; Dispatch Webhook to {activeOrgForForms}
+              </button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Interactive Chaos & Financial Lifecycle Simulator */}
       <section className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
@@ -389,7 +782,7 @@ export default function ConsolePage() {
             onClick={() =>
               void runSimulation(
                 "chargeback_lifecycle",
-                "Chargeback Dispute & Auto-Freeze Lifecycle",
+                "LLM-Jacking Chargeback & Auto-Freeze Lifecycle",
                 "org_chargeback_demo",
               )
             }
@@ -402,8 +795,8 @@ export default function ConsolePage() {
                 : "3. Chargeback & Auto-Freeze"}
             </span>
             <span className="mt-1 text-xs text-zinc-400">
-              Processes $50 top-up → dispute.created (auto-freezes org) → dispute.lost (books
-              chargeback expense).
+              $50 top-up → $30 Opus burn → dispute.created (auto-freeze) → dispute.lost (claws back
+              $20 unspent + books $30 net loss).
             </span>
           </button>
         </div>
@@ -414,7 +807,7 @@ export default function ConsolePage() {
               <span className="text-xs font-semibold text-zinc-200">{lastAction.title}</span>
               <span className="font-mono text-[11px] text-emerald-400">VERIFIED</span>
             </div>
-            <pre className="max-h-44 overflow-auto font-mono text-[11px] leading-relaxed text-zinc-300">
+            <pre className="max-h-36 overflow-auto font-mono text-[11px] leading-relaxed text-zinc-300">
               {JSON.stringify(lastAction.payload, null, 2)}
             </pre>
           </div>
@@ -423,7 +816,7 @@ export default function ConsolePage() {
 
       {/* Main Two-Column Inspector */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left 7 columns: Organizations, Grants, Holds */}
+        {/* Left 7 columns: Organizations, Grants, Tabbed Holds / Usage / Recon */}
         <div className="space-y-6 lg:col-span-7">
           {/* Organizations */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
@@ -449,8 +842,8 @@ export default function ConsolePage() {
                   {orgs.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-6 text-center font-sans text-zinc-500">
-                        No organizations yet — click a chaos simulator scenario above to populate
-                        live data.
+                        No organizations yet — click a chaos simulator scenario or open QA Workbench
+                        above.
                       </td>
                     </tr>
                   ) : (
@@ -472,16 +865,16 @@ export default function ConsolePage() {
                             <StatusBadge status={o.is_frozen ? "FROZEN" : "CLEAN"} />
                           </td>
                           <td className="px-4 py-2.5 text-right text-emerald-300">
-                            {formatNanosUsd(o.prepaid_credits_nanos)}
+                            {formatNanosUsd(o.prepaid_credits_nanos_str ?? o.prepaid_credits_nanos)}
                           </td>
                           <td className="px-4 py-2.5 text-right text-amber-300">
-                            {formatNanosUsd(o.held_credits_nanos)}
+                            {formatNanosUsd(o.held_credits_nanos_str ?? o.held_credits_nanos)}
                           </td>
                           <td className="px-4 py-2.5 text-right text-zinc-300">
-                            {formatNanosUsd(o.postpaid_ar_nanos)}
+                            {formatNanosUsd(o.postpaid_ar_nanos_str ?? o.postpaid_ar_nanos)}
                           </td>
                           <td className="px-4 py-2.5 text-right text-rose-300">
-                            {formatNanosUsd(o.disputed_ar_nanos)}
+                            {formatNanosUsd(o.disputed_ar_nanos_str ?? o.disputed_ar_nanos)}
                           </td>
                         </tr>
                       );
@@ -524,7 +917,13 @@ export default function ConsolePage() {
                       </tr>
                     ) : (
                       selectedOrgDetail.grants.map((g) => (
-                        <tr key={g.id} className="hover:bg-zinc-800/30">
+                        <tr
+                          key={g.id}
+                          onClick={() =>
+                            g.journal_entry_id && setHighlightedJournalId(g.journal_entry_id)
+                          }
+                          className="cursor-pointer hover:bg-zinc-800/30"
+                        >
                           <td className="px-4 py-2 text-zinc-400">{g.id}</td>
                           <td className="px-4 py-2">
                             <span
@@ -538,10 +937,10 @@ export default function ConsolePage() {
                             </span>
                           </td>
                           <td className="px-4 py-2 text-right text-zinc-400">
-                            ${g.initial_usd}
+                            {formatNanosUsd(g.initial_nanos_str ?? g.initial_nanos)}
                           </td>
                           <td className="px-4 py-2 text-right font-medium text-emerald-300">
-                            ${g.remaining_usd}
+                            {formatNanosUsd(g.remaining_nanos_str ?? g.remaining_nanos)}
                           </td>
                           <td className="px-4 py-2 text-zinc-500">
                             {g.expires_at ? g.expires_at.slice(0, 10) : "Never"}
@@ -555,59 +954,211 @@ export default function ConsolePage() {
             </section>
           )}
 
-          {/* Pre-Flight Credit Holds */}
+          {/* Tabbed Holds / Usage Events / Reconciliation History */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
-            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
-              <h2 className="text-sm font-semibold text-zinc-100">
-                Recent Pre-Flight Holds (HOLD → SETTLE / RELEASE)
-              </h2>
-              <span className="font-mono text-[11px] text-zinc-500">Latest {holds.length}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    ["holds", `Pre-Flight Holds (${holds.length})`],
+                    ["usage", `Usage Events (${usageEvents.length})`],
+                    ["recon", `Recon History (${reconRuns.length})`],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setActivityTab(tab)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                      activityTab === tab
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="font-mono text-[11px] text-zinc-500">
+                Click row to highlight journal entry
+              </span>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
-                  <tr>
-                    <th className="px-4 py-2.5">Hold</th>
-                    <th className="px-4 py-2.5">Model</th>
-                    <th className="px-4 py-2.5">Status</th>
-                    <th className="px-4 py-2.5 text-right">Reserved</th>
-                    <th className="px-4 py-2.5 text-right">Settled</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
-                  {holds.length === 0 ? (
+
+            {activityTab === "holds" && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
                     <tr>
-                      <td colSpan={5} className="px-4 py-5 text-center font-sans text-zinc-500">
-                        No credit holds recorded yet.
-                      </td>
+                      <th className="px-4 py-2.5">Hold</th>
+                      <th className="px-4 py-2.5">Model</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5 text-right">Reserved</th>
+                      <th className="px-4 py-2.5 text-right">Settled / Actions</th>
                     </tr>
-                  ) : (
-                    holds.map((h) => (
-                      <tr key={h.hold_id} className="hover:bg-zinc-800/30">
-                        <td className="px-4 py-2">
-                          <div className="text-zinc-200">{h.hold_id}</div>
-                          <div className="text-[10px] text-zinc-500">{h.org_id}</div>
-                        </td>
-                        <td className="px-4 py-2 text-zinc-300">{h.model}</td>
-                        <td className="px-4 py-2">
-                          <StatusBadge status={h.status} />
-                        </td>
-                        <td className="px-4 py-2 text-right text-amber-300">${h.held_usd}</td>
-                        <td className="px-4 py-2 text-right text-emerald-300">
-                          ${h.settled_usd}
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
+                    {holds.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-5 text-center font-sans text-zinc-500">
+                          No credit holds recorded yet.
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    ) : (
+                      holds.map((h) => (
+                        <tr
+                          key={h.hold_id}
+                          onClick={() =>
+                            setHighlightedJournalId(
+                              h.settlement_journal_id ?? h.hold_journal_id ?? null,
+                            )
+                          }
+                          className="cursor-pointer hover:bg-zinc-800/30"
+                        >
+                          <td className="px-4 py-2">
+                            <div className="text-zinc-200">{h.hold_id}</div>
+                            <div className="text-[10px] text-zinc-500">{h.org_id}</div>
+                          </td>
+                          <td className="px-4 py-2 text-zinc-300">{h.model}</td>
+                          <td className="px-4 py-2">
+                            <StatusBadge status={h.status} />
+                          </td>
+                          <td className="px-4 py-2 text-right text-amber-300">
+                            {formatNanosUsd(h.held_nanos_str ?? h.held_nanos)}
+                          </td>
+                          <td className="px-4 py-2 text-right">
+                            {h.status === "ACTIVE" ? (
+                              <div className="inline-flex gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleQuickSettleHold(h);
+                                  }}
+                                  className="rounded bg-emerald-600/80 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  Settle
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleQuickReleaseHold(h);
+                                  }}
+                                  className="rounded bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-200 hover:bg-zinc-600"
+                                >
+                                  Release
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-emerald-300">
+                                {formatNanosUsd(h.settled_nanos_str ?? h.settled_nanos)}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activityTab === "usage" && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Event</th>
+                      <th className="px-4 py-2.5">Model</th>
+                      <th className="px-4 py-2.5">Tokens (In / Out / Cache)</th>
+                      <th className="px-4 py-2.5 text-right">Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
+                    {usageEvents.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-4 py-5 text-center font-sans text-zinc-500">
+                          No usage events metered yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      usageEvents.map((ev) => (
+                        <tr
+                          key={ev.event_id}
+                          onClick={() => setHighlightedJournalId(ev.journal_entry_id)}
+                          className="cursor-pointer hover:bg-zinc-800/30"
+                        >
+                          <td className="px-4 py-2">
+                            <div className="text-zinc-200">{ev.event_id}</div>
+                            <div className="text-[10px] text-zinc-500">{ev.org_id}</div>
+                          </td>
+                          <td className="px-4 py-2 text-zinc-300">{ev.model}</td>
+                          <td className="px-4 py-2 text-zinc-400">
+                            {ev.input_tokens.toLocaleString()} / {ev.output_tokens.toLocaleString()}{" "}
+                            / {ev.cache_read_input_tokens.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2 text-right text-emerald-300">
+                            {formatNanosUsd(ev.computed_cost_nanos_str ?? ev.computed_cost_nanos)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activityTab === "recon" && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Run</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5 text-right">Usage Δ</th>
+                      <th className="px-4 py-2.5 text-right">Stripe Δ</th>
+                      <th className="px-4 py-2.5 text-right">Holds Δ</th>
+                      <th className="px-4 py-2.5 text-right">Grants Δ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
+                    {reconRuns.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-4 py-5 text-center font-sans text-zinc-500">
+                          No reconciliation runs yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      reconRuns.map((r) => (
+                        <tr key={r.run_id} className="hover:bg-zinc-800/30">
+                          <td className="px-4 py-2 text-zinc-300">{r.run_id}</td>
+                          <td className="px-4 py-2">
+                            <StatusBadge status={r.status} />
+                          </td>
+                          <td className="px-4 py-2 text-right text-zinc-400">
+                            {r.usage_vs_ledger_diff_nanos}
+                          </td>
+                          <td className="px-4 py-2 text-right text-zinc-400">
+                            {r.stripe_vs_ledger_diff_nanos}
+                          </td>
+                          <td className="px-4 py-2 text-right text-zinc-400">
+                            {r.active_holds_diff_nanos}
+                          </td>
+                          <td className="px-4 py-2 text-right text-zinc-400">
+                            {r.grant_backing_diff_nanos}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
         </div>
 
         {/* Right 5 columns: Immutable Double-Entry Journal & Pricing Catalog */}
         <div className="space-y-6 lg:col-span-5">
-          {/* Immutable Double-Entry Journal Entries */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
             <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
               <h2 className="text-sm font-semibold text-zinc-100">Double-Entry Journal Feed</h2>
@@ -615,45 +1166,58 @@ export default function ConsolePage() {
                 Append-only · ΣDr = ΣCr
               </span>
             </div>
-            <div className="max-h-[540px] divide-y divide-zinc-800/70 overflow-y-auto">
+            <div className="max-h-[560px] divide-y divide-zinc-800/70 overflow-y-auto">
               {entries.length === 0 ? (
                 <div className="px-4 py-8 text-center text-xs text-zinc-500">
                   No journal entries yet.
                 </div>
               ) : (
-                entries.map((entry) => (
-                  <div key={entry.id} className="px-4 py-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-200">
-                        {entry.entry_type}
-                      </span>
-                      <span className="font-mono text-[10px] text-zinc-500">
-                        {formatShortTime(entry.effective_at)}
-                      </span>
-                    </div>
-                    <p className="mt-1 truncate text-xs text-zinc-300">{entry.description}</p>
-                    <div className="mt-2 space-y-1 rounded-md bg-zinc-950/80 p-2 font-mono text-[11px] tabular-nums">
-                      {entry.lines.map((ln, idx) => (
-                        <div
-                          key={`${entry.id}-${ln.account_id}-${idx}`}
-                          className="flex items-center justify-between gap-2"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className={`w-12 shrink-0 text-[10px] font-semibold ${
-                                ln.side === "DEBIT" ? "text-amber-300" : "text-emerald-300"
-                              }`}
-                            >
-                              {ln.side}
-                            </span>
-                            <span className="truncate text-zinc-400">{ln.account_id}</span>
-                          </div>
-                          <span className="shrink-0 text-zinc-200">${ln.amount_usd}</span>
+                entries.map((entry) => {
+                  const isHighlighted = highlightedJournalId === entry.id;
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`px-4 py-3 transition ${
+                        isHighlighted ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-500/40" : ""
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-200">
+                            {entry.entry_type}
+                          </span>
+                          <span className="font-mono text-[10px] text-zinc-500">{entry.id}</span>
                         </div>
-                      ))}
+                        <span className="font-mono text-[10px] text-zinc-500">
+                          {formatShortTime(entry.effective_at)}
+                        </span>
+                      </div>
+                      <p className="mt-1 truncate text-xs text-zinc-300">{entry.description}</p>
+                      <div className="mt-2 space-y-1 rounded-md bg-zinc-950/80 p-2 font-mono text-[11px] tabular-nums">
+                        {entry.lines.map((ln, idx) => (
+                          <div
+                            key={`${entry.id}-${ln.account_id}-${idx}`}
+                            className="flex items-center justify-between gap-2"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span
+                                className={`w-12 shrink-0 text-[10px] font-semibold ${
+                                  ln.side === "DEBIT" ? "text-amber-300" : "text-emerald-300"
+                                }`}
+                              >
+                                {ln.side}
+                              </span>
+                              <span className="truncate text-zinc-400">{ln.account_id}</span>
+                            </div>
+                            <span className="shrink-0 text-zinc-200">
+                              {formatNanosUsd(ln.amount_nanos_str ?? ln.amount_nanos)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>

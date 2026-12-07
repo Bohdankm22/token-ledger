@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from sqlalchemy import func, select
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
-from token_ledger.errors import TokenLedgerError
+from token_ledger.errors import DemoDisabledError, TokenLedgerError
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import LedgerService
 from token_ledger.metering_service import MeteringService
@@ -35,6 +36,7 @@ from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
     CreateOrgRequest,
+    DemoStripeWebhookRequest,
     GrantCreditsRequest,
     IngestUsageRequest,
     PlaceHoldRequest,
@@ -94,7 +96,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="TokenLedger API",
-        version="0.1.0",
+        version="0.2.0",
         description="Double-entry, idempotent usage metering, pre-flight credit holds & Stripe reconciliation for LLM billing.",
         lifespan=lifespan,
     )
@@ -109,6 +111,30 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    if c.api_key:
+        expected_key = c.api_key
+
+        @app.middleware("http")
+        async def _api_key_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+            path = request.url.path
+            if (
+                request.method == "OPTIONS"
+                or path in ("/health", "/docs", "/openapi.json", "/redoc")
+                or path == "/v1/webhooks/stripe"
+            ):
+                return await call_next(request)
+            provided = request.headers.get("X-API-Key") or ""
+            if not provided:
+                auth_header = request.headers.get("Authorization") or ""
+                if auth_header.startswith("Bearer "):
+                    provided = auth_header[7:].strip()
+            if not provided or not hmac.compare_digest(provided, expected_key):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "unauthorized", "detail": "Invalid or missing API key."},
+                )
+            return await call_next(request)
+
     @app.exception_handler(TokenLedgerError)
     async def _domain_error_handler(_req: Request, exc: TokenLedgerError) -> JSONResponse:
         return JSONResponse(
@@ -117,8 +143,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "service": "token-ledger"}
+    async def health() -> dict[str, object]:
+        return {
+            "status": "ok",
+            "service": "token-ledger",
+            "demo_endpoints_enabled": c.enable_demo_endpoints,
+        }
 
     # --- Organizations & Credits ---
     @app.post("/v1/orgs", status_code=201)
@@ -162,10 +192,13 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "grant_type": g.grant_type,
                     "priority": g.priority,
                     "initial_nanos": g.initial_nanos,
+                    "initial_nanos_str": str(g.initial_nanos),
                     "remaining_nanos": g.remaining_nanos,
+                    "remaining_nanos_str": str(g.remaining_nanos),
                     "initial_usd": nanos_to_usd_str(g.initial_nanos),
                     "remaining_usd": nanos_to_usd_str(g.remaining_nanos),
                     "expires_at": g.expires_at.isoformat() if g.expires_at else None,
+                    "journal_entry_id": g.journal_entry_id,
                 }
                 for g in grants
             ],
@@ -186,7 +219,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "org_id": grant.org_id,
             "grant_type": grant.grant_type,
             "initial_nanos": grant.initial_nanos,
+            "initial_nanos_str": str(grant.initial_nanos),
             "remaining_nanos": grant.remaining_nanos,
+            "remaining_nanos_str": str(grant.remaining_nanos),
             "journal_entry_id": grant.journal_entry_id,
         }
 
@@ -196,6 +231,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {
             "expired_count": len(swept),
             "total_expired_nanos": sum(r.expired_nanos for r in swept),
+            "total_expired_nanos_str": str(sum(r.expired_nanos for r in swept)),
             "grants": [
                 {
                     "grant_id": r.grant_id,
@@ -224,6 +260,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "model": hold.model,
             "status": hold.status,
             "held_nanos": hold.held_nanos,
+            "held_nanos_str": str(hold.held_nanos),
             "held_prepaid_nanos": hold.held_prepaid_nanos,
             "held_postpaid_nanos": hold.held_postpaid_nanos,
             "held_usd": nanos_to_usd_str(hold.held_nanos),
@@ -274,16 +311,22 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "model": h.model,
                     "status": h.status,
                     "held_nanos": h.held_nanos,
+                    "held_nanos_str": str(h.held_nanos),
                     "held_prepaid_nanos": h.held_prepaid_nanos,
                     "held_postpaid_nanos": h.held_postpaid_nanos,
                     "held_usd": nanos_to_usd_str(h.held_nanos),
                     "settled_nanos": h.settled_nanos,
+                    "settled_nanos_str": str(h.settled_nanos),
                     "settled_usd": nanos_to_usd_str(h.settled_nanos),
+                    "hold_journal_id": h.hold_journal_id,
+                    "settlement_journal_id": h.settlement_journal_id,
                     "expires_at": h.expires_at.isoformat(),
                     "created_at": h.created_at.isoformat(),
                 }
                 for h in rows
-            ]
+            ],
+            "limit": limit,
+            "offset": offset,
         }
 
     # --- Pricing & Usage Metering ---
@@ -346,9 +389,55 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "idempotent_replay": res.idempotent_replay,
             "pricing_version_id": res.event.pricing_version_id,
             "computed_cost_nanos": res.event.computed_cost_nanos,
+            "computed_cost_nanos_str": str(res.event.computed_cost_nanos),
             "computed_cost_usd": nanos_to_usd_str(res.event.computed_cost_nanos),
             "journal_entry_id": res.event.journal_entry_id,
             "hold_id": res.event.hold_id,
+        }
+
+    @app.get("/v1/usage/events")
+    async def list_usage_events(
+        org_id: str | None = None,
+        limit: int = Query(default=40, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        async with container.db.session_factory() as session:
+            stmt = (
+                select(UsageEvent)
+                .order_by(UsageEvent.ingested_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            if org_id:
+                stmt = stmt.where(UsageEvent.org_id == org_id)
+            rows = (await session.execute(stmt)).scalars().all()
+        return {
+            "events": [
+                {
+                    "event_id": ev.id,
+                    "idempotency_key": ev.idempotency_key,
+                    "org_id": ev.org_id,
+                    "request_id": ev.request_id,
+                    "model": ev.model,
+                    "pricing_version_id": ev.pricing_version_id,
+                    "input_tokens": ev.input_tokens,
+                    "output_tokens": ev.output_tokens,
+                    "cache_creation_input_tokens": ev.cache_creation_input_tokens,
+                    "cache_read_input_tokens": ev.cache_read_input_tokens,
+                    "tool_calls": ev.tool_calls,
+                    "is_batch": ev.is_batch,
+                    "computed_cost_nanos": ev.computed_cost_nanos,
+                    "computed_cost_nanos_str": str(ev.computed_cost_nanos),
+                    "computed_cost_usd": nanos_to_usd_str(ev.computed_cost_nanos),
+                    "hold_id": ev.hold_id,
+                    "journal_entry_id": ev.journal_entry_id,
+                    "event_timestamp": ev.event_timestamp.isoformat(),
+                    "ingested_at": ev.ingested_at.isoformat(),
+                }
+                for ev in rows
+            ],
+            "limit": limit,
+            "offset": offset,
         }
 
     # --- Stripe Webhooks & 3-Way Reconciliation ---
@@ -366,6 +455,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "event_type": res.event.event_type,
             "idempotent_replay": res.idempotent_replay,
             "amount_nanos": res.event.amount_nanos,
+            "amount_nanos_str": str(res.event.amount_nanos),
             "journal_entry_id": res.event.journal_entry_id,
         }
 
@@ -388,6 +478,27 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "active_holds_diff_nanos": rep.run.active_holds_diff_nanos,
             "grant_backing_diff_nanos": rep.run.grant_backing_diff_nanos,
             "details": rep.details,
+        }
+
+    @app.get("/v1/reconciliation/runs")
+    async def list_reconciliation_runs(
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> dict[str, object]:
+        runs = await container.reconciliation.list_runs(limit=limit)
+        return {
+            "runs": [
+                {
+                    "run_id": r.id,
+                    "status": r.status,
+                    "ledger_invariant_ok": r.ledger_invariant_ok,
+                    "usage_vs_ledger_diff_nanos": r.usage_vs_ledger_diff_nanos,
+                    "stripe_vs_ledger_diff_nanos": r.stripe_vs_ledger_diff_nanos,
+                    "active_holds_diff_nanos": r.active_holds_diff_nanos,
+                    "grant_backing_diff_nanos": r.grant_backing_diff_nanos,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in runs
+            ]
         }
 
     # --- Ledger Inspection (for Console & Audits) ---
@@ -426,6 +537,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "account_id": ln.account_id,
                     "side": ln.side,
                     "amount_nanos": ln.amount_nanos,
+                    "amount_nanos_str": str(ln.amount_nanos),
                     "amount_usd": nanos_to_usd_str(ln.amount_nanos),
                 }
             )
@@ -441,7 +553,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "lines": lines_by_je.get(e.id, []),
                 }
                 for e in entries
-            ]
+            ],
+            "limit": limit,
+            "offset": offset,
         }
 
     @app.get("/v1/ledger/overview")
@@ -467,6 +581,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "system_accounts": {
                 a.id: {
                     "balance_nanos": a.balance_nanos,
+                    "balance_nanos_str": str(a.balance_nanos),
                     "balance_usd": nanos_to_usd_str(a.balance_nanos),
                 }
                 for a in sys_accs
@@ -478,19 +593,56 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             },
         }
 
-    # --- Interactive Demo / Chaos Endpoints for the Live Console ---
+    # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
+    @app.post("/v1/demo/stripe-webhook")
+    async def demo_stripe_webhook(body: DemoStripeWebhookRequest) -> dict[str, object]:
+        if not c.enable_demo_endpoints:
+            raise DemoDisabledError("Demo endpoints are disabled in this environment.")
+        nanos = usd_to_nanos(body.amount_usd)
+        amount_cents = round(nanos / 10_000_000)
+        if amount_cents <= 0:
+            raise ValueError("amount_usd must be at least $0.01")
+        ev_id = body.event_id or f"evt_qa_{uuid.uuid4().hex[:10]}"
+        obj_field = (
+            "amount_paid"
+            if body.event_type in ("invoice.paid", "payment_intent.succeeded")
+            else "amount_refunded"
+            if body.event_type == "charge.refunded"
+            else "amount"
+        )
+        obj: dict[str, object] = {
+            "id": f"obj_{uuid.uuid4().hex[:10]}",
+            obj_field: amount_cents,
+            "metadata": {
+                "org_id": body.org_id,
+                "auto_freeze": "true" if body.auto_freeze else "false",
+            },
+        }
+        raw = json.dumps({"id": ev_id, "type": body.event_type, "data": {"object": obj}}).encode()
+        sig = sign_stripe_payload(raw, c.stripe_webhook_secret)
+        res = await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
+        return {
+            "stripe_event_id": res.event.stripe_event_id,
+            "event_type": res.event.event_type,
+            "idempotent_replay": res.idempotent_replay,
+            "amount_nanos": res.event.amount_nanos,
+            "amount_nanos_str": str(res.event.amount_nanos),
+            "journal_entry_id": res.event.journal_entry_id,
+        }
+
     @app.post("/v1/demo/simulate")
     async def simulate_chaos(body: SimulateChaosRequest) -> dict[str, object]:
+        if not c.enable_demo_endpoints:
+            raise DemoDisabledError("Demo endpoints are disabled in this environment.")
         org_id = body.org_id
         await container.ledger.create_organization(
             org_id=org_id,
-            name="Acme Agentic AI (Demo)",
+            name="Acme Agentic AI (Demo)" if org_id == "org_acme_demo" else f"{org_id} (Demo)",
             postpaid_credit_limit_nanos=0,
         )
         run_tag = uuid.uuid4().hex[:8]
 
         if body.scenario == "concurrency_holds":
-            # Grant $10.00 promo (expiring soon) + $10.00 prepaid, then fire N concurrent $1.00 holds!
             now = datetime.now(UTC)
             await container.credits.grant_credits(
                 org_id=org_id,
@@ -549,7 +701,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "data": {
                         "object": {
                             "id": f"in_{run_tag}",
-                            "amount_paid": 2500,  # $25.00
+                            "amount_paid": 2500,
                             "metadata": {"org_id": org_id},
                         }
                     },
@@ -593,6 +745,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             raw_body=pay_raw, signature_header=sign_stripe_payload(pay_raw, c.stripe_webhook_secret)
         )
 
+        # Attacker burns $30.00 of Opus tokens (200k input = $3.00, 360k output = $27.00 -> $30.00)
         h_burn = await container.holds.place_hold(
             org_id=org_id,
             model="claude-opus-4-5",

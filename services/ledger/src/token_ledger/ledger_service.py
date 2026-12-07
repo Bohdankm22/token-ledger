@@ -107,6 +107,7 @@ class LedgerService:
                     id=org_id,
                     name=name,
                     spend_limit_nanos=spend_limit_nanos,
+                    cumulative_spend_nanos=0,
                     postpaid_credit_limit_nanos=postpaid_credit_limit_nanos,
                     soft_alert_threshold_bps=soft_alert_threshold_bps,
                 )
@@ -199,6 +200,7 @@ class LedgerService:
         unloaded_ids = [aid for aid in needed_ids if aid not in accounts]
         if unloaded_ids:
             accounts.update(await self.lock_accounts(session, unloaded_ids))
+
         entry = JournalEntry(
             id=f"je_{uuid.uuid4().hex[:20]}",
             idempotency_key=idempotency_key,
@@ -240,6 +242,7 @@ class LedgerService:
             acc = await session.get(LedgerAccount, account_id)
             if acc is None:
                 raise EntityNotFoundError(f"Account not found: {account_id}")
+
             signed_amount = case(
                 (LedgerLine.side == acc.normal_side, LedgerLine.amount_nanos),
                 else_=-LedgerLine.amount_nanos,
@@ -266,6 +269,8 @@ class LedgerService:
         postpaid_ar = by_id.get(org_postpaid_ar_account(org.id), 0)
         disputed_ar = by_id.get(org_disputed_ar_account(org.id), 0)
         remaining_postpaid = max(0, org.postpaid_credit_limit_nanos - postpaid_ar - held_postpaid)
+        # If an org has excess postpaid_ar above its credit limit (e.g. refund shortfall),
+        # net spendable balance cannot exceed available headroom.
         ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
         available_spend = max(0, prepaid - ar_deficit) + remaining_postpaid
         soft_alert = org.spend_limit_nanos > 0 and (org.cumulative_spend_nanos * 10_000) >= (
@@ -285,6 +290,12 @@ class LedgerService:
             "cumulative_spend_nanos": org.cumulative_spend_nanos,
             "soft_alert_triggered": soft_alert,
             "available_to_spend_nanos": available_spend,
+            "prepaid_credits_nanos_str": str(prepaid),
+            "held_credits_nanos_str": str(held),
+            "held_postpaid_nanos_str": str(held_postpaid),
+            "postpaid_ar_nanos_str": str(postpaid_ar),
+            "disputed_ar_nanos_str": str(disputed_ar),
+            "available_to_spend_nanos_str": str(available_spend),
         }
 
     async def get_org_summary(self, org_id: str) -> dict[str, int | bool | str]:
@@ -369,7 +380,7 @@ class LedgerService:
 
     async def verify_global_invariants_in_session(
         self, session: AsyncSession
-    ) -> dict[str, int | bool]:
+    ) -> dict[str, int | bool | str]:
         """Verify fundamental double-entry accounting identities via SQL aggregation."""
         debit_expr = func.coalesce(
             func.sum(case((LedgerLine.side == "DEBIT", LedgerLine.amount_nanos), else_=0)), 0
@@ -403,16 +414,21 @@ class LedgerService:
         materialized_drift = sum(
             abs(int(bal) - int(replayed or 0)) for bal, replayed in replay_rows
         )
+        imbalance = total_debits - total_credits
         return {
-            "balanced": (total_debits == total_credits) and (materialized_drift == 0),
+            "balanced": (imbalance == 0) and (materialized_drift == 0),
             "total_debits_nanos": total_debits,
             "total_credits_nanos": total_credits,
-            "imbalance_nanos": total_debits - total_credits,
+            "total_debits_nanos_str": str(total_debits),
+            "total_credits_nanos_str": str(total_credits),
+            "imbalance_nanos": imbalance,
+            "imbalance_nanos_str": str(imbalance),
             "materialized_drift_nanos": materialized_drift,
+            "materialized_drift_nanos_str": str(materialized_drift),
             "line_count": line_count,
         }
 
-    async def verify_global_invariants(self) -> dict[str, int | bool]:
+    async def verify_global_invariants(self) -> dict[str, int | bool | str]:
         """Verify global ledger invariants inside a consistent snapshot transaction."""
         async with self.db.read_snapshot() as session:
             return await self.verify_global_invariants_in_session(session)
