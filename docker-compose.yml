@@ -23,6 +23,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://tokenledger:tokenledger_dev_password@postgres:5432/tokenledger
       STRIPE_WEBHOOK_SECRET: whsec_local_dev_secret
+      ENABLE_DEMO_ENDPOINTS: "true"
       CORS_ORIGINS: http://localhost:3000
     ports:
       - "8000:8000"

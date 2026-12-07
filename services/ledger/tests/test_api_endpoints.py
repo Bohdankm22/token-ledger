@@ -114,3 +114,54 @@ async def test_http_api_full_lifecycle_and_demo_chaos_scenarios(
     recon = await api_client.post("/v1/reconciliation/run")
     assert recon.status_code == 200
     assert recon.json()["status"] == "CLEAN"
+    assert recon.json()["grant_backing_diff_nanos"] == 0
+
+    usage_list = await api_client.get("/v1/usage/events?limit=10")
+    assert usage_list.status_code == 200
+    assert len(usage_list.json()["events"]) > 0
+
+    recon_runs = await api_client.get("/v1/reconciliation/runs?limit=5")
+    assert recon_runs.status_code == 200
+    assert len(recon_runs.json()["runs"]) >= 1
+
+    sweep_grants = await api_client.post("/v1/credits/sweep-expired")
+    assert sweep_grants.status_code == 200
+    assert "expired_count" in sweep_grants.json()
+
+
+@pytest.mark.asyncio
+async def test_api_key_auth_and_demo_endpoints_gate(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from token_ledger.api import LedgerContainer, create_app
+    from token_ledger.config import Settings
+
+    cfg = Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'sec.db'}",
+        stripe_webhook_secret="whsec_sec_test",
+        enable_demo_endpoints=False,
+        api_key="super_secret_ledger_key",
+    )
+    app = create_app(cfg)
+    c: LedgerContainer = app.state.container
+    await c.db.init_schema()
+    await c.ledger.bootstrap_system_accounts()
+    await c.pricing.bootstrap_default_catalog()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # Health check remains accessible without API key
+            assert (await client.get("/health")).status_code == 200
+            # Protected routes require X-API-Key or Bearer token
+            assert (await client.get("/v1/orgs")).status_code == 401
+            assert (
+                await client.get("/v1/orgs", headers={"X-API-Key": "super_secret_ledger_key"})
+            ).status_code == 200
+            # Demo endpoints return 403 when enable_demo_endpoints=False
+            r_demo = await client.post(
+                "/v1/demo/simulate",
+                headers={"Authorization": "Bearer super_secret_ledger_key"},
+                json={"org_id": "org_blocked", "scenario": "concurrency_holds"},
+            )
+            assert r_demo.status_code == 403
+            assert r_demo.json()["error"] == "demo_endpoints_disabled"
+    finally:
+        await c.db.dispose()

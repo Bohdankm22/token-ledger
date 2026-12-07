@@ -52,6 +52,16 @@ class HoldOwnershipError(TokenLedgerError):
     error_code = "hold_org_mismatch"
 
 
+class UnauthorizedError(TokenLedgerError):
+    status_code = 401
+    error_code = "unauthorized"
+
+
+class DemoDisabledError(TokenLedgerError):
+    status_code = 403
+    error_code = "demo_endpoints_disabled"
+
+
 class WebhookSignatureError(TokenLedgerError):
     status_code = 401
     error_code = "invalid_webhook_signature"

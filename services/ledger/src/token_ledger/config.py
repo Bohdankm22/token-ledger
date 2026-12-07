@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     stripe_webhook_secret: str = "whsec_local_dev_secret"
     default_hold_ttl_seconds: int = 300
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    enable_demo_endpoints: bool = True
+    api_key: str | None = None
 
 
 settings = Settings()
