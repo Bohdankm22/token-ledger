@@ -33,6 +33,7 @@ class Organization(Base):
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     name: Mapped[str] = mapped_column(String(256), nullable=False)
     spend_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cumulative_spend_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     postpaid_credit_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     soft_alert_threshold_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=8000)
     is_frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -42,6 +43,7 @@ class Organization(Base):
 
     __table_args__ = (
         CheckConstraint("spend_limit_nanos >= 0", name="ck_org_spend_limit_nonneg"),
+        CheckConstraint("cumulative_spend_nanos >= 0", name="ck_org_cumulative_spend_nonneg"),
         CheckConstraint("postpaid_credit_limit_nanos >= 0", name="ck_org_postpaid_limit_nonneg"),
         CheckConstraint(
             "soft_alert_threshold_bps BETWEEN 0 AND 10000",
@@ -158,9 +160,13 @@ class CreditHold(Base):
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     held_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    held_prepaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    held_postpaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     settled_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="ACTIVE")
-    hold_journal_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    hold_journal_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
     settlement_journal_id: Mapped[str | None] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=True
     )
@@ -175,6 +181,12 @@ class CreditHold(Base):
             "status IN ('ACTIVE', 'SETTLED', 'RELEASED', 'EXPIRED')", name="ck_hold_status"
         ),
         CheckConstraint("held_nanos > 0", name="ck_hold_pos"),
+        CheckConstraint("held_prepaid_nanos >= 0", name="ck_hold_prepaid_nonneg"),
+        CheckConstraint("held_postpaid_nanos >= 0", name="ck_hold_postpaid_nonneg"),
+        CheckConstraint(
+            "held_prepaid_nanos + held_postpaid_nanos = held_nanos",
+            name="ck_hold_split_sum",
+        ),
         CheckConstraint("settled_nanos >= 0", name="ck_hold_settled_nonneg"),
         Index("idx_holds_status_expiry", "status", "expires_at"),
     )
@@ -232,7 +244,9 @@ class UsageEvent(Base):
     is_batch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     computed_cost_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     hold_id: Mapped[str | None] = mapped_column(ForeignKey("credit_holds.id"), nullable=True)
-    journal_entry_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    journal_entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
     event_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ingested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

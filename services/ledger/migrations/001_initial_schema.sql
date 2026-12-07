@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS organizations (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     spend_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (spend_limit_nanos >= 0),
+    cumulative_spend_nanos BIGINT NOT NULL DEFAULT 0 CHECK (cumulative_spend_nanos >= 0),
     postpaid_credit_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (postpaid_credit_limit_nanos >= 0),
     soft_alert_threshold_bps INTEGER NOT NULL DEFAULT 8000 CHECK (soft_alert_threshold_bps BETWEEN 0 AND 10000),
     is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
@@ -71,13 +72,16 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     org_id TEXT NOT NULL REFERENCES organizations(id),
     model TEXT NOT NULL,
     held_nanos BIGINT NOT NULL CHECK (held_nanos > 0),
+    held_prepaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_prepaid_nanos >= 0),
+    held_postpaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_postpaid_nanos >= 0),
     settled_nanos BIGINT NOT NULL DEFAULT 0 CHECK (settled_nanos >= 0),
     status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'SETTLED', 'RELEASED', 'EXPIRED')),
-    hold_journal_id TEXT NOT NULL REFERENCES journal_entries(id),
+    hold_journal_id TEXT REFERENCES journal_entries(id),
     settlement_journal_id TEXT REFERENCES journal_entries(id),
     expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    resolved_at TIMESTAMPTZ
+    resolved_at TIMESTAMPTZ,
+    CONSTRAINT ck_hold_split_sum CHECK (held_prepaid_nanos + held_postpaid_nanos = held_nanos)
 );
 
 CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status, expires_at);
@@ -116,7 +120,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
     is_batch BOOLEAN NOT NULL DEFAULT FALSE,
     computed_cost_nanos BIGINT NOT NULL CHECK (computed_cost_nanos >= 0),
     hold_id TEXT REFERENCES credit_holds(id),
-    journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
+    journal_entry_id TEXT REFERENCES journal_entries(id),
     event_timestamp TIMESTAMPTZ NOT NULL,
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

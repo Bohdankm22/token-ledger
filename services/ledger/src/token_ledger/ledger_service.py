@@ -6,12 +6,12 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
 from token_ledger.errors import EntityNotFoundError, UnbalancedEntryError
-from token_ledger.models import JournalEntry, LedgerAccount, LedgerLine, Organization
+from token_ledger.models import CreditHold, JournalEntry, LedgerAccount, LedgerLine, Organization
 
 SYS_STRIPE_CLEARING = "sys:stripe_clearing"
 SYS_PROMO_EXPENSE = "sys:promo_marketing_expense"
@@ -259,17 +259,38 @@ class LedgerService:
             held = by_id.get(org_held_account(org_id), 0)
             postpaid_ar = by_id.get(org_postpaid_ar_account(org_id), 0)
             disputed_ar = by_id.get(org_disputed_ar_account(org_id), 0)
-            available_spend = prepaid + max(0, org.postpaid_credit_limit_nanos - postpaid_ar)
+            held_postpaid = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0)).where(
+                            CreditHold.org_id == org_id,
+                            CreditHold.status == "ACTIVE",
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            remaining_postpaid = max(
+                0, org.postpaid_credit_limit_nanos - postpaid_ar - held_postpaid
+            )
+            ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
+            available_spend = max(0, prepaid - ar_deficit) + remaining_postpaid
+            soft_alert = org.spend_limit_nanos > 0 and (org.cumulative_spend_nanos * 10_000) >= (
+                org.spend_limit_nanos * org.soft_alert_threshold_bps
+            )
             return {
                 "org_id": org.id,
                 "name": org.name,
                 "is_frozen": org.is_frozen,
                 "prepaid_credits_nanos": prepaid,
                 "held_credits_nanos": held,
+                "held_postpaid_nanos": held_postpaid,
                 "postpaid_ar_nanos": postpaid_ar,
                 "disputed_ar_nanos": disputed_ar,
                 "postpaid_credit_limit_nanos": org.postpaid_credit_limit_nanos,
                 "spend_limit_nanos": org.spend_limit_nanos,
+                "cumulative_spend_nanos": org.cumulative_spend_nanos,
+                "soft_alert_triggered": soft_alert,
                 "available_to_spend_nanos": available_spend,
             }
 

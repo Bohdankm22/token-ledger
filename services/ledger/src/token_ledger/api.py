@@ -160,8 +160,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             **summary,
             "prepaid_credits_usd": nanos_to_usd_str(int(summary["prepaid_credits_nanos"])),
             "held_credits_usd": nanos_to_usd_str(int(summary["held_credits_nanos"])),
+            "held_postpaid_usd": nanos_to_usd_str(int(summary["held_postpaid_nanos"])),
             "postpaid_ar_usd": nanos_to_usd_str(int(summary["postpaid_ar_nanos"])),
             "disputed_ar_usd": nanos_to_usd_str(int(summary["disputed_ar_nanos"])),
+            "cumulative_spend_usd": nanos_to_usd_str(int(summary["cumulative_spend_nanos"])),
             "grants": [
                 {
                     "id": g.id,
@@ -230,6 +232,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "model": hold.model,
             "status": hold.status,
             "held_nanos": hold.held_nanos,
+            "held_prepaid_nanos": hold.held_prepaid_nanos,
+            "held_postpaid_nanos": hold.held_postpaid_nanos,
             "held_usd": nanos_to_usd_str(hold.held_nanos),
             "expires_at": hold.expires_at.isoformat(),
             "hold_journal_id": hold.hold_journal_id,
@@ -269,6 +273,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "model": h.model,
                     "status": h.status,
                     "held_nanos": h.held_nanos,
+                    "held_prepaid_nanos": h.held_prepaid_nanos,
+                    "held_postpaid_nanos": h.held_postpaid_nanos,
                     "held_usd": nanos_to_usd_str(h.held_nanos),
                     "settled_nanos": h.settled_nanos,
                     "settled_usd": nanos_to_usd_str(h.settled_nanos),
