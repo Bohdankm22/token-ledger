@@ -196,6 +196,24 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "journal_entry_id": grant.journal_entry_id,
         }
 
+    @app.post("/v1/credits/sweep-expired")
+    async def sweep_expired_grants() -> dict[str, object]:
+        swept = await container.credits.sweep_expired_grants()
+        return {
+            "expired_count": len(swept),
+            "total_expired_nanos": sum(r.expired_nanos for r in swept),
+            "grants": [
+                {
+                    "grant_id": r.grant_id,
+                    "org_id": r.org_id,
+                    "expired_nanos": r.expired_nanos,
+                    "expired_usd": nanos_to_usd_str(r.expired_nanos),
+                    "journal_entry_id": r.journal_entry_id,
+                }
+                for r in swept
+            ],
+        }
+
     # --- Pre-Flight Credit Holds ---
     @app.post("/v1/holds", status_code=201)
     async def place_hold(body: PlaceHoldRequest) -> dict[str, object]:
@@ -361,6 +379,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "usage_vs_ledger_diff_nanos": rep.run.usage_vs_ledger_diff_nanos,
             "stripe_vs_ledger_diff_nanos": rep.run.stripe_vs_ledger_diff_nanos,
             "active_holds_diff_nanos": rep.run.active_holds_diff_nanos,
+            "grant_backing_diff_nanos": rep.run.grant_backing_diff_nanos,
             "details": rep.details,
         }
 

@@ -146,6 +146,7 @@ class ReconciliationService:
             and usage_diff == 0
             and stripe_diff == 0
             and holds_diff == 0
+            and grant_backing_diff == 0
         )
 
         details: dict[str, object] = {
@@ -175,6 +176,7 @@ class ReconciliationService:
                 usage_vs_ledger_diff_nanos=usage_diff,
                 stripe_vs_ledger_diff_nanos=stripe_diff,
                 active_holds_diff_nanos=holds_diff,
+                grant_backing_diff_nanos=grant_backing_diff,
                 report_json=json.dumps(details),
             )
             session.add(run)
