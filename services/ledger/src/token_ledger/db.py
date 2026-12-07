@@ -221,3 +221,23 @@ class Database:
                         {"k": key},
                     )
                 yield session
+
+    @asynccontextmanager
+    async def read_snapshot(self) -> AsyncIterator[AsyncSession]:
+        """Execute multi-query reads under a single consistent point-in-time snapshot.
+
+        Prevents `READ COMMITTED` phantom discrepancies during live reconciliation.
+        """
+        if self.is_sqlite:
+            async with (
+                self._sqlite_write_lock,
+                self.session_factory() as session,
+                session.begin(),
+            ):
+                yield session
+        else:
+            async with self.session_factory() as session, session.begin():
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                yield session

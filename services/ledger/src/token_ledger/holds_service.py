@@ -397,23 +397,32 @@ class HoldsService:
                 )
             return hold
 
-    async def sweep_expired_holds(self, as_of: datetime | None = None) -> list[CreditHold]:
-        """Expire all ACTIVE holds whose `expires_at <= as_of`, returning funds to prepaid."""
+    async def sweep_expired_holds(
+        self, as_of: datetime | None = None, batch_size: int = 500
+    ) -> list[CreditHold]:
+        """Expire ACTIVE holds whose `expires_at <= as_of` using SQL index pushdown."""
         now = _norm(as_of) if as_of is not None else _utcnow()
         async with self.db.session_factory() as session:
-            active_holds = (
-                (await session.execute(select(CreditHold).where(CreditHold.status == "ACTIVE")))
-                .scalars()
-                .all()
+            stmt = (
+                select(CreditHold.id, CreditHold.org_id)
+                .where(CreditHold.status == "ACTIVE", CreditHold.expires_at <= now)
+                .order_by(CreditHold.expires_at.asc())
+                .limit(batch_size)
             )
-            expired_ids = [h.id for h in active_holds if _norm(h.expires_at) <= now]
+            if not self.db.is_sqlite:
+                stmt = stmt.with_for_update(skip_locked=True)
+            expired_rows = (await session.execute(stmt)).all()
 
         swept: list[CreditHold] = []
-        for hid in expired_ids:
+        for hid, oid in expired_rows:
             try:
                 swept.append(
                     await self.release_hold(
-                        hold_id=hid, reason="ttl_expired", mark_expired=True, now=now
+                        hold_id=hid,
+                        reason="ttl_expired",
+                        mark_expired=True,
+                        now=now,
+                        expected_org_id=oid,
                     )
                 )
             except InvalidHoldStateError:
