@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS reconciliation_runs (
     usage_vs_ledger_diff_nanos BIGINT NOT NULL,
     stripe_vs_ledger_diff_nanos BIGINT NOT NULL,
     active_holds_diff_nanos BIGINT NOT NULL,
+    grant_backing_diff_nanos BIGINT NOT NULL DEFAULT 0,
     report_json TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

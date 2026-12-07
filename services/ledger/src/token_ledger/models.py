@@ -279,6 +279,7 @@ class ReconciliationRun(Base):
     usage_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     stripe_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     active_holds_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    grant_backing_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     report_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow

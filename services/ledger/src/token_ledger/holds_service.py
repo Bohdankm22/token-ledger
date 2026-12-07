@@ -95,6 +95,9 @@ class HoldsService:
             if org.is_frozen:
                 raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
+            # Lazily sweep expired grants before checking spendable balance
+            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
+
             accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, held_acc_id])
             available_prepaid = accs[prepaid_acc_id].balance_nanos
             if available_prepaid < estimated_max_nanos:
@@ -125,6 +128,7 @@ class HoldsService:
                 status="ACTIVE",
                 hold_journal_id=entry.id,
                 expires_at=ts + timedelta(seconds=ttl),
+                created_at=ts,
             )
             session.add(hold)
             await session.flush()
@@ -185,9 +189,10 @@ class HoldsService:
             hold.settlement_journal_id = entry.id
             hold.resolved_at = ts
             await session.flush()
+            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
             return hold, entry.id
 
-        # Allocate FIFO grants covering the prepaid portion of actual_cost_nanos;
+        # Allocate FIFO grants valid when the hold was authorized (`hold.created_at`);
         # permit capturing already-authorized ACTIVE holds even if org froze mid-stream.
         alloc = await self.credits.allocate_usage_funding_in_tx(
             session,
@@ -197,6 +202,7 @@ class HoldsService:
             allow_postpaid=True,
             from_held_nanos=hold.held_nanos,
             allow_frozen_settlement=True,
+            grant_validity_as_of=_norm(hold.created_at),
         )
 
         lines: list[PostingLine] = [
@@ -229,6 +235,8 @@ class HoldsService:
         hold.settlement_journal_id = entry.id
         hold.resolved_at = ts
         await session.flush()
+        if alloc.prepaid_nanos < hold.held_nanos:
+            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
         return hold, entry.id
 
     async def settle_hold(
@@ -322,6 +330,7 @@ class HoldsService:
             hold.settlement_journal_id = entry.id
             hold.resolved_at = ts
             await session.flush()
+            await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
             return hold
 
     async def sweep_expired_holds(self, as_of: datetime | None = None) -> list[CreditHold]:

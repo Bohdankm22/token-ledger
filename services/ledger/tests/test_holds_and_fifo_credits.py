@@ -231,3 +231,66 @@ async def test_frozen_org_captures_inflight_active_hold_but_blocks_new_holds(
 
     recon = await container.reconciliation.run_reconciliation()
     assert recon.run.status == "CLEAN"
+
+
+async def test_expired_promo_grant_swept_and_blocks_free_compute_loop(
+    container: LedgerContainer,
+) -> None:
+    await container.ledger.create_organization(org_id="org_exp_promo", name="Promo Expiry Co")
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    exp = t0 + timedelta(days=7)
+
+    await container.credits.grant_credits(
+        org_id="org_exp_promo",
+        amount_nanos=usd_to_nanos("10.00"),
+        grant_type="PROMOTIONAL",
+        effective_at=t0,
+        expires_at=exp,
+    )
+
+    h_valid = await container.holds.place_hold(
+        org_id="org_exp_promo",
+        model="claude-sonnet-4-5",
+        estimated_max_nanos=usd_to_nanos("2.00"),
+        idempotency_key="h_before_exp",
+        now=exp - timedelta(seconds=10),
+    )
+    await container.metering.ingest_usage(
+        org_id="org_exp_promo",
+        idempotency_key="u_after_exp",
+        request_id="req_mid_exp",
+        model="claude-sonnet-4-5",
+        input_tokens=100_000,
+        output_tokens=0,
+        hold_id=h_valid.id,
+        event_timestamp=exp + timedelta(seconds=5),
+    )
+    summary = await container.ledger.get_org_summary("org_exp_promo")
+    assert summary["prepaid_credits_nanos"] == 0
+    assert summary["held_credits_nanos"] == 0
+
+    with pytest.raises(InsufficientCreditsError):
+        await container.holds.place_hold(
+            org_id="org_exp_promo",
+            model="claude-sonnet-4-5",
+            estimated_max_nanos=usd_to_nanos("1.00"),
+            idempotency_key="h_after_exp",
+            now=exp + timedelta(minutes=1),
+        )
+
+    await container.ledger.create_organization(org_id="org_exp_sweep", name="Sweep Co")
+    await container.credits.grant_credits(
+        org_id="org_exp_sweep",
+        amount_nanos=usd_to_nanos("5.00"),
+        grant_type="PROMOTIONAL",
+        effective_at=t0,
+        expires_at=exp,
+    )
+    swept = await container.credits.sweep_expired_grants(as_of=exp + timedelta(seconds=1))
+    assert len(swept) == 1
+    assert swept[0].expired_nanos == usd_to_nanos("5.00")
+    assert (await container.ledger.get_org_summary("org_exp_sweep"))["prepaid_credits_nanos"] == 0
+
+    recon = await container.reconciliation.run_reconciliation()
+    assert recon.run.status == "CLEAN"
+    assert recon.run.grant_backing_diff_nanos == 0

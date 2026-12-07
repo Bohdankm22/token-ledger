@@ -17,6 +17,7 @@ from token_ledger.errors import (
     SpendCapExceededError,
 )
 from token_ledger.ledger_service import (
+    SYS_EXPIRED_CREDIT_BREAKAGE,
     SYS_PROMO_EXPENSE,
     SYS_STRIPE_CLEARING,
     LedgerService,
@@ -44,6 +45,14 @@ class FundingAllocation:
     prepaid_nanos: int
     postpaid_nanos: int
     grants_debited: list[tuple[str, int]]
+
+
+@dataclass(frozen=True)
+class GrantExpirationResult:
+    grant_id: str
+    org_id: str
+    expired_nanos: int
+    journal_entry_id: str
 
 
 class CreditsService:
@@ -115,6 +124,107 @@ class CreditsService:
             await session.flush()
             return grant
 
+    async def expire_org_grants_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        org_id: str,
+        as_of: datetime | None = None,
+    ) -> list[GrantExpirationResult]:
+        """Reverse expired grants out of `org:<id>:prepaid_credits` up to unheld prepaid balance."""
+        now = _norm(as_of) or _utcnow()
+        stmt = (
+            select(CreditGrant)
+            .where(
+                CreditGrant.org_id == org_id,
+                CreditGrant.remaining_nanos > 0,
+                CreditGrant.expires_at.is_not(None),
+                CreditGrant.expires_at <= now,
+            )
+            .order_by(CreditGrant.expires_at.asc(), CreditGrant.created_at.asc())
+        )
+        if not self.db.is_sqlite:
+            stmt = stmt.with_for_update()
+
+        expired_grants = list((await session.execute(stmt)).scalars().all())
+        if not expired_grants:
+            return []
+
+        prepaid_acc_id = org_prepaid_account(org_id)
+        accs = await self.ledger.lock_accounts(session, [prepaid_acc_id])
+        unheld_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
+        if unheld_prepaid <= 0:
+            return []
+
+        results: list[GrantExpirationResult] = []
+        for g in expired_grants:
+            if unheld_prepaid <= 0:
+                break
+            expire_amt = min(g.remaining_nanos, unheld_prepaid)
+            if expire_amt <= 0:
+                continue
+            contra_account = (
+                SYS_PROMO_EXPENSE if g.grant_type == "PROMOTIONAL" else SYS_EXPIRED_CREDIT_BREAKAGE
+            )
+            g.remaining_nanos -= expire_amt
+            unheld_prepaid -= expire_amt
+            entry = await self.ledger.post_entry_in_tx(
+                session,
+                entry_type="CREDIT_GRANT_EXPIRED",
+                description=f"Expired {g.grant_type.lower()} grant {g.id} for {org_id}",
+                org_id=org_id,
+                reference_id=g.id,
+                effective_at=now,
+                lines=[
+                    PostingLine(prepaid_acc_id, "DEBIT", expire_amt),
+                    PostingLine(contra_account, "CREDIT", expire_amt),
+                ],
+            )
+            results.append(
+                GrantExpirationResult(
+                    grant_id=g.id,
+                    org_id=org_id,
+                    expired_nanos=expire_amt,
+                    journal_entry_id=entry.id,
+                )
+            )
+        await session.flush()
+        return results
+
+    async def sweep_expired_grants(
+        self, as_of: datetime | None = None
+    ) -> list[GrantExpirationResult]:
+        """Sweep all organizations with expired grants whose `expires_at <= as_of`."""
+        now = _norm(as_of) or _utcnow()
+        async with self.db.session_factory() as session:
+            org_ids = (
+                (
+                    await session.execute(
+                        select(CreditGrant.org_id)
+                        .distinct()
+                        .where(
+                            CreditGrant.remaining_nanos > 0,
+                            CreditGrant.expires_at.is_not(None),
+                            CreditGrant.expires_at <= now,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        swept: list[GrantExpirationResult] = []
+        for org_id in org_ids:
+            lock_keys = [
+                org_id,
+                org_prepaid_account(org_id),
+                SYS_PROMO_EXPENSE,
+                SYS_EXPIRED_CREDIT_BREAKAGE,
+            ]
+            async with self.db.transaction(lock_keys=lock_keys) as session:
+                swept.extend(await self.expire_org_grants_in_tx(session, org_id=org_id, as_of=now))
+        return swept
+
     async def allocate_usage_funding_in_tx(
         self,
         session: AsyncSession,
@@ -125,19 +235,25 @@ class CreditsService:
         allow_postpaid: bool = True,
         from_held_nanos: int = 0,
         allow_frozen_settlement: bool = False,
+        grant_validity_as_of: datetime | None = None,
     ) -> FundingAllocation:
         """Allocate exact funding for `amount_nanos`:
         1. Reject frozen orgs on new/unheld charges (allow settling already-authorized holds).
-        2. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
-        3. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
-        4. Enforce hard spend_limit_nanos circuit breaker if configured.
+        2. Lazily expire past-due grants on unheld charges.
+        3. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
+        4. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
+        5. Enforce hard spend_limit_nanos circuit breaker if configured.
         """
         now = _norm(as_of) or _utcnow()
+        grant_cutoff = _norm(grant_validity_as_of) or now
         org = await session.get(Organization, org_id)
         if org is None:
             raise EntityNotFoundError(f"Organization not found: {org_id}")
         if org.is_frozen and not allow_frozen_settlement:
             raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+
+        if from_held_nanos == 0:
+            await self.expire_org_grants_in_tx(session, org_id=org_id, as_of=now)
 
         prepaid_acc_id = org_prepaid_account(org_id)
         postpaid_acc_id = org_postpaid_ar_account(org_id)
@@ -186,7 +302,7 @@ class CreditsService:
         active_grants = [
             g
             for g in grants
-            if g.expires_at is None or _norm(g.expires_at) > now  # type: ignore[operator]
+            if g.expires_at is None or _norm(g.expires_at) > grant_cutoff  # type: ignore[operator]
         ]
         active_grants.sort(
             key=lambda g: (
