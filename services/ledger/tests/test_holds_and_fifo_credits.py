@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from token_ledger.api import LedgerContainer
-from token_ledger.errors import InsufficientCreditsError, InvalidHoldStateError
+from token_ledger.errors import HoldOwnershipError, InsufficientCreditsError, InvalidHoldStateError
 from token_ledger.money import usd_to_nanos
 
 
@@ -118,3 +118,38 @@ async def test_preflight_hold_settle_release_and_ttl_expiry(container: LedgerCon
 
     recon = await container.reconciliation.run_reconciliation()
     assert recon.run.status == "CLEAN"
+
+
+async def test_cross_org_hold_hijacking_rejected(container: LedgerContainer) -> None:
+    await container.ledger.create_organization(org_id="org_victim", name="Victim Co")
+    await container.ledger.create_organization(org_id="org_attacker", name="Attacker Co")
+    await container.credits.grant_credits(org_id="org_victim", amount_nanos=usd_to_nanos("20.00"))
+
+    victim_hold = await container.holds.place_hold(
+        org_id="org_victim",
+        model="claude-sonnet-4-5",
+        estimated_max_nanos=usd_to_nanos("5.00"),
+        idempotency_key="victim_h1",
+    )
+
+    with pytest.raises(HoldOwnershipError):
+        await container.metering.ingest_usage(
+            org_id="org_attacker",
+            idempotency_key="hijack_u1",
+            request_id="req_hijack",
+            model="claude-sonnet-4-5",
+            input_tokens=10_000,
+            output_tokens=2_000,
+            hold_id=victim_hold.id,
+        )
+
+    with pytest.raises(HoldOwnershipError):
+        await container.holds.release_hold(
+            hold_id=victim_hold.id,
+            reason="hijack_release",
+            expected_org_id="org_attacker",
+        )
+
+    victim_summary = await container.ledger.get_org_summary("org_victim")
+    assert victim_summary["prepaid_credits_nanos"] == usd_to_nanos("15.00")
+    assert victim_summary["held_credits_nanos"] == usd_to_nanos("5.00")

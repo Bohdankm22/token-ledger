@@ -47,6 +47,11 @@ class InvalidHoldStateError(TokenLedgerError):
     error_code = "invalid_hold_state"
 
 
+class HoldOwnershipError(TokenLedgerError):
+    status_code = 403
+    error_code = "hold_org_mismatch"
+
+
 class WebhookSignatureError(TokenLedgerError):
     status_code = 401
     error_code = "invalid_webhook_signature"

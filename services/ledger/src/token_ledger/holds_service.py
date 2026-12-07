@@ -23,6 +23,7 @@ from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
     EntityNotFoundError,
+    HoldOwnershipError,
     InsufficientCreditsError,
     InvalidHoldStateError,
     OrganizationFrozenError,
@@ -137,6 +138,7 @@ class HoldsService:
         actual_cost_nanos: int,
         reference_id: str,
         effective_at: datetime | None = None,
+        expected_org_id: str | None = None,
     ) -> tuple[CreditHold, str]:
         """Atomically settle an ACTIVE hold inside an existing transaction."""
         if actual_cost_nanos < 0:
@@ -149,6 +151,10 @@ class HoldsService:
         hold = (await session.execute(stmt)).scalar_one_or_none()
         if hold is None:
             raise EntityNotFoundError(f"Hold not found: {hold_id}")
+        if expected_org_id is not None and hold.org_id != expected_org_id:
+            raise HoldOwnershipError(
+                f"Hold {hold_id} belongs to org '{hold.org_id}', not '{expected_org_id}'."
+            )
         if hold.status != "ACTIVE":
             raise InvalidHoldStateError(
                 f"Hold {hold_id} cannot be settled from state '{hold.status}'."
@@ -230,6 +236,7 @@ class HoldsService:
         actual_cost_nanos: int,
         reference_id: str = "manual_settlement",
         effective_at: datetime | None = None,
+        expected_org_id: str | None = None,
     ) -> CreditHold:
         # Look up org_id first for deterministic lock keys
         async with self.db.session_factory() as s:
@@ -253,6 +260,7 @@ class HoldsService:
                 actual_cost_nanos=actual_cost_nanos,
                 reference_id=reference_id,
                 effective_at=effective_at,
+                expected_org_id=expected_org_id,
             )
             return hold
 
@@ -263,6 +271,7 @@ class HoldsService:
         reason: str = "client_released",
         mark_expired: bool = False,
         now: datetime | None = None,
+        expected_org_id: str | None = None,
     ) -> CreditHold:
         ts = _norm(now) if now is not None else _utcnow()
         async with self.db.session_factory() as s:
@@ -282,6 +291,10 @@ class HoldsService:
             hold = (await session.execute(stmt)).scalar_one_or_none()
             if hold is None:
                 raise EntityNotFoundError(f"Hold not found: {hold_id}")
+            if expected_org_id is not None and hold.org_id != expected_org_id:
+                raise HoldOwnershipError(
+                    f"Hold {hold_id} belongs to org '{hold.org_id}', not '{expected_org_id}'."
+                )
             if hold.status in ("RELEASED", "EXPIRED"):
                 return hold
             if hold.status != "ACTIVE":

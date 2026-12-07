@@ -219,7 +219,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/holds/{hold_id}/release")
     async def release_hold(hold_id: str, body: ReleaseHoldRequest) -> dict[str, object]:
-        hold = await container.holds.release_hold(hold_id=hold_id, reason=body.reason)
+        hold = await container.holds.release_hold(
+            hold_id=hold_id,
+            reason=body.reason,
+            expected_org_id=body.org_id,
+        )
         return {
             "hold_id": hold.id,
             "status": hold.status,

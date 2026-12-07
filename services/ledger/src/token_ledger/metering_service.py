@@ -177,6 +177,7 @@ class MeteringService:
                     actual_cost_nanos=breakdown.total_nanos,
                     reference_id=request_id,
                     effective_at=eff_ts,
+                    expected_org_id=org_id,
                 )
             else:
                 if breakdown.total_nanos == 0:
