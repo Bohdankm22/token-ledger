@@ -31,6 +31,7 @@ class PlaceHoldRequest(BaseModel):
 
 class ReleaseHoldRequest(BaseModel):
     reason: str = "client_released"
+    org_id: str | None = None
 
 
 class IngestUsageRequest(BaseModel):
