@@ -24,6 +24,89 @@ from sqlalchemy.ext.asyncio import (
 
 from token_ledger.models import Base
 
+_SQLITE_TRIGGERS = (
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_journal_entries_no_update
+    BEFORE UPDATE ON journal_entries
+    BEGIN
+        SELECT RAISE(ABORT, 'journal_entries is append-only; UPDATE is prohibited');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_journal_entries_no_delete
+    BEFORE DELETE ON journal_entries
+    BEGIN
+        SELECT RAISE(ABORT, 'journal_entries is append-only; DELETE is prohibited');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_ledger_lines_no_update
+    BEFORE UPDATE ON ledger_lines
+    BEGIN
+        SELECT RAISE(ABORT, 'ledger_lines is append-only; UPDATE is prohibited');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_ledger_lines_no_delete
+    BEFORE DELETE ON ledger_lines
+    BEGIN
+        SELECT RAISE(ABORT, 'ledger_lines is append-only; DELETE is prohibited');
+    END;
+    """,
+)
+
+_POSTGRES_TRIGGER_STATEMENTS = (
+    """
+    CREATE OR REPLACE FUNCTION prevent_ledger_mutation()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        RAISE EXCEPTION '% is append-only; % is prohibited', TG_TABLE_NAME, TG_OP;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_journal_entries_append_only ON journal_entries;",
+    """
+    CREATE TRIGGER trg_journal_entries_append_only
+    BEFORE UPDATE OR DELETE ON journal_entries
+    FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+    """,
+    "DROP TRIGGER IF EXISTS trg_ledger_lines_append_only ON ledger_lines;",
+    """
+    CREATE TRIGGER trg_ledger_lines_append_only
+    BEFORE UPDATE OR DELETE ON ledger_lines
+    FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+    """,
+    """
+    CREATE OR REPLACE FUNCTION enforce_journal_entry_balanced()
+    RETURNS TRIGGER AS $$
+    DECLARE
+        v_count INTEGER;
+        v_net BIGINT;
+    BEGIN
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN side = 'DEBIT' THEN amount_nanos ELSE -amount_nanos END), 0)
+        INTO v_count, v_net
+        FROM ledger_lines
+        WHERE journal_entry_id = NEW.journal_entry_id;
+
+        IF v_count < 2 OR v_net <> 0 THEN
+            RAISE EXCEPTION 'Journal entry % unbalanced at commit (lines=%, net_nanos=%)',
+                NEW.journal_entry_id, v_count, v_net;
+        END IF;
+        RETURN NULL;
+    END;
+    $$ LANGUAGE plpgsql;
+    """,
+    "DROP TRIGGER IF EXISTS trg_ledger_lines_balanced ON ledger_lines;",
+    """
+    CREATE CONSTRAINT TRIGGER trg_ledger_lines_balanced
+    AFTER INSERT ON ledger_lines
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION enforce_journal_entry_balanced();
+    """,
+)
+
 
 class AccountLockManager:
     """Deterministic lock-ordering manager for SQLite mode (mirrors Postgres SELECT FOR UPDATE)."""
@@ -93,14 +176,21 @@ class Database:
         self.lock_manager = AccountLockManager()
         self._sqlite_write_lock = asyncio.Lock()
 
+    async def _install_triggers(self, conn) -> None:  # type: ignore[no-untyped-def]
+        stmts = _SQLITE_TRIGGERS if self.is_sqlite else _POSTGRES_TRIGGER_STATEMENTS
+        for sql in stmts:
+            await conn.execute(text(sql))
+
     async def init_schema(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await self._install_triggers(conn)
 
     async def reset_schema(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
+            await self._install_triggers(conn)
 
     async def dispose(self) -> None:
         await self.engine.dispose()
