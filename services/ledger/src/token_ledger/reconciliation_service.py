@@ -113,7 +113,7 @@ class ReconciliationService:
                 .scalars()
                 .all()
             )
-            active_holds_sum = sum(h.held_nanos for h in active_holds)
+            active_holds_sum = sum(h.held_prepaid_nanos for h in active_holds)
 
             held_accs = (
                 (

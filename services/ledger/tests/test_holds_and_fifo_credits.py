@@ -10,6 +10,7 @@ from token_ledger.errors import (
     InsufficientCreditsError,
     InvalidHoldStateError,
     OrganizationFrozenError,
+    SpendCapExceededError,
 )
 from token_ledger.money import usd_to_nanos
 
@@ -294,3 +295,71 @@ async def test_expired_promo_grant_swept_and_blocks_free_compute_loop(
     recon = await container.reconciliation.run_reconciliation()
     assert recon.run.status == "CLEAN"
     assert recon.run.grant_backing_diff_nanos == 0
+
+
+async def test_postpaid_holds_and_prepaid_spend_limit_cap(container: LedgerContainer) -> None:
+    await container.ledger.create_organization(
+        org_id="org_ent_postpaid",
+        name="Enterprise Postpaid",
+        postpaid_credit_limit_nanos=usd_to_nanos("50.00"),
+    )
+    h_pp = await container.holds.place_hold(
+        org_id="org_ent_postpaid",
+        model="claude-sonnet-4-5",
+        estimated_max_nanos=usd_to_nanos("30.00"),
+        idempotency_key="pp_h1",
+    )
+    assert h_pp.held_prepaid_nanos == 0
+    assert h_pp.held_postpaid_nanos == usd_to_nanos("30.00")
+
+    with pytest.raises(InsufficientCreditsError):
+        await container.holds.place_hold(
+            org_id="org_ent_postpaid",
+            model="claude-sonnet-4-5",
+            estimated_max_nanos=usd_to_nanos("25.00"),
+            idempotency_key="pp_h2_over",
+        )
+
+    await container.metering.ingest_usage(
+        org_id="org_ent_postpaid",
+        idempotency_key="pp_u1",
+        request_id="req_pp_1",
+        model="claude-sonnet-4-5",
+        input_tokens=100_000,
+        output_tokens=100_000,
+        hold_id=h_pp.id,
+    )
+    pp_summary = await container.ledger.get_org_summary("org_ent_postpaid")
+    assert pp_summary["postpaid_ar_nanos"] == usd_to_nanos("1.80")
+    assert pp_summary["held_postpaid_nanos"] == 0
+    assert pp_summary["cumulative_spend_nanos"] == usd_to_nanos("1.80")
+
+    await container.ledger.create_organization(
+        org_id="org_capped",
+        name="Capped Prepaid Co",
+        spend_limit_nanos=usd_to_nanos("2.00"),
+        soft_alert_threshold_bps=8000,
+    )
+    await container.credits.grant_credits(org_id="org_capped", amount_nanos=usd_to_nanos("100.00"))
+
+    await container.metering.ingest_usage(
+        org_id="org_capped",
+        idempotency_key="cap_u1",
+        request_id="req_cap_1",
+        model="claude-sonnet-4-5",
+        input_tokens=100_000,
+        output_tokens=100_000,
+    )
+    cap_summary = await container.ledger.get_org_summary("org_capped")
+    assert cap_summary["soft_alert_triggered"] is True
+
+    with pytest.raises(SpendCapExceededError):
+        await container.holds.place_hold(
+            org_id="org_capped",
+            model="claude-sonnet-4-5",
+            estimated_max_nanos=usd_to_nanos("0.50"),
+            idempotency_key="cap_h_over",
+        )
+
+    recon = await container.reconciliation.run_reconciliation()
+    assert recon.run.status == "CLEAN"

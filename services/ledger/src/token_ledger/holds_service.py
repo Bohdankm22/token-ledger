@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.credits_service import CreditsService
@@ -27,6 +27,7 @@ from token_ledger.errors import (
     InsufficientCreditsError,
     InvalidHoldStateError,
     OrganizationFrozenError,
+    SpendCapExceededError,
 )
 from token_ledger.ledger_service import (
     SYS_USAGE_REVENUE,
@@ -79,8 +80,11 @@ class HoldsService:
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
 
-        async with self.db.transaction(lock_keys=[org_id, prepaid_acc_id, held_acc_id]) as session:
+        async with self.db.transaction(
+            lock_keys=[org_id, prepaid_acc_id, held_acc_id, postpaid_acc_id]
+        ) as session:
             existing = (
                 await session.execute(
                     select(CreditHold).where(CreditHold.idempotency_key == idempotency_key)
@@ -98,35 +102,75 @@ class HoldsService:
             # Lazily sweep expired grants before checking spendable balance
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
 
-            accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, held_acc_id])
-            available_prepaid = accs[prepaid_acc_id].balance_nanos
-            if available_prepaid < estimated_max_nanos:
-                raise InsufficientCreditsError(
-                    f"Insufficient prepaid credits for hold on {org_id}: "
-                    f"requested={estimated_max_nanos}, available={available_prepaid}"
+            accs = await self.ledger.lock_accounts(
+                session, [prepaid_acc_id, held_acc_id, postpaid_acc_id]
+            )
+            available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
+            postpaid_ar = accs[postpaid_acc_id].balance_nanos
+
+            active_hold_sums = (
+                await session.execute(
+                    select(
+                        func.coalesce(func.sum(CreditHold.held_nanos), 0),
+                        func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0),
+                    ).where(CreditHold.org_id == org_id, CreditHold.status == "ACTIVE")
+                )
+            ).one()
+            active_holds_total = int(active_hold_sums[0] or 0)
+            active_held_postpaid = int(active_hold_sums[1] or 0)
+
+            if (
+                org.spend_limit_nanos > 0
+                and org.cumulative_spend_nanos + active_holds_total + estimated_max_nanos
+                > org.spend_limit_nanos
+            ):
+                raise SpendCapExceededError(
+                    f"Org {org_id} would exceed hard spend cap ({org.spend_limit_nanos} nanos)."
                 )
 
-            entry = await self.ledger.post_entry_in_tx(
-                session,
-                entry_type="CREDIT_HOLD_PLACE",
-                description=f"Pre-flight credit hold for {model} ({org_id})",
-                org_id=org_id,
-                idempotency_key=f"hold_place:{idempotency_key}",
-                effective_at=ts,
-                lines=[
-                    PostingLine(prepaid_acc_id, "DEBIT", estimated_max_nanos),
-                    PostingLine(held_acc_id, "CREDIT", estimated_max_nanos),
-                ],
+            ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
+            effective_prepaid = max(0, available_prepaid - ar_deficit)
+            remaining_postpaid = max(
+                0, org.postpaid_credit_limit_nanos - postpaid_ar - active_held_postpaid
             )
+
+            if effective_prepaid + remaining_postpaid < estimated_max_nanos:
+                raise InsufficientCreditsError(
+                    f"Insufficient credits for hold on {org_id}: "
+                    f"requested={estimated_max_nanos}, available_prepaid={effective_prepaid}, "
+                    f"remaining_postpaid={remaining_postpaid}"
+                )
+
+            held_prepaid_nanos = min(estimated_max_nanos, effective_prepaid)
+            held_postpaid_nanos = estimated_max_nanos - held_prepaid_nanos
+
+            hold_journal_id: str | None = None
+            if held_prepaid_nanos > 0:
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="CREDIT_HOLD_PLACE",
+                    description=f"Pre-flight credit hold for {model} ({org_id})",
+                    org_id=org_id,
+                    idempotency_key=f"hold_place:{idempotency_key}",
+                    effective_at=ts,
+                    lines=[
+                        PostingLine(prepaid_acc_id, "DEBIT", held_prepaid_nanos),
+                        PostingLine(held_acc_id, "CREDIT", held_prepaid_nanos),
+                    ],
+                )
+                hold_journal_id = entry.id
+
             hold = CreditHold(
                 id=f"hld_{uuid.uuid4().hex[:16]}",
                 idempotency_key=idempotency_key,
                 org_id=org_id,
                 model=model,
                 held_nanos=estimated_max_nanos,
+                held_prepaid_nanos=held_prepaid_nanos,
+                held_postpaid_nanos=held_postpaid_nanos,
                 settled_nanos=0,
                 status="ACTIVE",
-                hold_journal_id=entry.id,
+                hold_journal_id=hold_journal_id,
                 expires_at=ts + timedelta(seconds=ttl),
                 created_at=ts,
             )
@@ -143,7 +187,7 @@ class HoldsService:
         reference_id: str,
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
-    ) -> tuple[CreditHold, str]:
+    ) -> tuple[CreditHold, str | None]:
         """Atomically settle an ACTIVE hold inside an existing transaction."""
         if actual_cost_nanos < 0:
             raise ValueError("actual_cost_nanos cannot be negative")
@@ -170,27 +214,30 @@ class HoldsService:
         postpaid_acc_id = org_postpaid_ar_account(org_id)
 
         if actual_cost_nanos == 0:
-            # Release full hold back to prepaid
-            entry = await self.ledger.post_entry_in_tx(
-                session,
-                entry_type="CREDIT_HOLD_SETTLE_ZERO",
-                description=f"Zero-cost settlement release for hold {hold.id}",
-                org_id=org_id,
-                reference_id=reference_id,
-                idempotency_key=f"hold_settle:{hold.id}",
-                effective_at=ts,
-                lines=[
-                    PostingLine(held_acc_id, "DEBIT", hold.held_nanos),
-                    PostingLine(prepaid_acc_id, "CREDIT", hold.held_nanos),
-                ],
-            )
+            journal_id: str | None = None
+            if hold.held_prepaid_nanos > 0:
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="CREDIT_HOLD_SETTLE_ZERO",
+                    description=f"Zero-cost settlement release for hold {hold.id}",
+                    org_id=org_id,
+                    reference_id=reference_id,
+                    idempotency_key=f"hold_settle:{hold.id}",
+                    effective_at=ts,
+                    lines=[
+                        PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos),
+                        PostingLine(prepaid_acc_id, "CREDIT", hold.held_prepaid_nanos),
+                    ],
+                )
+                journal_id = entry.id
             hold.settled_nanos = 0
             hold.status = "SETTLED"
-            hold.settlement_journal_id = entry.id
+            hold.settlement_journal_id = journal_id
             hold.resolved_at = ts
             await session.flush()
-            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
-            return hold, entry.id
+            if hold.held_prepaid_nanos > 0:
+                await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
+            return hold, journal_id
 
         # Allocate FIFO grants valid when the hold was authorized (`hold.created_at`);
         # permit capturing already-authorized ACTIVE holds even if org froze mid-stream.
@@ -200,21 +247,24 @@ class HoldsService:
             amount_nanos=actual_cost_nanos,
             as_of=ts,
             allow_postpaid=True,
-            from_held_nanos=hold.held_nanos,
+            from_held_nanos=hold.held_prepaid_nanos,
+            from_held_postpaid_nanos=hold.held_postpaid_nanos,
             allow_frozen_settlement=True,
             grant_validity_as_of=_norm(hold.created_at),
         )
 
         lines: list[PostingLine] = [
-            PostingLine(held_acc_id, "DEBIT", hold.held_nanos),
             PostingLine(SYS_USAGE_REVENUE, "CREDIT", actual_cost_nanos),
         ]
-        # Reconcile held_nanos vs prepaid_nanos actually consumed
-        if alloc.prepaid_nanos < hold.held_nanos:
-            surplus = hold.held_nanos - alloc.prepaid_nanos
+        if hold.held_prepaid_nanos > 0:
+            lines.append(PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos))
+
+        # Reconcile held_prepaid_nanos vs prepaid_nanos actually consumed
+        if alloc.prepaid_nanos < hold.held_prepaid_nanos:
+            surplus = hold.held_prepaid_nanos - alloc.prepaid_nanos
             lines.append(PostingLine(prepaid_acc_id, "CREDIT", surplus))
-        elif alloc.prepaid_nanos > hold.held_nanos:
-            extra_prepaid = alloc.prepaid_nanos - hold.held_nanos
+        elif alloc.prepaid_nanos > hold.held_prepaid_nanos:
+            extra_prepaid = alloc.prepaid_nanos - hold.held_prepaid_nanos
             lines.append(PostingLine(prepaid_acc_id, "DEBIT", extra_prepaid))
 
         if alloc.postpaid_nanos > 0:
@@ -235,7 +285,7 @@ class HoldsService:
         hold.settlement_journal_id = entry.id
         hold.resolved_at = ts
         await session.flush()
-        if alloc.prepaid_nanos < hold.held_nanos:
+        if alloc.prepaid_nanos < hold.held_prepaid_nanos:
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
         return hold, entry.id
 
@@ -313,24 +363,28 @@ class HoldsService:
                 )
 
             target_status = "EXPIRED" if mark_expired else "RELEASED"
-            entry = await self.ledger.post_entry_in_tx(
-                session,
-                entry_type=f"CREDIT_HOLD_{target_status}",
-                description=f"Hold {hold.id} {target_status.lower()} ({reason})",
-                org_id=org_id,
-                reference_id=hold.id,
-                idempotency_key=f"hold_release:{hold.id}",
-                effective_at=ts,
-                lines=[
-                    PostingLine(held_acc_id, "DEBIT", hold.held_nanos),
-                    PostingLine(prepaid_acc_id, "CREDIT", hold.held_nanos),
-                ],
-            )
+            settlement_journal_id: str | None = None
+            if hold.held_prepaid_nanos > 0:
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type=f"CREDIT_HOLD_{target_status}",
+                    description=f"Hold {hold.id} {target_status.lower()} ({reason})",
+                    org_id=hold.org_id,
+                    reference_id=hold.id,
+                    idempotency_key=f"hold_release:{hold.id}",
+                    effective_at=ts,
+                    lines=[
+                        PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos),
+                        PostingLine(prepaid_acc_id, "CREDIT", hold.held_prepaid_nanos),
+                    ],
+                )
+                settlement_journal_id = entry.id
             hold.status = target_status
-            hold.settlement_journal_id = entry.id
+            hold.settlement_journal_id = settlement_journal_id
             hold.resolved_at = ts
             await session.flush()
-            await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
+            if hold.held_prepaid_nanos > 0:
+                await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
             return hold
 
     async def sweep_expired_holds(self, as_of: datetime | None = None) -> list[CreditHold]:

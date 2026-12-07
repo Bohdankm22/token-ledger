@@ -22,7 +22,7 @@ from sqlalchemy import select
 
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
-from token_ledger.errors import IdempotencyConflictError
+from token_ledger.errors import EntityNotFoundError, IdempotencyConflictError
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
     SYS_USAGE_REVENUE,
@@ -32,7 +32,7 @@ from token_ledger.ledger_service import (
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import UsageEvent
+from token_ledger.models import Organization, UsageEvent
 from token_ledger.money import UsageCostBreakdown, compute_claude_usage_cost
 from token_ledger.pricing_service import PricingService
 
@@ -170,6 +170,7 @@ class MeteringService:
                     )
                 return MeteringResult(event=existing, idempotent_replay=True, breakdown=breakdown)
 
+            journal_id: str | None
             if hold_id is not None:
                 _, journal_id = await self.holds.settle_hold_in_tx(
                     session,
@@ -215,6 +216,11 @@ class MeteringService:
                     lines=lines,
                 )
                 journal_id = entry.id
+
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            org.cumulative_spend_nanos += breakdown.total_nanos
 
             ev = UsageEvent(
                 id=f"ue_{uuid.uuid4().hex[:18]}",

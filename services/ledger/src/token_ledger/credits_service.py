@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
@@ -25,7 +25,7 @@ from token_ledger.ledger_service import (
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import CreditGrant, Organization
+from token_ledger.models import CreditGrant, CreditHold, Organization
 
 
 def _utcnow() -> datetime:
@@ -234,6 +234,7 @@ class CreditsService:
         as_of: datetime | None = None,
         allow_postpaid: bool = True,
         from_held_nanos: int = 0,
+        from_held_postpaid_nanos: int = 0,
         allow_frozen_settlement: bool = False,
         grant_validity_as_of: datetime | None = None,
     ) -> FundingAllocation:
@@ -242,7 +243,7 @@ class CreditsService:
         2. Lazily expire past-due grants on unheld charges.
         3. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
         4. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
-        5. Enforce hard spend_limit_nanos circuit breaker if configured.
+        5. Enforce hard spend_limit_nanos across cumulative spend (prepaid + postpaid).
         """
         now = _norm(as_of) or _utcnow()
         grant_cutoff = _norm(grant_validity_as_of) or now
@@ -252,12 +253,21 @@ class CreditsService:
         if org.is_frozen and not allow_frozen_settlement:
             raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
-        if from_held_nanos == 0:
+        if from_held_nanos == 0 and from_held_postpaid_nanos == 0:
             await self.expire_org_grants_in_tx(session, org_id=org_id, as_of=now)
 
         prepaid_acc_id = org_prepaid_account(org_id)
         postpaid_acc_id = org_postpaid_ar_account(org_id)
         accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, postpaid_acc_id])
+
+        if (
+            not allow_frozen_settlement
+            and org.spend_limit_nanos > 0
+            and org.cumulative_spend_nanos + amount_nanos > org.spend_limit_nanos
+        ):
+            raise SpendCapExceededError(
+                f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
+            )
 
         # Available prepaid backing includes any active hold being settled right now
         available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos) + from_held_nanos
@@ -270,8 +280,22 @@ class CreditsService:
                     f"Org {org_id} has insufficient prepaid credits "
                     f"(needed={amount_nanos}, available={available_prepaid})."
                 )
+            active_held_postpaid = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0)).where(
+                            CreditHold.org_id == org_id,
+                            CreditHold.status == "ACTIVE",
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            other_held_postpaid = max(0, active_held_postpaid - from_held_postpaid_nanos)
             remaining_credit_line = (
-                org.postpaid_credit_limit_nanos - accs[postpaid_acc_id].balance_nanos
+                org.postpaid_credit_limit_nanos
+                - accs[postpaid_acc_id].balance_nanos
+                - other_held_postpaid
             )
             if postpaid_portion > remaining_credit_line:
                 raise InsufficientCreditsError(
@@ -279,14 +303,6 @@ class CreditsService:
                     f"(needed={amount_nanos}, prepaid={available_prepaid}, "
                     f"remaining_postpaid={remaining_credit_line})."
                 )
-
-        if (
-            org.spend_limit_nanos > 0
-            and accs[postpaid_acc_id].balance_nanos + postpaid_portion > org.spend_limit_nanos
-        ):
-            raise SpendCapExceededError(
-                f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
-            )
 
         # FIFO drawdown across active unexpired grants
         stmt = (
