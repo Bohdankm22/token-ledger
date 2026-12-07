@@ -70,7 +70,8 @@ class ReconciliationService:
                 for side, amt, etype in usage_rev_rows
                 if side == "CREDIT" and etype in ("USAGE_CHARGE", "CREDIT_HOLD_SETTLE")
             )
-            usage_diff = raw_usage_total - ledger_usage_revenue
+            unexpected_rev_debits = sum(amt for side, amt, _ in usage_rev_rows if side == "DEBIT")
+            usage_diff = raw_usage_total - (ledger_usage_revenue - unexpected_rev_debits)
 
             # 2. Stripe Events (+ direct prepaid grants) vs. sys:stripe_clearing
             stripe_events = (await session.execute(select(StripeEvent))).scalars().all()

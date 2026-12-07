@@ -7,7 +7,11 @@ import pytest
 
 from token_ledger.api import LedgerContainer
 from token_ledger.errors import OrganizationFrozenError, WebhookSignatureError
-from token_ledger.ledger_service import SYS_CHARGEBACK_LOSS, SYS_STRIPE_CLEARING
+from token_ledger.ledger_service import (
+    SYS_CHARGEBACK_LOSS,
+    SYS_STRIPE_CLEARING,
+    SYS_USAGE_REVENUE,
+)
 from token_ledger.money import usd_to_nanos
 from token_ledger.stripe_service import sign_stripe_payload
 
@@ -38,7 +42,6 @@ async def test_stripe_signature_validation_and_duplicate_webhook_storm(
     with pytest.raises(WebhookSignatureError):
         await container.stripe.process_webhook(raw_body=raw, signature_header="t=123,v1=deadbeef")
 
-    # 15 concurrent copies of the SAME invoice.paid webhook ($40.00) -> credited ONCE
     raw_ok, sig_ok = _make_signed(
         secret,
         {
@@ -82,7 +85,17 @@ async def test_refund_dispute_freeze_and_three_way_reconciliation(
     )
     await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
 
-    # 2. Partial refund $20 -> prepaid drops to $80, clearing drops to $80
+    # 2. Org burns $60.00 of Opus tokens (leaving $40.00 unspent prepaid)
+    await container.metering.ingest_usage(
+        org_id="org_disp",
+        idempotency_key="disp_burn_60",
+        request_id="req_disp_60",
+        model="claude-opus-4-5",
+        input_tokens=0,
+        output_tokens=800_000,
+    )
+
+    # 3. Partial refund $20 -> prepaid drops to $20, clearing drops to $80
     raw, sig = _make_signed(
         secret,
         {
@@ -100,9 +113,9 @@ async def test_refund_dispute_freeze_and_three_way_reconciliation(
     await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
     assert (await container.ledger.get_org_summary("org_disp"))[
         "prepaid_credits_nanos"
-    ] == usd_to_nanos("80.00")
+    ] == usd_to_nanos("20.00")
 
-    # 3. Dispute opened $30 -> org automatically frozen!
+    # 4. Dispute opened $30 -> org automatically frozen!
     raw, sig = _make_signed(
         secret,
         {
@@ -127,7 +140,7 @@ async def test_refund_dispute_freeze_and_three_way_reconciliation(
             idempotency_key="blocked_frozen",
         )
 
-    # 4. Dispute lost $30 -> chargeback loss expense = $30, disputed AR = 0
+    # 5. Dispute lost $30 -> claws back $20 unspent prepaid + books $10 real chargeback loss!
     raw, sig = _make_signed(
         secret,
         {
@@ -137,19 +150,85 @@ async def test_refund_dispute_freeze_and_three_way_reconciliation(
         },
     )
     await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
-    assert await container.ledger.get_account_balance(SYS_CHARGEBACK_LOSS) == usd_to_nanos("30.00")
+    assert (await container.ledger.get_org_summary("org_disp"))["prepaid_credits_nanos"] == 0
+    assert await container.ledger.get_account_balance(SYS_CHARGEBACK_LOSS) == usd_to_nanos("10.00")
     assert await container.ledger.get_account_balance(SYS_STRIPE_CLEARING) == usd_to_nanos("50.00")
 
-    # 5. Three-way reconciliation CLEAN with matching $50 external Stripe payout
+    # 6. Three-way reconciliation CLEAN with matching $50 external Stripe payout
     clean = await container.reconciliation.run_reconciliation(
         external_stripe_net_settled_nanos=usd_to_nanos("50.00")
     )
     assert clean.run.status == "CLEAN"
     assert clean.run.stripe_vs_ledger_diff_nanos == 0
+    assert clean.run.grant_backing_diff_nanos == 0
 
-    # 6. Simulate missing webhook: external Stripe export says $50.01 -> 1-cent discrepancy caught!
+    # 7. Simulate missing webhook: external Stripe export says $50.01 -> 1-cent discrepancy caught!
     bad = await container.reconciliation.run_reconciliation(
         external_stripe_net_settled_nanos=usd_to_nanos("50.01")
     )
     assert bad.run.status == "DISCREPANCY_FOUND"
     assert bad.run.stripe_vs_ledger_diff_nanos == usd_to_nanos("0.01")
+
+
+async def test_stripe_refund_during_active_hold_preserves_invariants_and_offsets_ar(
+    container: LedgerContainer,
+) -> None:
+    await container.ledger.create_organization(org_id="org_ref_hold", name="Refund Hold Co")
+    secret = container.stripe.webhook_secret
+
+    raw, sig = _make_signed(
+        secret,
+        {
+            "id": "evt_rh_pay100",
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "id": "in_rh100",
+                    "amount_paid": 10000,
+                    "metadata": {"org_id": "org_ref_hold"},
+                }
+            },
+        },
+    )
+    await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
+
+    hold = await container.holds.place_hold(
+        org_id="org_ref_hold",
+        model="claude-opus-4-5",
+        estimated_max_nanos=usd_to_nanos("80.00"),
+        idempotency_key="rh_h80",
+    )
+
+    raw, sig = _make_signed(
+        secret,
+        {
+            "id": "evt_rh_ref50",
+            "type": "charge.refunded",
+            "data": {
+                "object": {
+                    "id": "ch_rh50",
+                    "amount_refunded": 5000,
+                    "metadata": {"org_id": "org_ref_hold"},
+                }
+            },
+        },
+    )
+    await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
+
+    assert await container.ledger.get_account_balance(SYS_USAGE_REVENUE) == 0
+    mid = await container.ledger.get_org_summary("org_ref_hold")
+    assert mid["prepaid_credits_nanos"] == 0
+    assert mid["held_credits_nanos"] == usd_to_nanos("80.00")
+    assert mid["postpaid_ar_nanos"] == usd_to_nanos("30.00")
+    assert (await container.reconciliation.run_reconciliation()).run.status == "CLEAN"
+
+    await container.holds.release_hold(hold_id=hold.id, reason="upstream_cancelled")
+    after = await container.ledger.get_org_summary("org_ref_hold")
+    assert after["prepaid_credits_nanos"] == usd_to_nanos("50.00")
+    assert after["held_credits_nanos"] == 0
+    assert after["postpaid_ar_nanos"] == 0
+    assert await container.ledger.get_account_balance(SYS_STRIPE_CLEARING) == usd_to_nanos("50.00")
+
+    recon = await container.reconciliation.run_reconciliation()
+    assert recon.run.status == "CLEAN"
+    assert recon.run.grant_backing_diff_nanos == 0

@@ -237,6 +237,9 @@ class HoldsService:
             await session.flush()
             if hold.held_prepaid_nanos > 0:
                 await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
+                await self.credits.offset_excess_ar_from_prepaid_in_tx(
+                    session, org_id=org_id, effective_at=ts
+                )
             return hold, journal_id
 
         # Allocate FIFO grants valid when the hold was authorized (`hold.created_at`);
@@ -287,6 +290,9 @@ class HoldsService:
         await session.flush()
         if alloc.prepaid_nanos < hold.held_prepaid_nanos:
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
+            await self.credits.offset_excess_ar_from_prepaid_in_tx(
+                session, org_id=org_id, effective_at=ts
+            )
         return hold, entry.id
 
     async def settle_hold(
@@ -342,8 +348,9 @@ class HoldsService:
 
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
         async with self.db.transaction(
-            lock_keys=[org_id, hold_id, prepaid_acc_id, held_acc_id]
+            lock_keys=[org_id, hold_id, prepaid_acc_id, held_acc_id, postpaid_acc_id]
         ) as session:
             stmt = select(CreditHold).where(CreditHold.id == hold_id)
             if not self.db.is_sqlite:
@@ -385,6 +392,9 @@ class HoldsService:
             await session.flush()
             if hold.held_prepaid_nanos > 0:
                 await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
+                await self.credits.offset_excess_ar_from_prepaid_in_tx(
+                    session, org_id=hold.org_id, effective_at=ts
+                )
             return hold
 
     async def sweep_expired_holds(self, as_of: datetime | None = None) -> list[CreditHold]:

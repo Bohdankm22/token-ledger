@@ -557,13 +557,43 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "org_summary": await container.ledger.get_org_summary(org_id),
             }
 
-        # chargeback_lifecycle: Top-up $50 -> Dispute Created ($50, freezes org) -> Dispute Lost ($50 chargeback)
-        steps = [
-            (
-                "invoice.paid",
-                f"evt_pay_{run_tag}",
-                {"id": f"in_{run_tag}", "amount_paid": 5000, "metadata": {"org_id": org_id}},
-            ),
+        # chargeback_lifecycle ("LLM jacking"):
+        # Top-up $50 -> Attacker burns $30 of Opus tokens -> Dispute Created ($50, auto-freezes org)
+        # -> Dispute Lost ($20 unspent prepaid clawed back + $30 real chargeback loss booked)
+        pay_raw = json.dumps(
+            {
+                "id": f"evt_pay_{run_tag}",
+                "type": "invoice.paid",
+                "data": {
+                    "object": {
+                        "id": f"in_{run_tag}",
+                        "amount_paid": 5000,
+                        "metadata": {"org_id": org_id},
+                    }
+                },
+            }
+        ).encode()
+        await container.stripe.process_webhook(
+            raw_body=pay_raw, signature_header=sign_stripe_payload(pay_raw, c.stripe_webhook_secret)
+        )
+
+        h_burn = await container.holds.place_hold(
+            org_id=org_id,
+            model="claude-opus-4-5",
+            estimated_max_nanos=usd_to_nanos("35.00"),
+            idempotency_key=f"cb_hold_{run_tag}",
+        )
+        await container.metering.ingest_usage(
+            org_id=org_id,
+            idempotency_key=f"cb_usage_{run_tag}",
+            request_id=f"req_cb_{run_tag}",
+            model="claude-opus-4-5",
+            input_tokens=200_000,
+            output_tokens=360_000,
+            hold_id=h_burn.id,
+        )
+
+        for etype, eid, obj in [
             (
                 "charge.dispute.created",
                 f"evt_disp_{run_tag}",
@@ -578,15 +608,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 f"evt_lost_{run_tag}",
                 {"id": f"dp_{run_tag}", "amount": 5000, "metadata": {"org_id": org_id}},
             ),
-        ]
-        for etype, eid, obj in steps:
+        ]:
             raw = json.dumps({"id": eid, "type": etype, "data": {"object": obj}}).encode()
             sig = sign_stripe_payload(raw, c.stripe_webhook_secret)
             await container.stripe.process_webhook(raw_body=raw, signature_header=sig)
+
         recon = await container.reconciliation.run_reconciliation()
         return {
             "scenario": body.scenario,
-            "events_processed": [s[0] for s in steps],
+            "events_processed": [
+                "invoice.paid ($50.00)",
+                "usage_burn ($30.00 Opus)",
+                "charge.dispute.created (auto-freeze)",
+                "charge.dispute.lost ($20.00 prepaid clawback + $30.00 chargeback loss)",
+            ],
             "reconciliation_status": recon.run.status,
             "org_summary": await container.ledger.get_org_summary(org_id),
         }
