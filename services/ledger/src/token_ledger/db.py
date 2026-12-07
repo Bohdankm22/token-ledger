@@ -1,11 +1,14 @@
 """Dual-driver async database engine: PostgreSQL (asyncpg) in production + SQLite WAL locally.
 
-Concurrency design:
-- On PostgreSQL: uses row-level `SELECT ... FOR UPDATE` ordered deterministically by account_id
-  inside ACID transactions to prevent deadlocks and lost updates across multiple API replicas.
-- On SQLite (local/in-process mode): mirrors the exact same deterministic account_id lock order
-  using an in-process async lock manager plus SQLite WAL + busy_timeout so 500-concurrency
-  chaos tests run deterministically with zero external dependencies.
+Concurrency & integrity design:
+- On PostgreSQL: batches sorted transaction-scoped advisory locks into a single round-trip
+  (`unnest(...) WITH ORDINALITY ORDER BY ord`) + row-level `SELECT ... FOR UPDATE` + DB-enforced
+  append-only & deferred double-entry balance triggers.
+- On SQLite (local/in-process mode): mirrors deterministic lock ordering via an in-process async
+  lock manager + SQLite WAL + append-only triggers so 500-concurrency chaos tests run
+  deterministically with zero external dependencies.
+- Snapshot reads (`read_snapshot()`): uses `REPEATABLE READ READ ONLY` on PostgreSQL and write-lock
+  isolation on SQLite so live reconciliation never sees cross-query `READ COMMITTED` skew.
 """
 
 from __future__ import annotations
@@ -14,7 +17,8 @@ import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 
-from sqlalchemy import event, text
+from sqlalchemy import Text, bindparam, event, text
+from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -106,6 +110,11 @@ _POSTGRES_TRIGGER_STATEMENTS = (
     FOR EACH ROW EXECUTE FUNCTION enforce_journal_entry_balanced();
     """,
 )
+
+_PG_BATCH_LOCK_STMT = text(
+    "SELECT pg_advisory_xact_lock(hashtextextended(s.k, 0)) "
+    "FROM (SELECT k FROM unnest(:keys) WITH ORDINALITY AS t(k, ord) ORDER BY ord) AS s"
+).bindparams(bindparam("keys", type_=PG_ARRAY(Text)))
 
 
 class AccountLockManager:
@@ -200,8 +209,8 @@ class Database:
         """Execute a serialized, deadlock-free ACID transaction.
 
         On PostgreSQL, transaction-scoped advisory locks (`pg_advisory_xact_lock`) are acquired
-        in sorted key order before row mutations (plus `SELECT ... FOR UPDATE` on ledger accounts),
-        eliminating deadlocks and duplicate-insert races across multiple API replicas.
+        in deterministic sorted order in a single round-trip before row mutations (plus
+        `SELECT ... FOR UPDATE` on ledger accounts), eliminating deadlocks and duplicate races.
         On SQLite, the per-database write lock + sorted key locks provide identical linearizability.
         """
         if self.is_sqlite:
@@ -215,11 +224,8 @@ class Database:
         else:
             sorted_keys = sorted(set(lock_keys))
             async with self.session_factory() as session, session.begin():
-                for key in sorted_keys:
-                    await session.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"),
-                        {"k": key},
-                    )
+                if sorted_keys:
+                    await session.execute(_PG_BATCH_LOCK_STMT, {"keys": sorted_keys})
                 yield session
 
     @asynccontextmanager

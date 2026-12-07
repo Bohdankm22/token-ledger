@@ -186,3 +186,31 @@ async def test_db_append_only_triggers_and_optimistic_version_guard(
                     ),
                     {"acc": prepaid_id},
                 )
+
+
+async def test_pricing_cache_populates_and_invalidates_on_publish(
+    container: LedgerContainer,
+) -> None:
+    t1 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    pv1, rate1 = await container.pricing.resolve_rate("claude-sonnet-4-5", t1)
+    assert "claude-sonnet-4-5" in container.pricing._cache
+    assert rate1.input_nanos_per_token == 3_000
+
+    cutoff = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
+    pv2 = await container.pricing.publish_pricing_version(
+        model="claude-sonnet-4-5",
+        input_usd_per_mtok="2.00",
+        output_usd_per_mtok="10.00",
+        cache_write_usd_per_mtok="2.50",
+        cache_read_usd_per_mtok="0.20",
+        effective_from=cutoff,
+    )
+    assert "claude-sonnet-4-5" not in container.pricing._cache
+
+    resolved_old, _ = await container.pricing.resolve_rate("claude-sonnet-4-5", t1)
+    resolved_new, rate_new = await container.pricing.resolve_rate(
+        "claude-sonnet-4-5", cutoff + timedelta(minutes=1)
+    )
+    assert resolved_old.id == pv1.id
+    assert resolved_new.id == pv2.id
+    assert rate_new.input_nanos_per_token == 2_000

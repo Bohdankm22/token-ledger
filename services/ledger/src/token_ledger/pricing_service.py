@@ -1,8 +1,8 @@
-"""Effective-dated Claude API pricing catalog.
+"""Effective-dated Claude API pricing catalog with write-invalidated in-memory caching.
 
 Pricing versions have half-open validity intervals `[effective_from, effective_to)`,
 so late-arriving / out-of-order usage events are always priced under the exact rate table
-active when the API request actually occurred.
+active when the API request actually occurred without hitting Postgres on every request.
 """
 
 from __future__ import annotations
@@ -69,6 +69,13 @@ DEFAULT_CLAUDE_RATES: list[dict[str, object]] = [
 class PricingService:
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._cache: dict[str, list[PricingVersion]] = {}
+
+    def clear_cache(self, model: str | None = None) -> None:
+        if model is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(model, None)
 
     async def bootstrap_default_catalog(self) -> None:
         epoch = datetime(2025, 1, 1, tzinfo=UTC)
@@ -99,6 +106,7 @@ class PricingService:
                             effective_to=None,
                         )
                     )
+        self.clear_cache()
 
     async def publish_pricing_version(
         self,
@@ -151,6 +159,7 @@ class PricingService:
             )
             session.add(new_pv)
             await session.flush()
+            self.clear_cache(model)
             return new_pv
 
     async def resolve_rate(
@@ -158,34 +167,39 @@ class PricingService:
     ) -> tuple[PricingVersion, TokenPricingRate]:
         ts = _norm(event_timestamp)
         assert ts is not None
-        async with self.db.session_factory() as session:
-            versions = (
-                (
-                    await session.execute(
-                        select(PricingVersion)
-                        .where(PricingVersion.model == model)
-                        .order_by(PricingVersion.effective_from.desc())
-                    )
-                )
-                .scalars()
-                .all()
-            )
 
-            for pv in versions:
-                start = _norm(pv.effective_from)
-                end = _norm(pv.effective_to)
-                if start is not None and start <= ts and (end is None or ts < end):
-                    return pv, TokenPricingRate(
-                        model=pv.model,
-                        input_nanos_per_token=pv.input_nanos_per_token,
-                        output_nanos_per_token=pv.output_nanos_per_token,
-                        cache_write_nanos_per_token=pv.cache_write_nanos_per_token,
-                        cache_read_nanos_per_token=pv.cache_read_nanos_per_token,
-                        tool_call_nanos=pv.tool_call_nanos,
-                        batch_discount_bps=pv.batch_discount_bps,
-                        long_context_threshold=pv.long_context_threshold,
-                        long_context_multiplier_bps=pv.long_context_multiplier_bps,
+        versions = self._cache.get(model)
+        if versions is None:
+            async with self.db.session_factory() as session:
+                versions = list(
+                    (
+                        await session.execute(
+                            select(PricingVersion)
+                            .where(PricingVersion.model == model)
+                            .order_by(PricingVersion.effective_from.desc())
+                        )
                     )
+                    .scalars()
+                    .all()
+                )
+            if versions:
+                self._cache[model] = versions
+
+        for pv in versions:
+            start = _norm(pv.effective_from)
+            end = _norm(pv.effective_to)
+            if start is not None and start <= ts and (end is None or ts < end):
+                return pv, TokenPricingRate(
+                    model=pv.model,
+                    input_nanos_per_token=pv.input_nanos_per_token,
+                    output_nanos_per_token=pv.output_nanos_per_token,
+                    cache_write_nanos_per_token=pv.cache_write_nanos_per_token,
+                    cache_read_nanos_per_token=pv.cache_read_nanos_per_token,
+                    tool_call_nanos=pv.tool_call_nanos,
+                    batch_discount_bps=pv.batch_discount_bps,
+                    long_context_threshold=pv.long_context_threshold,
+                    long_context_multiplier_bps=pv.long_context_multiplier_bps,
+                )
         raise PricingNotFoundError(
             f"No active pricing version for model '{model}' at {ts.isoformat()}"
         )

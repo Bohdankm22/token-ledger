@@ -1,6 +1,7 @@
 -- TokenLedger PostgreSQL 16 Production Schema
 -- All monetary quantities are stored as exact BIGINT nanodollars (1 USD = 1,000,000,000 nanodollars).
 -- Zero floating-point columns exist anywhere in financial tables.
+-- Enforces double-entry balance and append-only immutability directly inside PostgreSQL via triggers.
 
 CREATE TABLE IF NOT EXISTS organizations (
     id TEXT PRIMARY KEY,
@@ -22,7 +23,7 @@ CREATE TABLE IF NOT EXISTS ledger_accounts (
     version BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT ck_liability_balance_nonneg CHECK (account_type != 'LIABILITY' OR balance_nanos >= 0)
-);
+) WITH (fillfactor = 80);
 
 CREATE INDEX IF NOT EXISTS idx_ledger_accounts_org_id ON ledger_accounts(org_id);
 
@@ -62,7 +63,7 @@ CREATE TABLE IF NOT EXISTS credit_grants (
     expires_at TIMESTAMPTZ,
     journal_entry_id TEXT NOT NULL REFERENCES journal_entries(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+) WITH (fillfactor = 80);
 
 CREATE INDEX IF NOT EXISTS idx_credit_grants_fifo ON credit_grants(org_id, priority, expires_at NULLS LAST);
 
@@ -82,7 +83,7 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     resolved_at TIMESTAMPTZ,
     CONSTRAINT ck_hold_split_sum CHECK (held_prepaid_nanos + held_postpaid_nanos = held_nanos)
-);
+) WITH (fillfactor = 80);
 
 CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status, expires_at);
 
