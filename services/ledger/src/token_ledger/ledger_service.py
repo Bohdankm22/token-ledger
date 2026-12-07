@@ -204,7 +204,6 @@ class LedgerService:
             acc = accounts[line.account_id]
             delta = line.amount_nanos if line.side == acc.normal_side else -line.amount_nanos
             acc.balance_nanos += delta
-            acc.version += 1
             session.add(
                 LedgerLine(
                     journal_entry_id=entry.id,

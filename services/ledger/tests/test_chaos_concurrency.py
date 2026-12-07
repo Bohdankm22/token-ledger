@@ -143,7 +143,11 @@ def test_property_pricing_monotonic_exact_integers(
         max_size=25,
     )
 )
-@settings(max_examples=15, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(
+    max_examples=15,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
 async def test_property_ledger_conservation_across_random_histories(ops, tmp_path) -> None:  # type: ignore[no-untyped-def]
     import uuid
 

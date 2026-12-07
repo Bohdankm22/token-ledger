@@ -135,3 +135,54 @@ async def test_effective_dated_pricing_for_late_arriving_events(container: Ledge
     assert old_res.event.computed_cost_nanos == usd_to_nanos("0.30")
     assert new_res.event.pricing_version_id == new_pv.id
     assert new_res.event.computed_cost_nanos == usd_to_nanos("0.15")
+
+
+async def test_db_append_only_triggers_and_optimistic_version_guard(
+    container: LedgerContainer,
+) -> None:
+    from sqlalchemy import select, text
+    from sqlalchemy.exc import DBAPIError
+
+    from token_ledger.models import LedgerAccount, LedgerLine
+
+    await container.ledger.create_organization(org_id="org_trig", name="Trigger Corp")
+    await container.credits.grant_credits(org_id="org_trig", amount_nanos=usd_to_nanos("10.00"))
+
+    prepaid_id = org_prepaid_account("org_trig")
+    async with container.db.session_factory() as session:
+        acc = await session.get(LedgerAccount, prepaid_id)
+        assert acc is not None
+        assert acc.version >= 1
+        line = (await session.execute(select(LedgerLine).limit(1))).scalar_one()
+
+    with pytest.raises(DBAPIError):
+        async with container.db.engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE ledger_lines SET amount_nanos = 1 WHERE id = :id"),
+                {"id": line.id},
+            )
+
+    with pytest.raises(DBAPIError):
+        async with container.db.engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM journal_entries WHERE id = :id"),
+                {"id": line.journal_entry_id},
+            )
+
+    # On PostgreSQL, also prove the deferred CONSTRAINT TRIGGER rejects unbalanced SQL inserts
+    if not container.db.is_sqlite:
+        with pytest.raises(DBAPIError):
+            async with container.db.engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO journal_entries (id, entry_type, description, effective_at) "
+                        "VALUES ('je_bad_trigger', 'BAD', 'unbalanced raw sql', NOW())"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO ledger_lines (journal_entry_id, account_id, side, amount_nanos) "
+                        "VALUES ('je_bad_trigger', :acc, 'DEBIT', 100)"
+                    ),
+                    {"acc": prepaid_id},
+                )

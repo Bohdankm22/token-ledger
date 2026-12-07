@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS ledger_accounts (
     normal_side TEXT NOT NULL CHECK (normal_side IN ('DEBIT', 'CREDIT')),
     balance_nanos BIGINT NOT NULL DEFAULT 0,
     version BIGINT NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_liability_balance_nonneg CHECK (account_type != 'LIABILITY' OR balance_nanos >= 0)
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_accounts_org_id ON ledger_accounts(org_id);
@@ -145,3 +146,51 @@ CREATE TABLE IF NOT EXISTS reconciliation_runs (
     report_json TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- =============================================================================
+-- Database-Level Financial Invariant Triggers (Append-Only + Balanced Journals)
+-- =============================================================================
+
+CREATE OR REPLACE FUNCTION prevent_ledger_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION '% is append-only; % is prohibited', TG_TABLE_NAME, TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_journal_entries_append_only ON journal_entries;
+CREATE TRIGGER trg_journal_entries_append_only
+BEFORE UPDATE OR DELETE ON journal_entries
+FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+
+DROP TRIGGER IF EXISTS trg_ledger_lines_append_only ON ledger_lines;
+CREATE TRIGGER trg_ledger_lines_append_only
+BEFORE UPDATE OR DELETE ON ledger_lines
+FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+
+CREATE OR REPLACE FUNCTION enforce_journal_entry_balanced()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_count INTEGER;
+    v_net BIGINT;
+BEGIN
+    SELECT
+        COUNT(*),
+        COALESCE(SUM(CASE WHEN side = 'DEBIT' THEN amount_nanos ELSE -amount_nanos END), 0)
+    INTO v_count, v_net
+    FROM ledger_lines
+    WHERE journal_entry_id = NEW.journal_entry_id;
+
+    IF v_count < 2 OR v_net <> 0 THEN
+        RAISE EXCEPTION 'Journal entry % unbalanced at commit (lines=%, net_nanos=%)',
+            NEW.journal_entry_id, v_count, v_net;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_ledger_lines_balanced ON ledger_lines;
+CREATE CONSTRAINT TRIGGER trg_ledger_lines_balanced
+AFTER INSERT ON ledger_lines
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION enforce_journal_entry_balanced();

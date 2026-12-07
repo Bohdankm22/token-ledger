@@ -20,6 +20,9 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+BIGINT_PK = BigInteger().with_variant(Integer, "sqlite")
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -40,6 +43,10 @@ class Organization(Base):
     __table_args__ = (
         CheckConstraint("spend_limit_nanos >= 0", name="ck_org_spend_limit_nonneg"),
         CheckConstraint("postpaid_credit_limit_nanos >= 0", name="ck_org_postpaid_limit_nonneg"),
+        CheckConstraint(
+            "soft_alert_threshold_bps BETWEEN 0 AND 10000",
+            name="ck_org_soft_alert_bps",
+        ),
     )
 
 
@@ -58,12 +65,18 @@ class LedgerAccount(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
+    __mapper_args__ = {"version_id_col": version}
+
     __table_args__ = (
         CheckConstraint(
             "account_type IN ('ASSET', 'LIABILITY', 'REVENUE', 'EXPENSE', 'EQUITY')",
             name="ck_account_type",
         ),
         CheckConstraint("normal_side IN ('DEBIT', 'CREDIT')", name="ck_normal_side"),
+        CheckConstraint(
+            "account_type != 'LIABILITY' OR balance_nanos >= 0",
+            name="ck_liability_balance_nonneg",
+        ),
     )
 
 
@@ -89,7 +102,7 @@ class JournalEntry(Base):
 class LedgerLine(Base):
     __tablename__ = "ledger_lines"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     journal_entry_id: Mapped[str] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=False, index=True
     )
@@ -133,6 +146,7 @@ class CreditGrant(Base):
         CheckConstraint(
             "remaining_nanos >= 0 AND remaining_nanos <= initial_nanos", name="ck_grant_rem_bounds"
         ),
+        Index("idx_credit_grants_fifo", "org_id", "priority", "expires_at"),
     )
 
 
@@ -187,6 +201,16 @@ class PricingVersion(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
+    __table_args__ = (
+        CheckConstraint("input_nanos_per_token >= 0", name="ck_pv_input_nonneg"),
+        CheckConstraint("output_nanos_per_token >= 0", name="ck_pv_output_nonneg"),
+        CheckConstraint("cache_write_nanos_per_token >= 0", name="ck_pv_cw_nonneg"),
+        CheckConstraint("cache_read_nanos_per_token >= 0", name="ck_pv_cr_nonneg"),
+        CheckConstraint("tool_call_nanos >= 0", name="ck_pv_tool_nonneg"),
+        CheckConstraint("batch_discount_bps BETWEEN 0 AND 10000", name="ck_pv_batch_bps"),
+        Index("idx_pricing_versions_lookup", "model", "effective_from", "effective_to"),
+    )
+
 
 class UsageEvent(Base):
     __tablename__ = "usage_events"
@@ -214,7 +238,15 @@ class UsageEvent(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
-    __table_args__ = (Index("idx_usage_org_time", "org_id", "event_timestamp"),)
+    __table_args__ = (
+        CheckConstraint("input_tokens >= 0", name="ck_usage_in_nonneg"),
+        CheckConstraint("output_tokens >= 0", name="ck_usage_out_nonneg"),
+        CheckConstraint("cache_creation_input_tokens >= 0", name="ck_usage_cw_nonneg"),
+        CheckConstraint("cache_read_input_tokens >= 0", name="ck_usage_cr_nonneg"),
+        CheckConstraint("tool_calls >= 0", name="ck_usage_tools_nonneg"),
+        CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
+        Index("idx_usage_org_time", "org_id", "event_timestamp"),
+    )
 
 
 class StripeEvent(Base):
@@ -235,6 +267,8 @@ class StripeEvent(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
+    __table_args__ = (CheckConstraint("amount_nanos >= 0", name="ck_stripe_amount_nonneg"),)
+
 
 class ReconciliationRun(Base):
     __tablename__ = "reconciliation_runs"
@@ -248,4 +282,8 @@ class ReconciliationRun(Base):
     report_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('CLEAN', 'DISCREPANCY_FOUND')", name="ck_recon_status"),
     )
