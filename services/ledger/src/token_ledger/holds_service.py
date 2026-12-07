@@ -187,7 +187,8 @@ class HoldsService:
             await session.flush()
             return hold, entry.id
 
-        # Allocate FIFO grants covering the prepaid portion of actual_cost_nanos
+        # Allocate FIFO grants covering the prepaid portion of actual_cost_nanos;
+        # permit capturing already-authorized ACTIVE holds even if org froze mid-stream.
         alloc = await self.credits.allocate_usage_funding_in_tx(
             session,
             org_id=org_id,
@@ -195,6 +196,7 @@ class HoldsService:
             as_of=ts,
             allow_postpaid=True,
             from_held_nanos=hold.held_nanos,
+            allow_frozen_settlement=True,
         )
 
         lines: list[PostingLine] = [

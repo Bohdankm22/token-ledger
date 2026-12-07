@@ -124,9 +124,10 @@ class CreditsService:
         as_of: datetime | None = None,
         allow_postpaid: bool = True,
         from_held_nanos: int = 0,
+        allow_frozen_settlement: bool = False,
     ) -> FundingAllocation:
         """Allocate exact funding for `amount_nanos`:
-        1. Verify org is not frozen.
+        1. Reject frozen orgs on new/unheld charges (allow settling already-authorized holds).
         2. Drawdown CreditGrants FIFO (promotional first, earliest expiry first).
         3. Any shortfall above prepaid credits spills to postpaid AR if within postpaid credit limit.
         4. Enforce hard spend_limit_nanos circuit breaker if configured.
@@ -135,7 +136,7 @@ class CreditsService:
         org = await session.get(Organization, org_id)
         if org is None:
             raise EntityNotFoundError(f"Organization not found: {org_id}")
-        if org.is_frozen:
+        if org.is_frozen and not allow_frozen_settlement:
             raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
         prepaid_acc_id = org_prepaid_account(org_id)
