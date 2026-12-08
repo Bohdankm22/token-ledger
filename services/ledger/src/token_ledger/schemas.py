@@ -24,7 +24,15 @@ class GrantCreditsRequest(BaseModel):
 class PlaceHoldRequest(BaseModel):
     org_id: str
     model: str
-    estimated_max_usd: str
+    estimated_max_usd: str | None = None
+    estimated_input_tokens: int = Field(default=0, ge=0)
+    max_output_tokens: int = Field(default=0, ge=0)
+    estimated_reasoning_tokens: int = Field(default=0, ge=0)
+    estimated_compute_ms: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    is_batch: bool = False
+    provider: str | None = None
+    deployment: str | None = None
     idempotency_key: str
     ttl_seconds: int | None = Field(default=None, ge=1, le=86400)
 
@@ -34,15 +42,32 @@ class ReleaseHoldRequest(BaseModel):
     org_id: str | None = None
 
 
+class EstimateCostRequest(BaseModel):
+    model: str
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    cache_creation_input_tokens: int = Field(default=0, ge=0)
+    cache_read_input_tokens: int = Field(default=0, ge=0)
+    compute_ms: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    is_batch: bool = False
+    as_of: datetime | None = None
+
+
 class IngestUsageRequest(BaseModel):
     org_id: str
     idempotency_key: str
     request_id: str
     model: str
-    input_tokens: int = Field(ge=0)
-    output_tokens: int = Field(ge=0)
+    provider: str | None = None
+    deployment: str = "cloud-api"
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
     cache_creation_input_tokens: int = Field(default=0, ge=0)
     cache_read_input_tokens: int = Field(default=0, ge=0)
+    compute_ms: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
     is_batch: bool = False
     hold_id: str | None = None
@@ -51,12 +76,19 @@ class IngestUsageRequest(BaseModel):
 
 class PublishPricingRequest(BaseModel):
     model: str
-    input_usd_per_mtok: str
-    output_usd_per_mtok: str
-    cache_write_usd_per_mtok: str
-    cache_read_usd_per_mtok: str
+    provider: str | None = None
+    billing_mode: str = Field(default="PER_TOKEN", pattern="^(PER_TOKEN|PER_SECOND|HYBRID)$")
+    input_usd_per_mtok: str = "0"
+    output_usd_per_mtok: str = "0"
+    cache_write_usd_per_mtok: str = "0"
+    cache_read_usd_per_mtok: str = "0"
+    reasoning_usd_per_mtok: str = "0"
+    compute_usd_per_hour: str = "0"
+    request_base_usd: str = "0"
     tool_call_usd: str = "0.01"
     batch_discount_bps: int = Field(5000, ge=0, le=10000)
+    long_context_threshold: int = Field(0, ge=0)
+    long_context_multiplier_bps: int = Field(20_000, ge=0)
     effective_from: datetime
 
 

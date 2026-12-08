@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     idempotency_key TEXT NOT NULL UNIQUE,
     org_id TEXT NOT NULL REFERENCES organizations(id),
     model TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'custom',
+    deployment TEXT,
     held_nanos BIGINT NOT NULL CHECK (held_nanos > 0),
     held_prepaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_prepaid_nanos >= 0),
     held_postpaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_postpaid_nanos >= 0),
@@ -90,10 +92,15 @@ CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status
 CREATE TABLE IF NOT EXISTS pricing_versions (
     id TEXT PRIMARY KEY,
     model TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'custom',
+    billing_mode TEXT NOT NULL DEFAULT 'PER_TOKEN' CHECK (billing_mode IN ('PER_TOKEN', 'PER_SECOND', 'HYBRID')),
     input_nanos_per_token BIGINT NOT NULL CHECK (input_nanos_per_token >= 0),
     output_nanos_per_token BIGINT NOT NULL CHECK (output_nanos_per_token >= 0),
     cache_write_nanos_per_token BIGINT NOT NULL CHECK (cache_write_nanos_per_token >= 0),
     cache_read_nanos_per_token BIGINT NOT NULL CHECK (cache_read_nanos_per_token >= 0),
+    reasoning_nanos_per_token BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_nanos_per_token >= 0),
+    compute_nanos_per_ms BIGINT NOT NULL DEFAULT 0 CHECK (compute_nanos_per_ms >= 0),
+    request_base_nanos BIGINT NOT NULL DEFAULT 0 CHECK (request_base_nanos >= 0),
     tool_call_nanos BIGINT NOT NULL DEFAULT 0 CHECK (tool_call_nanos >= 0),
     batch_discount_bps INTEGER NOT NULL DEFAULT 5000 CHECK (batch_discount_bps BETWEEN 0 AND 10000),
     long_context_threshold INTEGER NOT NULL DEFAULT 200000,
@@ -104,6 +111,7 @@ CREATE TABLE IF NOT EXISTS pricing_versions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pricing_versions_lookup ON pricing_versions(model, effective_from, effective_to);
+CREATE INDEX IF NOT EXISTS idx_pricing_versions_provider ON pricing_versions(provider);
 
 CREATE TABLE IF NOT EXISTS usage_events (
     id TEXT PRIMARY KEY,
@@ -112,11 +120,15 @@ CREATE TABLE IF NOT EXISTS usage_events (
     org_id TEXT NOT NULL REFERENCES organizations(id),
     request_id TEXT NOT NULL,
     model TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'custom',
+    deployment TEXT NOT NULL DEFAULT 'cloud-api',
     pricing_version_id TEXT NOT NULL REFERENCES pricing_versions(id),
     input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
     output_tokens BIGINT NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    reasoning_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
     cache_creation_input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_creation_input_tokens >= 0),
     cache_read_input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_read_input_tokens >= 0),
+    compute_ms BIGINT NOT NULL DEFAULT 0 CHECK (compute_ms >= 0),
     tool_calls INTEGER NOT NULL DEFAULT 0 CHECK (tool_calls >= 0),
     is_batch BOOLEAN NOT NULL DEFAULT FALSE,
     computed_cost_nanos BIGINT NOT NULL CHECK (computed_cost_nanos >= 0),
@@ -127,6 +139,7 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_events_org_time ON usage_events(org_id, event_timestamp);
+CREATE INDEX IF NOT EXISTS idx_usage_provider_model ON usage_events(provider, model, deployment);
 
 CREATE TABLE IF NOT EXISTS stripe_events (
     id TEXT PRIMARY KEY,
