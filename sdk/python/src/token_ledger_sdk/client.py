@@ -1,20 +1,23 @@
-"""Drop-in MeteredAnthropicClient wrapper for pre-flight credit holds & exact usage settlement.
+"""Universal Python SDK for TokenLedger: OpenAI, vLLM/OSS, Anthropic, Gemini & custom GPU runtimes.
 
-Usage:
-    async with TokenLedgerClient(base_url="http://localhost:8000") as ledger:
-        metered = MeteredAnthropicClient(anthropic_client, ledger=ledger, org_id="org_acme")
-        response, settlement = await metered.messages_create(
-            model="claude-sonnet-4-5",
-            max_tokens=4096,
-            estimated_max_usd="0.25",
-            messages=[{"role": "user", "content": "Explain double-entry accounting."}],
-        )
+Supports:
+- `MeteredOpenAIClient`: OpenAI (`gpt-4.1`, `o4-mini`, Responses API) AND any OpenAI-compatible
+  OSS/cloud inference server (vLLM, SGLang, Ollama `/v1`, HuggingFace TGI, LiteLLM, OpenRouter,
+  Together, Fireworks, Groq, DeepSeek, Mistral, Azure OpenAI).
+- `MeteredAnthropicClient`: Anthropic Claude Messages & streaming with prompt-cache accounting.
+- `MeteredGeminiClient`: Google Gemini (`google-genai` / Vertex AI) with thinking & context-cache accounting.
+- `TokenLedgerClient.meter_inference(...)`: Universal async context manager for custom PyTorch,
+  HuggingFace Transformers, Triton, Modal, RunPod, llama.cpp, or native Ollama workloads with
+  automatic wall-clock `compute_ms` measurement, pre-flight holds, and durable JSONL DLQ retries.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
+import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
@@ -22,12 +25,44 @@ from typing import Any
 import httpx
 
 from token_ledger_sdk.dlq import RetryDeadLetterQueue
+from token_ledger_sdk.usage import NormalizedUsage, extract_usage
 
 logger = logging.getLogger(__name__)
 
 
+async def _safe_release_via_dlq(
+    *,
+    ledger: TokenLedgerClient,
+    dlq: RetryDeadLetterQueue,
+    org_id: str,
+    hold_id: str,
+    reason: str,
+) -> None:
+    """Release a hold with retry + DLQ fallback, never masking an upstream AI exception."""
+    payload = {"hold_id": hold_id, "reason": reason, "org_id": org_id}
+
+    async def _release_sender(p: dict[str, Any]) -> Any:
+        return await ledger.release_hold(
+            str(p["hold_id"]),
+            reason=str(p["reason"]),
+            org_id=str(p["org_id"]),
+        )
+
+    try:
+        res = await dlq.send_with_retry(
+            idempotency_key=f"sdk_release:{hold_id}",
+            payload=payload,
+            sender=_release_sender,
+            operation="release_hold",
+        )
+        if res is None:
+            logger.warning("Failed to release hold %s; captured in DLQ.", hold_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error while releasing hold %s", hold_id)
+
+
 class TokenLedgerClient:
-    """Async HTTP client for the TokenLedger service (supports custom httpx transport for testing)."""
+    """Async HTTP client for TokenLedger (supports custom httpx transport for testing)."""
 
     def __init__(
         self,
@@ -65,20 +100,44 @@ class TokenLedgerClient:
         *,
         org_id: str,
         model: str,
-        estimated_max_usd: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 0,
+        max_output_tokens: int = 0,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        provider: str | None = None,
+        deployment: str | None = None,
         idempotency_key: str,
         ttl_seconds: int = 300,
     ) -> dict[str, Any]:
-        resp = await self._client.post(
-            "/v1/holds",
-            json={
-                "org_id": org_id,
-                "model": model,
-                "estimated_max_usd": estimated_max_usd,
-                "idempotency_key": idempotency_key,
-                "ttl_seconds": ttl_seconds,
-            },
-        )
+        body: dict[str, Any] = {
+            "org_id": org_id,
+            "model": model,
+            "idempotency_key": idempotency_key,
+            "ttl_seconds": ttl_seconds,
+        }
+        if estimated_max_usd is not None:
+            body["estimated_max_usd"] = estimated_max_usd
+        if estimated_input_tokens > 0:
+            body["estimated_input_tokens"] = estimated_input_tokens
+        if max_output_tokens > 0:
+            body["max_output_tokens"] = max_output_tokens
+        if estimated_reasoning_tokens > 0:
+            body["estimated_reasoning_tokens"] = estimated_reasoning_tokens
+        if estimated_compute_ms > 0:
+            body["estimated_compute_ms"] = estimated_compute_ms
+        if tool_calls > 0:
+            body["tool_calls"] = tool_calls
+        if is_batch:
+            body["is_batch"] = True
+        if provider is not None:
+            body["provider"] = provider
+        if deployment is not None:
+            body["deployment"] = deployment
+
+        resp = await self._client.post("/v1/holds", json=body)
         resp.raise_for_status()
         return resp.json()
 
@@ -96,10 +155,923 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def estimate_cost(
+        self,
+        *,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        compute_ms: int = 0,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            "/v1/pricing/estimate",
+            json={
+                "model": model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "reasoning_tokens": reasoning_tokens,
+                "cache_creation_input_tokens": cache_creation_input_tokens,
+                "cache_read_input_tokens": cache_read_input_tokens,
+                "compute_ms": compute_ms,
+                "tool_calls": tool_calls,
+                "is_batch": is_batch,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def ingest_usage(self, payload: dict[str, Any]) -> dict[str, Any]:
         resp = await self._client.post("/v1/usage/events", json=payload)
         resp.raise_for_status()
         return resp.json()
+
+    async def get_usage_summary(self, *, org_id: str | None = None) -> dict[str, Any]:
+        params = {"org_id": org_id} if org_id else None
+        resp = await self._client.get("/v1/usage/summary", params=params)
+        resp.raise_for_status()
+        return resp.json()
+
+    def meter_inference(
+        self,
+        *,
+        org_id: str,
+        model: str,
+        provider: str | None = None,
+        deployment: str = "self-hosted",
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 0,
+        max_output_tokens: int = 0,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        use_hold: bool | None = None,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        dlq: RetryDeadLetterQueue | None = None,
+    ) -> MeteredInferenceSession:
+        """Universal async context manager for custom OSS / GPU / HuggingFace / Ollama inference."""
+        return MeteredInferenceSession(
+            ledger=self,
+            org_id=org_id,
+            model=model,
+            provider=provider,
+            deployment=deployment,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            estimated_compute_ms=estimated_compute_ms,
+            use_hold=use_hold,
+            request_id=request_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            dlq=dlq,
+        )
+
+
+class MeteredInferenceSession:
+    """Generic async context manager metering any custom AI or self-hosted OSS model execution."""
+
+    def __init__(
+        self,
+        *,
+        ledger: TokenLedgerClient,
+        org_id: str,
+        model: str,
+        provider: str | None = None,
+        deployment: str = "self-hosted",
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 0,
+        max_output_tokens: int = 0,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        use_hold: bool | None = None,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        dlq: RetryDeadLetterQueue | None = None,
+    ) -> None:
+        self.ledger = ledger
+        self.org_id = org_id
+        self.model = model
+        self.provider = provider
+        self.deployment = deployment
+        self._estimated_max_usd = estimated_max_usd
+        self._estimated_input_tokens = estimated_input_tokens
+        self._max_output_tokens = max_output_tokens
+        self._estimated_reasoning_tokens = estimated_reasoning_tokens
+        self._estimated_compute_ms = estimated_compute_ms
+        has_hold_budget = (
+            estimated_max_usd is not None
+            or estimated_input_tokens > 0
+            or max_output_tokens > 0
+            or estimated_reasoning_tokens > 0
+            or estimated_compute_ms > 0
+        )
+        self._use_hold = has_hold_budget if use_hold is None else use_hold
+        self.request_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        self._idem_base = self.request_id
+        self.tool_calls = tool_calls
+        self.is_batch = is_batch
+        self.dlq = dlq or RetryDeadLetterQueue()
+
+        self.hold_id: str | None = None
+        self.settlement: dict[str, Any] | None = None
+        self._start_ns: int = 0
+        self._recorded: NormalizedUsage | None = None
+        self._explicit_compute_ms: int | None = None
+
+    async def __aenter__(self) -> MeteredInferenceSession:
+        if self._use_hold:
+            hold = await self.ledger.place_hold(
+                org_id=self.org_id,
+                model=self.model,
+                estimated_max_usd=self._estimated_max_usd,
+                estimated_input_tokens=self._estimated_input_tokens,
+                max_output_tokens=self._max_output_tokens,
+                estimated_reasoning_tokens=self._estimated_reasoning_tokens,
+                estimated_compute_ms=self._estimated_compute_ms,
+                tool_calls=self.tool_calls,
+                is_batch=self.is_batch,
+                provider=self.provider,
+                deployment=self.deployment,
+                idempotency_key=f"sdk_hold:{self._idem_base}",
+            )
+            self.hold_id = str(hold["hold_id"])
+        self._start_ns = time.perf_counter_ns()
+        return self
+
+    def record_usage(
+        self,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cache_read_input_tokens: int = 0,
+        compute_ms: int | None = None,
+        tool_calls: int | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        if request_id is not None:
+            self.request_id = request_id
+        if tool_calls is not None:
+            self.tool_calls = tool_calls
+        self._explicit_compute_ms = compute_ms
+        self._recorded = NormalizedUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            compute_ms=compute_ms or 0,
+            request_id=self.request_id,
+            provider=self.provider or "custom",
+        )
+
+    def record_response(self, response: Any, *, provider: str = "auto") -> NormalizedUsage:
+        elapsed_ms = max(0, (time.perf_counter_ns() - self._start_ns) // 1_000_000)
+        norm = extract_usage(
+            response,
+            provider=provider if provider != "auto" else (self.provider or "auto"),
+            elapsed_ms=elapsed_ms,
+            default_request_id=self.request_id,
+        )
+        if norm.request_id:
+            self.request_id = norm.request_id
+        if self.provider is None and norm.provider != "custom":
+            self.provider = norm.provider
+        self._explicit_compute_ms = norm.compute_ms
+        self._recorded = norm
+        return norm
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        elapsed_ms = max(0, (time.perf_counter_ns() - self._start_ns) // 1_000_000)
+        if exc_type is not None:
+            if self.hold_id is not None:
+                await _safe_release_via_dlq(
+                    ledger=self.ledger,
+                    dlq=self.dlq,
+                    org_id=self.org_id,
+                    hold_id=self.hold_id,
+                    reason="upstream_inference_error",
+                )
+            return
+
+        rec = self._recorded or NormalizedUsage(
+            compute_ms=elapsed_ms,
+            request_id=self.request_id,
+            provider=self.provider or "custom",
+        )
+        final_compute_ms = (
+            self._explicit_compute_ms if self._explicit_compute_ms is not None else elapsed_ms
+        )
+        payload: dict[str, Any] = {
+            "org_id": self.org_id,
+            "idempotency_key": f"sdk_usage:{self._idem_base}",
+            "request_id": rec.request_id or self.request_id,
+            "model": self.model,
+            "deployment": self.deployment,
+            "input_tokens": rec.input_tokens,
+            "output_tokens": rec.output_tokens,
+            "reasoning_tokens": rec.reasoning_tokens,
+            "cache_creation_input_tokens": rec.cache_creation_input_tokens,
+            "cache_read_input_tokens": rec.cache_read_input_tokens,
+            "compute_ms": final_compute_ms,
+            "tool_calls": self.tool_calls,
+            "is_batch": self.is_batch,
+            "hold_id": self.hold_id,
+            "event_timestamp": datetime.now(UTC).isoformat(),
+        }
+        if self.provider is not None:
+            payload["provider"] = self.provider
+
+        self.settlement = await self.dlq.send_with_retry(
+            idempotency_key=payload["idempotency_key"],
+            payload=payload,
+            sender=self.ledger.ingest_usage,
+            operation="ingest_usage",
+        )
+
+
+class _BaseMeteredProviderClient:
+    """Shared hold placement, DLQ release, and normalized settlement across provider clients."""
+
+    default_provider: str = "custom"
+
+    def __init__(
+        self,
+        *,
+        ledger: TokenLedgerClient,
+        org_id: str,
+        provider: str | None = None,
+        deployment: str = "cloud-api",
+        dlq: RetryDeadLetterQueue | None = None,
+    ) -> None:
+        self.ledger = ledger
+        self.org_id = org_id
+        self.provider = provider or self.default_provider
+        self.deployment = deployment
+        self.dlq = dlq or RetryDeadLetterQueue()
+
+    async def _safe_release_hold(self, hold_id: str, *, reason: str) -> None:
+        await _safe_release_via_dlq(
+            ledger=self.ledger,
+            dlq=self.dlq,
+            org_id=self.org_id,
+            hold_id=hold_id,
+            reason=reason,
+        )
+
+    async def _place_optional_hold(
+        self,
+        *,
+        model: str,
+        req_id: str,
+        use_hold: bool,
+        estimated_max_usd: str | None,
+        estimated_input_tokens: int = 0,
+        max_output_tokens: int = 0,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+    ) -> str | None:
+        if not use_hold:
+            return None
+        hold = await self.ledger.place_hold(
+            org_id=self.org_id,
+            model=model,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            estimated_compute_ms=estimated_compute_ms,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            provider=self.provider,
+            deployment=deployment or self.deployment,
+            idempotency_key=f"sdk_hold:{req_id}",
+        )
+        return str(hold["hold_id"])
+
+    async def _settle_normalized(
+        self,
+        *,
+        norm: NormalizedUsage,
+        model: str,
+        req_id: str,
+        hold_id: str | None,
+        tool_calls: int,
+        is_batch: bool,
+        deployment: str | None = None,
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "org_id": self.org_id,
+            "idempotency_key": f"sdk_usage:{req_id}",
+            "request_id": norm.request_id or req_id,
+            "model": model,
+            "provider": self.provider,
+            "deployment": deployment or self.deployment,
+            "input_tokens": norm.input_tokens,
+            "output_tokens": norm.output_tokens,
+            "reasoning_tokens": norm.reasoning_tokens,
+            "cache_creation_input_tokens": norm.cache_creation_input_tokens,
+            "cache_read_input_tokens": norm.cache_read_input_tokens,
+            "compute_ms": norm.compute_ms,
+            "tool_calls": tool_calls,
+            "is_batch": is_batch,
+            "hold_id": hold_id,
+            "event_timestamp": datetime.now(UTC).isoformat(),
+        }
+        return await self.dlq.send_with_retry(
+            idempotency_key=payload["idempotency_key"],
+            payload=payload,
+            sender=self.ledger.ingest_usage,
+            operation="ingest_usage",
+        )
+
+
+# =============================================================================
+# OpenAI & OpenAI-Compatible OSS Servers (vLLM, Ollama /v1, SGLang, TGI, LiteLLM,
+# OpenRouter, Together, Fireworks, Groq, DeepSeek, Mistral, Azure OpenAI)
+# =============================================================================
+
+
+class MeteredOpenAIStream:
+    """Async context manager + iterator wrapping OpenAI/vLLM `chat.completions.create(stream=True)`."""
+
+    def __init__(
+        self,
+        *,
+        client: MeteredOpenAIClient,
+        model: str,
+        estimated_max_usd: str | None,
+        estimated_input_tokens: int,
+        max_output_tokens: int,
+        estimated_reasoning_tokens: int,
+        estimated_compute_ms: int,
+        use_hold: bool,
+        request_id: str | None,
+        tool_calls: int,
+        is_batch: bool,
+        deployment: str | None,
+        openai_kwargs: dict[str, Any],
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._estimated_max_usd = estimated_max_usd
+        self._estimated_input_tokens = estimated_input_tokens
+        self._max_output_tokens = max_output_tokens
+        self._estimated_reasoning_tokens = estimated_reasoning_tokens
+        self._estimated_compute_ms = estimated_compute_ms
+        self._use_hold = use_hold
+        self._req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        self._tool_calls = tool_calls
+        self._is_batch = is_batch
+        self._deployment = deployment
+        self._openai_kwargs = dict(openai_kwargs)
+
+        self.hold_id: str | None = None
+        self.raw_stream: Any = None
+        self.last_usage_chunk: Any = None
+        self.stream_response_id: str | None = None
+        self.settlement: dict[str, Any] | None = None
+        self._start_ns: int = 0
+
+    async def __aenter__(self) -> MeteredOpenAIStream:
+        self.hold_id = await self._client._place_optional_hold(
+            model=self._model,
+            req_id=self._req_id,
+            use_hold=self._use_hold,
+            estimated_max_usd=self._estimated_max_usd,
+            estimated_input_tokens=self._estimated_input_tokens,
+            max_output_tokens=self._max_output_tokens,
+            estimated_reasoning_tokens=self._estimated_reasoning_tokens,
+            estimated_compute_ms=self._estimated_compute_ms,
+            tool_calls=self._tool_calls,
+            is_batch=self._is_batch,
+            deployment=self._deployment,
+        )
+        self._start_ns = time.perf_counter_ns()
+        stream_opts = dict(self._openai_kwargs.pop("stream_options", None) or {})
+        stream_opts.setdefault("include_usage", True)
+        self._openai_kwargs.pop("stream", None)
+        try:
+            created = self._client.openai.chat.completions.create(
+                model=self._model,
+                stream=True,
+                stream_options=stream_opts,
+                **self._openai_kwargs,
+            )
+            self.raw_stream = await created if inspect.isawaitable(created) else created
+        except Exception:
+            if self.hold_id is not None:
+                await self._client._safe_release_hold(
+                    self.hold_id, reason="upstream_openai_stream_start_error"
+                )
+            raise
+        return self
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self._iter_chunks()
+
+    async def _iter_chunks(self) -> AsyncIterator[Any]:
+        async for chunk in self.raw_stream:
+            cid = chunk.get("id") if isinstance(chunk, dict) else getattr(chunk, "id", None)
+            if cid:
+                self.stream_response_id = str(cid)
+            cusage = (
+                chunk.get("usage") if isinstance(chunk, dict) else getattr(chunk, "usage", None)
+            )
+            if cusage is not None:
+                self.last_usage_chunk = chunk
+            yield chunk
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        elapsed_ms = max(0, (time.perf_counter_ns() - self._start_ns) // 1_000_000)
+        try:
+            if self.raw_stream is not None:
+                aexit = getattr(self.raw_stream, "__aexit__", None)
+                aclose = getattr(self.raw_stream, "aclose", None) or getattr(
+                    self.raw_stream, "close", None
+                )
+                if callable(aexit):
+                    await aexit(exc_type, exc, tb)
+                elif callable(aclose):
+                    res = aclose()
+                    if inspect.isawaitable(res):
+                        await res
+        finally:
+            if exc_type is not None:
+                if self.hold_id is not None:
+                    await self._client._safe_release_hold(
+                        self.hold_id, reason="upstream_openai_stream_error"
+                    )
+            else:
+                norm = extract_usage(
+                    self.last_usage_chunk,
+                    provider=self._client.provider,
+                    elapsed_ms=elapsed_ms,
+                    default_request_id=self.stream_response_id or self._req_id,
+                )
+                self.settlement = await self._client._settle_normalized(
+                    norm=norm,
+                    model=self._model,
+                    req_id=self._req_id,
+                    hold_id=self.hold_id,
+                    tool_calls=self._tool_calls,
+                    is_batch=self._is_batch,
+                    deployment=self._deployment,
+                )
+
+
+class MeteredOpenAIClient(_BaseMeteredProviderClient):
+    """Wraps `openai.AsyncOpenAI` or any OpenAI-compatible OSS client (vLLM, Ollama `/v1`, LiteLLM, etc.)."""
+
+    default_provider = "openai"
+
+    def __init__(
+        self,
+        openai_client: Any,
+        *,
+        ledger: TokenLedgerClient,
+        org_id: str,
+        provider: str = "openai",
+        deployment: str = "cloud-api",
+        dlq: RetryDeadLetterQueue | None = None,
+    ) -> None:
+        super().__init__(
+            ledger=ledger,
+            org_id=org_id,
+            provider=provider,
+            deployment=deployment,
+            dlq=dlq,
+        )
+        self.openai = openai_client
+
+    async def chat_completions_create(
+        self,
+        *,
+        model: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int | None = None,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        use_hold: bool = True,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+        **openai_kwargs: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        resolved_max_out = int(
+            max_output_tokens
+            if max_output_tokens is not None
+            else (
+                openai_kwargs.get("max_completion_tokens")
+                or openai_kwargs.get("max_tokens")
+                or 1024
+            )
+        )
+        hold_id = await self._place_optional_hold(
+            model=model,
+            req_id=req_id,
+            use_hold=use_hold,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=resolved_max_out,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            estimated_compute_ms=estimated_compute_ms,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+
+        start_ns = time.perf_counter_ns()
+        try:
+            response = await self.openai.chat.completions.create(model=model, **openai_kwargs)
+        except Exception:
+            if hold_id is not None:
+                await self._safe_release_hold(hold_id, reason="upstream_openai_error")
+            raise
+        elapsed_ms = max(0, (time.perf_counter_ns() - start_ns) // 1_000_000)
+
+        norm = extract_usage(
+            response,
+            provider=self.provider,
+            elapsed_ms=elapsed_ms,
+            default_request_id=req_id,
+        )
+        settlement = await self._settle_normalized(
+            norm=norm,
+            model=model,
+            req_id=req_id,
+            hold_id=hold_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+        return response, settlement
+
+    def chat_completions_stream(
+        self,
+        *,
+        model: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int | None = None,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        use_hold: bool = True,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+        **openai_kwargs: Any,
+    ) -> MeteredOpenAIStream:
+        resolved_max_out = int(
+            max_output_tokens
+            if max_output_tokens is not None
+            else (
+                openai_kwargs.get("max_completion_tokens")
+                or openai_kwargs.get("max_tokens")
+                or 1024
+            )
+        )
+        return MeteredOpenAIStream(
+            client=self,
+            model=model,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=resolved_max_out,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            estimated_compute_ms=estimated_compute_ms,
+            use_hold=use_hold,
+            request_id=request_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+            openai_kwargs=openai_kwargs,
+        )
+
+    async def responses_create(
+        self,
+        *,
+        model: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int | None = None,
+        estimated_reasoning_tokens: int = 0,
+        estimated_compute_ms: int = 0,
+        use_hold: bool = True,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+        **response_kwargs: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        resolved_max_out = int(
+            max_output_tokens
+            if max_output_tokens is not None
+            else (response_kwargs.get("max_output_tokens") or 1024)
+        )
+        hold_id = await self._place_optional_hold(
+            model=model,
+            req_id=req_id,
+            use_hold=use_hold,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=resolved_max_out,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            estimated_compute_ms=estimated_compute_ms,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+
+        start_ns = time.perf_counter_ns()
+        try:
+            response = await self.openai.responses.create(model=model, **response_kwargs)
+        except Exception:
+            if hold_id is not None:
+                await self._safe_release_hold(hold_id, reason="upstream_openai_responses_error")
+            raise
+        elapsed_ms = max(0, (time.perf_counter_ns() - start_ns) // 1_000_000)
+
+        norm = extract_usage(
+            response,
+            provider=self.provider,
+            elapsed_ms=elapsed_ms,
+            default_request_id=req_id,
+        )
+        settlement = await self._settle_normalized(
+            norm=norm,
+            model=model,
+            req_id=req_id,
+            hold_id=hold_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+        return response, settlement
+
+
+# =============================================================================
+# Google Gemini (`google-genai` / Vertex AI)
+# =============================================================================
+
+
+def _resolve_gemini_models_endpoint(gemini_client: Any) -> Any:
+    aio = getattr(gemini_client, "aio", None)
+    if aio is not None and getattr(aio, "models", None) is not None:
+        return aio.models
+    if getattr(gemini_client, "models", None) is not None:
+        return gemini_client.models
+    return gemini_client
+
+
+class MeteredGeminiStream:
+    """Async context manager + iterator wrapping Gemini `generate_content_stream(...)`."""
+
+    def __init__(
+        self,
+        *,
+        client: MeteredGeminiClient,
+        model: str,
+        estimated_max_usd: str | None,
+        estimated_input_tokens: int,
+        max_output_tokens: int,
+        estimated_reasoning_tokens: int,
+        use_hold: bool,
+        request_id: str | None,
+        tool_calls: int,
+        is_batch: bool,
+        deployment: str | None,
+        gemini_kwargs: dict[str, Any],
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._estimated_max_usd = estimated_max_usd
+        self._estimated_input_tokens = estimated_input_tokens
+        self._max_output_tokens = max_output_tokens
+        self._estimated_reasoning_tokens = estimated_reasoning_tokens
+        self._use_hold = use_hold
+        self._req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        self._tool_calls = tool_calls
+        self._is_batch = is_batch
+        self._deployment = deployment
+        self._gemini_kwargs = gemini_kwargs
+
+        self.hold_id: str | None = None
+        self.raw_stream: Any = None
+        self.last_chunk: Any = None
+        self.settlement: dict[str, Any] | None = None
+        self._start_ns: int = 0
+
+    async def __aenter__(self) -> MeteredGeminiStream:
+        self.hold_id = await self._client._place_optional_hold(
+            model=self._model,
+            req_id=self._req_id,
+            use_hold=self._use_hold,
+            estimated_max_usd=self._estimated_max_usd,
+            estimated_input_tokens=self._estimated_input_tokens,
+            max_output_tokens=self._max_output_tokens,
+            estimated_reasoning_tokens=self._estimated_reasoning_tokens,
+            tool_calls=self._tool_calls,
+            is_batch=self._is_batch,
+            deployment=self._deployment,
+        )
+        self._start_ns = time.perf_counter_ns()
+        endpoint = _resolve_gemini_models_endpoint(self._client.gemini)
+        try:
+            created = endpoint.generate_content_stream(model=self._model, **self._gemini_kwargs)
+            self.raw_stream = await created if inspect.isawaitable(created) else created
+        except Exception:
+            if self.hold_id is not None:
+                await self._client._safe_release_hold(
+                    self.hold_id, reason="upstream_gemini_stream_start_error"
+                )
+            raise
+        return self
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self._iter_chunks()
+
+    async def _iter_chunks(self) -> AsyncIterator[Any]:
+        async for chunk in self.raw_stream:
+            meta = (
+                chunk.get("usage_metadata")
+                if isinstance(chunk, dict)
+                else getattr(chunk, "usage_metadata", None)
+            )
+            if meta is not None:
+                self.last_chunk = chunk
+            yield chunk
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        elapsed_ms = max(0, (time.perf_counter_ns() - self._start_ns) // 1_000_000)
+        if exc_type is not None:
+            if self.hold_id is not None:
+                await self._client._safe_release_hold(
+                    self.hold_id, reason="upstream_gemini_stream_error"
+                )
+            return
+
+        norm = extract_usage(
+            self.last_chunk,
+            provider="google",
+            elapsed_ms=elapsed_ms,
+            default_request_id=self._req_id,
+        )
+        self.settlement = await self._client._settle_normalized(
+            norm=norm,
+            model=self._model,
+            req_id=self._req_id,
+            hold_id=self.hold_id,
+            tool_calls=self._tool_calls,
+            is_batch=self._is_batch,
+            deployment=self._deployment,
+        )
+
+
+class MeteredGeminiClient(_BaseMeteredProviderClient):
+    """Wraps a `google.genai.Client` (or async Vertex Gemini client) with holds & usage settlement."""
+
+    default_provider = "google"
+
+    def __init__(
+        self,
+        gemini_client: Any,
+        *,
+        ledger: TokenLedgerClient,
+        org_id: str,
+        provider: str = "google",
+        deployment: str = "google-ai",
+        dlq: RetryDeadLetterQueue | None = None,
+    ) -> None:
+        super().__init__(
+            ledger=ledger,
+            org_id=org_id,
+            provider=provider,
+            deployment=deployment,
+            dlq=dlq,
+        )
+        self.gemini = gemini_client
+
+    async def generate_content(
+        self,
+        *,
+        model: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int = 2048,
+        estimated_reasoning_tokens: int = 0,
+        use_hold: bool = True,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+        **gemini_kwargs: Any,
+    ) -> tuple[Any, dict[str, Any] | None]:
+        req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
+        hold_id = await self._place_optional_hold(
+            model=model,
+            req_id=req_id,
+            use_hold=use_hold,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+        endpoint = _resolve_gemini_models_endpoint(self.gemini)
+        start_ns = time.perf_counter_ns()
+        try:
+            response = await endpoint.generate_content(model=model, **gemini_kwargs)
+        except Exception:
+            if hold_id is not None:
+                await self._safe_release_hold(hold_id, reason="upstream_gemini_error")
+            raise
+        elapsed_ms = max(0, (time.perf_counter_ns() - start_ns) // 1_000_000)
+
+        norm = extract_usage(
+            response,
+            provider="google",
+            elapsed_ms=elapsed_ms,
+            default_request_id=req_id,
+        )
+        settlement = await self._settle_normalized(
+            norm=norm,
+            model=model,
+            req_id=req_id,
+            hold_id=hold_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
+        return response, settlement
+
+    def generate_content_stream(
+        self,
+        *,
+        model: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int = 2048,
+        estimated_reasoning_tokens: int = 0,
+        use_hold: bool = True,
+        request_id: str | None = None,
+        tool_calls: int = 0,
+        is_batch: bool = False,
+        deployment: str | None = None,
+        **gemini_kwargs: Any,
+    ) -> MeteredGeminiStream:
+        return MeteredGeminiStream(
+            client=self,
+            model=model,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=max_output_tokens,
+            estimated_reasoning_tokens=estimated_reasoning_tokens,
+            use_hold=use_hold,
+            request_id=request_id,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+            gemini_kwargs=gemini_kwargs,
+        )
+
+
+# =============================================================================
+# Anthropic Claude (`anthropic.AsyncAnthropic`)
+# =============================================================================
 
 
 class MeteredMessageStream:
@@ -110,42 +1082,57 @@ class MeteredMessageStream:
         *,
         client: MeteredAnthropicClient,
         model: str,
-        estimated_max_usd: str,
+        estimated_max_usd: str | None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int = 1024,
+        use_hold: bool = True,
         request_id: str | None = None,
         tool_calls: int = 0,
         is_batch: bool = False,
+        deployment: str | None = None,
         anthropic_kwargs: dict[str, Any],
     ) -> None:
         self._client = client
         self._model = model
         self._estimated_max_usd = estimated_max_usd
+        self._estimated_input_tokens = estimated_input_tokens
+        self._max_output_tokens = max_output_tokens
+        self._use_hold = use_hold
         self._req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
         self._tool_calls = tool_calls
         self._is_batch = is_batch
+        self._deployment = deployment
         self._anthropic_kwargs = anthropic_kwargs
         self.hold_id: str | None = None
         self.raw_stream: Any = None
         self.final_message: Any = None
         self.settlement: dict[str, Any] | None = None
         self._stream_cm: Any = None
+        self._start_ns: int = 0
 
     async def __aenter__(self) -> MeteredMessageStream:
-        hold = await self._client.ledger.place_hold(
-            org_id=self._client.org_id,
+        self.hold_id = await self._client._place_optional_hold(
             model=self._model,
+            req_id=self._req_id,
+            use_hold=self._use_hold,
             estimated_max_usd=self._estimated_max_usd,
-            idempotency_key=f"sdk_hold:{self._req_id}",
+            estimated_input_tokens=self._estimated_input_tokens,
+            max_output_tokens=self._max_output_tokens,
+            tool_calls=self._tool_calls,
+            is_batch=self._is_batch,
+            deployment=self._deployment,
         )
-        self.hold_id = str(hold["hold_id"])
+        self._start_ns = time.perf_counter_ns()
         try:
             self._stream_cm = self._client.anthropic.messages.stream(
                 model=self._model, **self._anthropic_kwargs
             )
             self.raw_stream = await self._stream_cm.__aenter__()
         except Exception:
-            await self._client._safe_release_hold(
-                self.hold_id, reason="upstream_anthropic_stream_start_error"
-            )
+            if self.hold_id is not None:
+                await self._client._safe_release_hold(
+                    self.hold_id, reason="upstream_anthropic_stream_start_error"
+                )
             raise
         return self
 
@@ -158,6 +1145,7 @@ class MeteredMessageStream:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
+        elapsed_ms = max(0, (time.perf_counter_ns() - self._start_ns) // 1_000_000)
         try:
             if self._stream_cm is not None:
                 await self._stream_cm.__aexit__(exc_type, exc, tb)
@@ -176,27 +1164,27 @@ class MeteredMessageStream:
                     else:
                         final_msg = getattr(self.raw_stream, "final_message", None)
                 self.final_message = final_msg
-                if self.hold_id is not None:
-                    self.settlement = await self._client._settle_response(
-                        response=final_msg,
-                        model=self._model,
-                        req_id=self._req_id,
-                        hold_id=self.hold_id,
-                        tool_calls=self._tool_calls,
-                        is_batch=self._is_batch,
-                    )
+                norm = extract_usage(
+                    final_msg,
+                    provider="anthropic",
+                    elapsed_ms=elapsed_ms,
+                    default_request_id=self._req_id,
+                )
+                self.settlement = await self._client._settle_normalized(
+                    norm=norm,
+                    model=self._model,
+                    req_id=self._req_id,
+                    hold_id=self.hold_id,
+                    tool_calls=self._tool_calls,
+                    is_batch=self._is_batch,
+                    deployment=self._deployment,
+                )
 
 
-class MeteredAnthropicClient:
-    """Wraps an `anthropic.AsyncAnthropic`-compatible client with pre-flight holds & guaranteed metering.
+class MeteredAnthropicClient(_BaseMeteredProviderClient):
+    """Wraps an `anthropic.AsyncAnthropic`-compatible client with pre-flight holds & guaranteed metering."""
 
-    Lifecycle per call (`messages_create` or `messages_stream`):
-    1. Place a pre-flight credit `HOLD` for `estimated_max_usd` before invoking Claude.
-    2. Invoke `anthropic_client.messages.create(...)` or `messages.stream(...)`.
-    3. If Claude raises an error, release the hold via retry + DLQ without masking the LLM error.
-    4. On success, extract `response.usage` (including prompt cache write/read tokens) and settle
-       the hold atomically via idempotent usage ingestion with retry + durable DLQ fallback.
-    """
+    default_provider = "anthropic"
 
     def __init__(
         self,
@@ -204,105 +1192,74 @@ class MeteredAnthropicClient:
         *,
         ledger: TokenLedgerClient,
         org_id: str,
+        provider: str = "anthropic",
+        deployment: str = "cloud-api",
         dlq: RetryDeadLetterQueue | None = None,
     ) -> None:
-        self.anthropic = anthropic_client
-        self.ledger = ledger
-        self.org_id = org_id
-        self.dlq = dlq or RetryDeadLetterQueue()
-
-    async def _safe_release_hold(self, hold_id: str, *, reason: str) -> None:
-        """Release a hold with retry + DLQ fallback, never masking an upstream LLM exception."""
-        payload = {"hold_id": hold_id, "reason": reason, "org_id": self.org_id}
-
-        async def _release_sender(p: dict[str, Any]) -> Any:
-            return await self.ledger.release_hold(
-                str(p["hold_id"]),
-                reason=str(p["reason"]),
-                org_id=str(p["org_id"]),
-            )
-
-        try:
-            res = await self.dlq.send_with_retry(
-                idempotency_key=f"sdk_release:{hold_id}",
-                payload=payload,
-                sender=_release_sender,
-                operation="release_hold",
-            )
-            if res is None:
-                logger.warning("Failed to release hold %s; captured in DLQ.", hold_id)
-        except Exception:  # noqa: BLE001
-            logger.exception("Unexpected error while releasing hold %s", hold_id)
-
-    async def _settle_response(
-        self,
-        *,
-        response: Any,
-        model: str,
-        req_id: str,
-        hold_id: str,
-        tool_calls: int,
-        is_batch: bool,
-    ) -> dict[str, Any] | None:
-        usage = getattr(response, "usage", None)
-        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-        cache_write = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
-        cache_read = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
-
-        payload = {
-            "org_id": self.org_id,
-            "idempotency_key": f"sdk_usage:{req_id}",
-            "request_id": getattr(response, "id", req_id),
-            "model": model,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_creation_input_tokens": cache_write,
-            "cache_read_input_tokens": cache_read,
-            "tool_calls": tool_calls,
-            "is_batch": is_batch,
-            "hold_id": hold_id,
-            "event_timestamp": datetime.now(UTC).isoformat(),
-        }
-        return await self.dlq.send_with_retry(
-            idempotency_key=payload["idempotency_key"],
-            payload=payload,
-            sender=self.ledger.ingest_usage,
-            operation="ingest_usage",
+        super().__init__(
+            ledger=ledger,
+            org_id=org_id,
+            provider=provider,
+            deployment=deployment,
+            dlq=dlq,
         )
+        self.anthropic = anthropic_client
 
     async def messages_create(
         self,
         *,
         model: str,
-        estimated_max_usd: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int | None = None,
+        use_hold: bool = True,
         request_id: str | None = None,
         tool_calls: int = 0,
         is_batch: bool = False,
+        deployment: str | None = None,
         **anthropic_kwargs: Any,
     ) -> tuple[Any, dict[str, Any] | None]:
         req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
-        hold = await self.ledger.place_hold(
-            org_id=self.org_id,
-            model=model,
-            estimated_max_usd=estimated_max_usd,
-            idempotency_key=f"sdk_hold:{req_id}",
+        resolved_max_out = int(
+            max_output_tokens
+            if max_output_tokens is not None
+            else (anthropic_kwargs.get("max_tokens") or 1024)
         )
-        hold_id = str(hold["hold_id"])
+        hold_id = await self._place_optional_hold(
+            model=model,
+            req_id=req_id,
+            use_hold=use_hold,
+            estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=resolved_max_out,
+            tool_calls=tool_calls,
+            is_batch=is_batch,
+            deployment=deployment,
+        )
 
+        start_ns = time.perf_counter_ns()
         try:
             response = await self.anthropic.messages.create(model=model, **anthropic_kwargs)
         except Exception:
-            await self._safe_release_hold(hold_id, reason="upstream_anthropic_error")
+            if hold_id is not None:
+                await self._safe_release_hold(hold_id, reason="upstream_anthropic_error")
             raise
+        elapsed_ms = max(0, (time.perf_counter_ns() - start_ns) // 1_000_000)
 
-        settlement = await self._settle_response(
-            response=response,
+        norm = extract_usage(
+            response,
+            provider="anthropic",
+            elapsed_ms=elapsed_ms,
+            default_request_id=req_id,
+        )
+        settlement = await self._settle_normalized(
+            norm=norm,
             model=model,
             req_id=req_id,
             hold_id=hold_id,
             tool_calls=tool_calls,
             is_batch=is_batch,
+            deployment=deployment,
         )
         return response, settlement
 
@@ -310,18 +1267,31 @@ class MeteredAnthropicClient:
         self,
         *,
         model: str,
-        estimated_max_usd: str,
+        estimated_max_usd: str | None = None,
+        estimated_input_tokens: int = 4096,
+        max_output_tokens: int | None = None,
+        use_hold: bool = True,
         request_id: str | None = None,
         tool_calls: int = 0,
         is_batch: bool = False,
+        deployment: str | None = None,
         **anthropic_kwargs: Any,
     ) -> MeteredMessageStream:
+        resolved_max_out = int(
+            max_output_tokens
+            if max_output_tokens is not None
+            else (anthropic_kwargs.get("max_tokens") or 1024)
+        )
         return MeteredMessageStream(
             client=self,
             model=model,
             estimated_max_usd=estimated_max_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_output_tokens=resolved_max_out,
+            use_hold=use_hold,
             request_id=request_id,
             tool_calls=tool_calls,
             is_batch=is_batch,
+            deployment=deployment,
             anthropic_kwargs=anthropic_kwargs,
         )
