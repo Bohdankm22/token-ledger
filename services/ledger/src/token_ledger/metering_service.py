@@ -1,4 +1,4 @@
-"""At-least-once, out-of-order, idempotent LLM usage metering service.
+"""At-least-once, out-of-order, idempotent AI & OSS usage metering service.
 
 Guarantees:
 - Retrying the same `(idempotency_key, payload)` safely returns the original `UsageEvent`
@@ -8,6 +8,9 @@ Guarantees:
   `event_timestamp`, NOT ingestion time.
 - If `hold_id` is provided, usage ingestion atomically settles the pre-flight hold and posts
   the ledger journal inside a single ACID transaction.
+- Zero-cost local OSS telemetry events (e.g., `ollama/llama-3.2-3b` @ `$0.00`) are durably
+  recorded for FinOps observability without posting zero-amount ledger lines, keeping double-entry
+  and 5-assertion reconciliation strictly `CLEAN`.
 """
 
 from __future__ import annotations
@@ -18,11 +21,16 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
-from token_ledger.errors import EntityNotFoundError, IdempotencyConflictError
+from token_ledger.errors import (
+    EntityNotFoundError,
+    IdempotencyConflictError,
+    InvalidRequestError,
+    OrganizationFrozenError,
+)
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
     SYS_USAGE_REVENUE,
@@ -33,7 +41,7 @@ from token_ledger.ledger_service import (
     org_prepaid_account,
 )
 from token_ledger.models import Organization, UsageEvent
-from token_ledger.money import UsageCostBreakdown, compute_claude_usage_cost
+from token_ledger.money import UsageCostBreakdown, compute_usage_cost, nanos_to_usd_str
 from token_ledger.pricing_service import PricingService
 
 
@@ -52,22 +60,30 @@ def compute_payload_hash(
     model: str,
     input_tokens: int,
     output_tokens: int,
-    cache_creation_input_tokens: int,
-    cache_read_input_tokens: int,
-    tool_calls: int,
-    is_batch: bool,
-    hold_id: str | None,
-    event_timestamp: datetime | None,
+    reasoning_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    compute_ms: int = 0,
+    tool_calls: int = 0,
+    is_batch: bool = False,
+    hold_id: str | None = None,
+    event_timestamp: datetime | None = None,
+    deployment: str = "cloud-api",
+    provider: str | None = None,
 ) -> str:
     canonical = json.dumps(
         {
             "org_id": org_id,
             "request_id": request_id,
             "model": model,
+            "provider": provider,
+            "deployment": deployment,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
             "cache_creation_input_tokens": cache_creation_input_tokens,
             "cache_read_input_tokens": cache_read_input_tokens,
+            "compute_ms": compute_ms,
             "tool_calls": tool_calls,
             "is_batch": is_batch,
             "hold_id": hold_id,
@@ -110,14 +126,18 @@ class MeteringService:
         idempotency_key: str,
         request_id: str,
         model: str,
-        input_tokens: int,
-        output_tokens: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        reasoning_tokens: int = 0,
         cache_creation_input_tokens: int = 0,
         cache_read_input_tokens: int = 0,
+        compute_ms: int = 0,
         tool_calls: int = 0,
         is_batch: bool = False,
         hold_id: str | None = None,
         event_timestamp: datetime | None = None,
+        deployment: str = "cloud-api",
+        provider: str | None = None,
     ) -> MeteringResult:
         eff_ts = _norm(event_timestamp)
         payload_hash = compute_payload_hash(
@@ -126,25 +146,35 @@ class MeteringService:
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
+            compute_ms=compute_ms,
             tool_calls=tool_calls,
             is_batch=is_batch,
             hold_id=hold_id,
             event_timestamp=event_timestamp,
+            deployment=deployment,
+            provider=provider,
         )
 
         # Resolve effective-dated rate before entering write lock
         pv, rate = await self.pricing.resolve_rate(model, eff_ts)
-        breakdown = compute_claude_usage_cost(
-            rate,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_creation_input_tokens=cache_creation_input_tokens,
-            cache_read_input_tokens=cache_read_input_tokens,
-            tool_calls=tool_calls,
-            is_batch=is_batch,
-        )
+        resolved_provider = provider or pv.provider
+        try:
+            breakdown = compute_usage_cost(
+                rate,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+                compute_ms=compute_ms,
+                tool_calls=tool_calls,
+                is_batch=is_batch,
+            )
+        except ValueError as exc:
+            raise InvalidRequestError(str(exc)) from exc
 
         lock_keys = [
             org_id,
@@ -170,7 +200,11 @@ class MeteringService:
                     )
                 return MeteringResult(event=existing, idempotent_replay=True, breakdown=breakdown)
 
-            journal_id: str | None
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            journal_id: str | None = None
             if hold_id is not None:
                 _, journal_id = await self.holds.settle_hold_in_tx(
                     session,
@@ -180,12 +214,13 @@ class MeteringService:
                     effective_at=eff_ts,
                     expected_org_id=org_id,
                 )
+            elif breakdown.total_nanos == 0:
+                # Zero-cost local/OSS telemetry event (e.g., Ollama dev tier or 0-unit probe):
+                # verify org is active, record UsageEvent for observability, and omit 0-amount journal lines.
+                if org.is_frozen:
+                    raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+                journal_id = None
             else:
-                if breakdown.total_nanos == 0:
-                    # Zero-token event still needs an auditable zero-cost marker? Keep ledger strictly positive:
-                    # Post a 0-cost event only if total_nanos > 0; otherwise reject zero-unit billing events.
-                    raise ValueError("Usage event must have non-zero billable cost")
-
                 alloc = await self.credits.allocate_usage_funding_in_tx(
                     session,
                     org_id=org_id,
@@ -208,7 +243,7 @@ class MeteringService:
                 entry = await self.ledger.post_entry_in_tx(
                     session,
                     entry_type="USAGE_CHARGE",
-                    description=f"LLM usage charge {model} req={request_id}",
+                    description=f"AI usage charge {resolved_provider}/{model} ({deployment}) req={request_id}",
                     org_id=org_id,
                     reference_id=request_id,
                     idempotency_key=f"usage:{idempotency_key}",
@@ -217,9 +252,6 @@ class MeteringService:
                 )
                 journal_id = entry.id
 
-            org = await session.get(Organization, org_id)
-            if org is None:
-                raise EntityNotFoundError(f"Organization not found: {org_id}")
             org.cumulative_spend_nanos += breakdown.total_nanos
 
             ev = UsageEvent(
@@ -229,11 +261,15 @@ class MeteringService:
                 org_id=org_id,
                 request_id=request_id,
                 model=model,
+                provider=resolved_provider,
+                deployment=deployment,
                 pricing_version_id=pv.id,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
                 cache_creation_input_tokens=cache_creation_input_tokens,
                 cache_read_input_tokens=cache_read_input_tokens,
+                compute_ms=compute_ms,
                 tool_calls=tool_calls,
                 is_batch=is_batch,
                 computed_cost_nanos=breakdown.total_nanos,
@@ -244,3 +280,99 @@ class MeteringService:
             session.add(ev)
             await session.flush()
             return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)
+
+    async def get_usage_summary(self, *, org_id: str | None = None) -> dict[str, object]:
+        """Aggregate usage telemetry and spend across providers, models, and deployments."""
+        cost_sum = func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0).label("total_cost")
+        cnt_col = func.count(UsageEvent.id).label("event_count")
+        stmt = (
+            select(
+                UsageEvent.provider,
+                UsageEvent.model,
+                UsageEvent.deployment,
+                cnt_col,
+                func.coalesce(func.sum(UsageEvent.input_tokens), 0),
+                func.coalesce(func.sum(UsageEvent.output_tokens), 0),
+                func.coalesce(func.sum(UsageEvent.reasoning_tokens), 0),
+                func.coalesce(func.sum(UsageEvent.cache_creation_input_tokens), 0),
+                func.coalesce(func.sum(UsageEvent.cache_read_input_tokens), 0),
+                func.coalesce(func.sum(UsageEvent.compute_ms), 0),
+                func.coalesce(func.sum(UsageEvent.tool_calls), 0),
+                cost_sum,
+            )
+            .group_by(UsageEvent.provider, UsageEvent.model, UsageEvent.deployment)
+            .order_by(cost_sum.desc(), cnt_col.desc())
+        )
+        if org_id:
+            stmt = stmt.where(UsageEvent.org_id == org_id)
+
+        async with self.db.session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        groups: list[dict[str, object]] = []
+        tot_events = 0
+        tot_in = 0
+        tot_out = 0
+        tot_reas = 0
+        tot_cached = 0
+        tot_comp_ms = 0
+        tot_tools = 0
+        tot_cost = 0
+
+        for row in rows:
+            ev_count = int(row[3] or 0)
+            in_tok = int(row[4] or 0)
+            out_tok = int(row[5] or 0)
+            reas_tok = int(row[6] or 0)
+            cw_tok = int(row[7] or 0)
+            cr_tok = int(row[8] or 0)
+            cached_tok = cw_tok + cr_tok
+            comp_ms = int(row[9] or 0)
+            tools = int(row[10] or 0)
+            cost_nanos = int(row[11] or 0)
+
+            tot_events += ev_count
+            tot_in += in_tok
+            tot_out += out_tok
+            tot_reas += reas_tok
+            tot_cached += cached_tok
+            tot_comp_ms += comp_ms
+            tot_tools += tools
+            tot_cost += cost_nanos
+
+            groups.append(
+                {
+                    "provider": str(row[0]),
+                    "model": str(row[1]),
+                    "deployment": str(row[2]),
+                    "event_count": ev_count,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "reasoning_tokens": reas_tok,
+                    "cache_creation_input_tokens": cw_tok,
+                    "cache_read_input_tokens": cr_tok,
+                    "cached_tokens": cached_tok,
+                    "compute_ms": comp_ms,
+                    "tool_calls": tools,
+                    "total_cost_nanos": cost_nanos,
+                    "total_cost_nanos_str": str(cost_nanos),
+                    "total_cost_usd": nanos_to_usd_str(cost_nanos),
+                }
+            )
+
+        return {
+            "org_id": org_id,
+            "groups": groups,
+            "totals": {
+                "event_count": tot_events,
+                "input_tokens": tot_in,
+                "output_tokens": tot_out,
+                "reasoning_tokens": tot_reas,
+                "cached_tokens": tot_cached,
+                "compute_ms": tot_comp_ms,
+                "tool_calls": tot_tools,
+                "total_cost_nanos": tot_cost,
+                "total_cost_nanos_str": str(tot_cost),
+                "total_cost_usd": nanos_to_usd_str(tot_cost),
+            },
+        }

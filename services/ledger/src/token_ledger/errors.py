@@ -12,6 +12,16 @@ class TokenLedgerError(Exception):
         self.message = message
 
 
+class InvalidRequestError(TokenLedgerError, ValueError):
+    status_code = 400
+    error_code = "invalid_request"
+
+
+class PricingConflictError(TokenLedgerError):
+    status_code = 409
+    error_code = "pricing_interval_conflict"
+
+
 class UnbalancedEntryError(TokenLedgerError):
     status_code = 500
     error_code = "unbalanced_journal_entry"

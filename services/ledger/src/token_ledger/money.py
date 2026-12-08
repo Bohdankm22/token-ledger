@@ -1,9 +1,10 @@
-"""Exact integer nanodollar arithmetic — zero floating-point drift in billing math.
+"""Exact integer nanodollar arithmetic for universal AI & OSS model billing — zero float drift.
 
 1 USD = 1,000,000,000 nanodollars (1e9).
 1 USD cent = 10,000,000 nanodollars (1e7).
 $1.00 per 1,000,000 tokens = 1,000 nanodollars per token.
-$0.08 per 1,000,000 tokens = 80 nanodollars per token (exact integer even after 50% batch discount = 40).
+$0.08 per 1,000,000 tokens = 80 nanodollars per token (40 nanos after 50% batch discount).
+$3.60 per GPU-hour (H100) = $0.001 per GPU-second = 1,000 nanodollars per millisecond.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 NANO_PER_USD = 1_000_000_000
 NANO_PER_CENT = 10_000_000
+MS_PER_HOUR = 3_600_000
 BPS_DENOMINATOR = 10_000
 
 
@@ -51,6 +53,29 @@ def usd_per_mtok_to_nanos_per_token(usd_per_million_tokens: str | Decimal | int)
     return int(scaled)
 
 
+def usd_per_hour_to_nanos_per_ms(usd_per_hour: str | Decimal | int) -> int:
+    """Convert '$X per GPU/compute hour' to exact integer nanodollars per millisecond.
+
+    Example: $3.60 / GPU-hr = 3,600,000,000 nanos / 3,600,000 ms = 1,000 nanos/ms.
+    """
+    if isinstance(usd_per_hour, float):
+        raise TypeError("Pass str, int, or Decimal for hourly compute pricing.")
+    dec = Decimal(str(usd_per_hour))
+    scaled = ((dec * Decimal(NANO_PER_USD)) / Decimal(MS_PER_HOUR)).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    )
+    return int(scaled)
+
+
+def usd_per_sec_to_nanos_per_ms(usd_per_second: str | Decimal | int) -> int:
+    """Convert '$X per GPU/compute second' to exact integer nanodollars per millisecond."""
+    if isinstance(usd_per_second, float):
+        raise TypeError("Pass str, int, or Decimal for per-second compute pricing.")
+    dec = Decimal(str(usd_per_second))
+    scaled = (dec * Decimal(1_000_000)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return int(scaled)
+
+
 def apply_bps(amount_nanos: int, bps: int) -> int:
     """Apply basis-points multiplier (e.g., 5000 bps = 50%, 20000 bps = 2.0x) with half-up integer rounding."""
     if amount_nanos < 0 or bps < 0:
@@ -63,12 +88,17 @@ class TokenPricingRate:
     model: str
     input_nanos_per_token: int
     output_nanos_per_token: int
-    cache_write_nanos_per_token: int
-    cache_read_nanos_per_token: int
+    cache_write_nanos_per_token: int = 0
+    cache_read_nanos_per_token: int = 0
+    reasoning_nanos_per_token: int = 0
+    compute_nanos_per_ms: int = 0
+    request_base_nanos: int = 0
     tool_call_nanos: int = 0
     batch_discount_bps: int = 5000
     long_context_threshold: int = 200_000
     long_context_multiplier_bps: int = 20_000
+    provider: str = "custom"
+    billing_mode: str = "PER_TOKEN"
 
 
 @dataclass(frozen=True)
@@ -81,31 +111,40 @@ class UsageCostBreakdown:
     long_context_applied: bool
     batch_discount_applied: bool
     total_nanos: int
+    reasoning_nanos: int = 0
+    compute_nanos: int = 0
+    request_base_nanos: int = 0
 
 
-def compute_claude_usage_cost(
+def compute_usage_cost(
     rate: TokenPricingRate,
     *,
     input_tokens: int,
     output_tokens: int,
+    reasoning_tokens: int = 0,
     cache_creation_input_tokens: int = 0,
     cache_read_input_tokens: int = 0,
+    compute_ms: int = 0,
     tool_calls: int = 0,
     is_batch: bool = False,
 ) -> UsageCostBreakdown:
-    """Compute exact nanodollar cost for an Anthropic Messages API usage payload.
+    """Compute exact nanodollar cost across any frontier LLM or self-hosted OSS model.
 
-    Follows Claude API pricing mechanics:
-    - Prompt cache writes (typically 1.25x input) and cache reads (typically 0.1x input) priced separately.
-    - Long-context tier multiplier applies to token costs when total prompt tokens exceed threshold.
-    - Batch API applies batch_discount_bps (50% off token rates).
-    - Tool calls (e.g., web search) billed per unit.
+    Supports all three AI billing models in pure integer arithmetic:
+    - Per-token APIs (OpenAI, Anthropic, Gemini, Bedrock, Together, Fireworks, DeepSeek, vLLM):
+      input, output, reasoning/thinking tokens, cache writes, cache reads, optional long-context
+      tier multiplier (`long_context_threshold > 0`), and Batch API discounts.
+    - Per-second / GPU-time OSS deployments (self-hosted vLLM, Ollama, TGI, Modal, RunPod, Triton):
+      `compute_ms * compute_nanos_per_ms` + optional `request_base_nanos`.
+    - Hybrid token + GPU-time + tool-call workloads.
     """
     for name, val in [
         ("input_tokens", input_tokens),
         ("output_tokens", output_tokens),
+        ("reasoning_tokens", reasoning_tokens),
         ("cache_creation_input_tokens", cache_creation_input_tokens),
         ("cache_read_input_tokens", cache_read_input_tokens),
+        ("compute_ms", compute_ms),
         ("tool_calls", tool_calls),
     ]:
         if val < 0:
@@ -116,15 +155,25 @@ def compute_claude_usage_cost(
         rate.long_context_threshold > 0 and total_prompt_tokens > rate.long_context_threshold
     )
 
+    effective_reasoning_rate = (
+        rate.reasoning_nanos_per_token
+        if rate.reasoning_nanos_per_token > 0
+        else rate.output_nanos_per_token
+    )
+
     in_cost = input_tokens * rate.input_nanos_per_token
     out_cost = output_tokens * rate.output_nanos_per_token
+    reas_cost = reasoning_tokens * effective_reasoning_rate
     cw_cost = cache_creation_input_tokens * rate.cache_write_nanos_per_token
     cr_cost = cache_read_input_tokens * rate.cache_read_nanos_per_token
+    comp_cost = compute_ms * rate.compute_nanos_per_ms
+    base_cost = rate.request_base_nanos
     tool_cost = tool_calls * rate.tool_call_nanos
 
     if long_context:
         in_cost = apply_bps(in_cost, rate.long_context_multiplier_bps)
         out_cost = apply_bps(out_cost, rate.long_context_multiplier_bps)
+        reas_cost = apply_bps(reas_cost, rate.long_context_multiplier_bps)
         cw_cost = apply_bps(cw_cost, rate.long_context_multiplier_bps)
         cr_cost = apply_bps(cr_cost, rate.long_context_multiplier_bps)
 
@@ -132,17 +181,26 @@ def compute_claude_usage_cost(
         keep_bps = BPS_DENOMINATOR - rate.batch_discount_bps
         in_cost = apply_bps(in_cost, keep_bps)
         out_cost = apply_bps(out_cost, keep_bps)
+        reas_cost = apply_bps(reas_cost, keep_bps)
         cw_cost = apply_bps(cw_cost, keep_bps)
         cr_cost = apply_bps(cr_cost, keep_bps)
+        comp_cost = apply_bps(comp_cost, keep_bps)
 
-    total = in_cost + out_cost + cw_cost + cr_cost + tool_cost
+    total = in_cost + out_cost + reas_cost + cw_cost + cr_cost + comp_cost + base_cost + tool_cost
     return UsageCostBreakdown(
         input_nanos=in_cost,
         output_nanos=out_cost,
+        reasoning_nanos=reas_cost,
         cache_write_nanos=cw_cost,
         cache_read_nanos=cr_cost,
+        compute_nanos=comp_cost,
+        request_base_nanos=base_cost,
         tool_call_nanos=tool_cost,
         long_context_applied=long_context,
         batch_discount_applied=is_batch,
         total_nanos=total,
     )
+
+
+# Backward-compatible alias for earlier callers and tests
+compute_claude_usage_cost = compute_usage_cost

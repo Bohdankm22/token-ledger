@@ -27,6 +27,7 @@ from token_ledger.errors import (
     HoldOwnershipError,
     InsufficientCreditsError,
     InvalidHoldStateError,
+    InvalidRequestError,
     OrganizationFrozenError,
     SpendCapExceededError,
 )
@@ -73,9 +74,11 @@ class HoldsService:
         idempotency_key: str,
         ttl_seconds: int | None = None,
         now: datetime | None = None,
+        provider: str = "custom",
+        deployment: str | None = None,
     ) -> CreditHold:
         if estimated_max_nanos <= 0:
-            raise ValueError("estimated_max_nanos must be positive")
+            raise InvalidRequestError("estimated_max_nanos must be positive")
 
         ts = _norm(now) if now is not None else _utcnow()
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
@@ -173,6 +176,8 @@ class HoldsService:
                 idempotency_key=idempotency_key,
                 org_id=org_id,
                 model=model,
+                provider=provider,
+                deployment=deployment,
                 held_nanos=estimated_max_nanos,
                 held_prepaid_nanos=held_prepaid_nanos,
                 held_postpaid_nanos=held_postpaid_nanos,
@@ -198,7 +203,7 @@ class HoldsService:
     ) -> tuple[CreditHold, str | None]:
         """Atomically settle an ACTIVE hold inside an existing transaction."""
         if actual_cost_nanos < 0:
-            raise ValueError("actual_cost_nanos cannot be negative")
+            raise InvalidRequestError("actual_cost_nanos cannot be negative")
 
         ts = _norm(effective_at) if effective_at is not None else _utcnow()
         stmt = select(CreditHold).where(CreditHold.id == hold_id)

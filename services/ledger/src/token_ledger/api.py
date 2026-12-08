@@ -9,6 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import InvalidOperation
 
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,7 +19,12 @@ from sqlalchemy import func, select
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
-from token_ledger.errors import DemoDisabledError, TokenLedgerError
+from token_ledger.errors import (
+    DemoDisabledError,
+    InvalidRequestError,
+    PricingNotFoundError,
+    TokenLedgerError,
+)
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import LedgerService
 from token_ledger.metering_service import MeteringService
@@ -31,12 +37,13 @@ from token_ledger.models import (
     StripeEvent,
     UsageEvent,
 )
-from token_ledger.money import nanos_to_usd_str, usd_to_nanos
+from token_ledger.money import NANO_PER_CENT, nanos_to_usd_str, usd_to_nanos
 from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
     CreateOrgRequest,
     DemoStripeWebhookRequest,
+    EstimateCostRequest,
     GrantCreditsRequest,
     IngestUsageRequest,
     PlaceHoldRequest,
@@ -60,6 +67,15 @@ class LedgerContainer:
     reconciliation: ReconciliationService
 
 
+def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
+    try:
+        return usd_to_nanos(value)
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise InvalidRequestError(
+            f"Invalid USD decimal string for '{field_name}': {value!r}"
+        ) from exc
+
+
 def build_container(cfg: Settings | None = None) -> LedgerContainer:
     c = cfg or settings
     db = Database(c.database_url)
@@ -68,7 +84,12 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
     pricing = PricingService(db)
     metering = MeteringService(db, ledger, credits, holds, pricing)
-    stripe = StripeService(db, ledger, webhook_secret=c.stripe_webhook_secret)
+    stripe = StripeService(
+        db,
+        ledger,
+        webhook_secret=c.stripe_webhook_secret,
+        require_custom_secret=(c.app_env.strip().lower() == "production"),
+    )
     reconciliation = ReconciliationService(db, ledger)
     return LedgerContainer(
         db=db,
@@ -153,11 +174,17 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     # --- Organizations & Credits ---
     @app.post("/v1/orgs", status_code=201)
     async def create_org(body: CreateOrgRequest) -> dict[str, object]:
+        spend_limit_nanos = _parse_usd_nanos(body.spend_limit_usd, "spend_limit_usd")
+        postpaid_limit_nanos = _parse_usd_nanos(
+            body.postpaid_credit_limit_usd, "postpaid_credit_limit_usd"
+        )
+        if spend_limit_nanos < 0 or postpaid_limit_nanos < 0:
+            raise InvalidRequestError("spend_limit_usd and postpaid_credit_limit_usd must be >= 0.")
         org = await container.ledger.create_organization(
             org_id=body.org_id,
             name=body.name,
-            spend_limit_nanos=usd_to_nanos(body.spend_limit_usd),
-            postpaid_credit_limit_nanos=usd_to_nanos(body.postpaid_credit_limit_usd),
+            spend_limit_nanos=spend_limit_nanos,
+            postpaid_credit_limit_nanos=postpaid_limit_nanos,
             soft_alert_threshold_bps=body.soft_alert_threshold_bps,
         )
         return {
@@ -208,7 +235,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     async def grant_credits(org_id: str, body: GrantCreditsRequest) -> dict[str, object]:
         grant = await container.credits.grant_credits(
             org_id=org_id,
-            amount_nanos=usd_to_nanos(body.amount_usd),
+            amount_nanos=_parse_usd_nanos(body.amount_usd, "amount_usd"),
             grant_type=body.grant_type,
             expires_at=body.expires_at,
             idempotency_key=body.idempotency_key,
@@ -247,17 +274,49 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     # --- Pre-Flight Credit Holds ---
     @app.post("/v1/holds", status_code=201)
     async def place_hold(body: PlaceHoldRequest) -> dict[str, object]:
+        resolved_provider = body.provider
+        if body.estimated_max_usd is not None:
+            estimated_nanos = _parse_usd_nanos(body.estimated_max_usd, "estimated_max_usd")
+            if resolved_provider is None:
+                try:
+                    pv, _ = await container.pricing.resolve_rate(body.model, datetime.now(UTC))
+                    resolved_provider = pv.provider
+                except PricingNotFoundError:
+                    resolved_provider = "custom"
+        else:
+            pv, est = await container.pricing.estimate_cost(
+                body.model,
+                input_tokens=body.estimated_input_tokens,
+                output_tokens=body.max_output_tokens,
+                reasoning_tokens=body.estimated_reasoning_tokens,
+                compute_ms=body.estimated_compute_ms,
+                tool_calls=body.tool_calls,
+                is_batch=body.is_batch,
+            )
+            estimated_nanos = est.total_nanos
+            if estimated_nanos <= 0:
+                raise InvalidRequestError(
+                    "Auto-estimated hold cost is $0.00; supply estimated_max_usd or non-zero "
+                    "token/compute bounds for a billable model."
+                )
+            if resolved_provider is None:
+                resolved_provider = pv.provider
+
         hold = await container.holds.place_hold(
             org_id=body.org_id,
             model=body.model,
-            estimated_max_nanos=usd_to_nanos(body.estimated_max_usd),
+            estimated_max_nanos=estimated_nanos,
             idempotency_key=body.idempotency_key,
             ttl_seconds=body.ttl_seconds,
+            provider=resolved_provider or "custom",
+            deployment=body.deployment,
         )
         return {
             "hold_id": hold.id,
             "org_id": hold.org_id,
             "model": hold.model,
+            "provider": hold.provider,
+            "deployment": hold.deployment,
             "status": hold.status,
             "held_nanos": hold.held_nanos,
             "held_nanos_str": str(hold.held_nanos),
@@ -309,6 +368,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "hold_id": h.id,
                     "org_id": h.org_id,
                     "model": h.model,
+                    "provider": h.provider,
+                    "deployment": h.deployment,
                     "status": h.status,
                     "held_nanos": h.held_nanos,
                     "held_nanos_str": str(h.held_nanos),
@@ -338,11 +399,19 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 {
                     "id": v.id,
                     "model": v.model,
+                    "provider": v.provider,
+                    "billing_mode": v.billing_mode,
                     "input_nanos_per_token": v.input_nanos_per_token,
                     "output_nanos_per_token": v.output_nanos_per_token,
                     "cache_write_nanos_per_token": v.cache_write_nanos_per_token,
                     "cache_read_nanos_per_token": v.cache_read_nanos_per_token,
+                    "reasoning_nanos_per_token": v.reasoning_nanos_per_token,
+                    "compute_nanos_per_ms": v.compute_nanos_per_ms,
+                    "request_base_nanos": v.request_base_nanos,
+                    "tool_call_nanos": v.tool_call_nanos,
                     "batch_discount_bps": v.batch_discount_bps,
+                    "long_context_threshold": v.long_context_threshold,
+                    "long_context_multiplier_bps": v.long_context_multiplier_bps,
                     "effective_from": v.effective_from.isoformat(),
                     "effective_to": v.effective_to.isoformat() if v.effective_to else None,
                 }
@@ -354,18 +423,63 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     async def publish_pricing(body: PublishPricingRequest) -> dict[str, object]:
         pv = await container.pricing.publish_pricing_version(
             model=body.model,
+            provider=body.provider,
+            billing_mode=body.billing_mode,
             input_usd_per_mtok=body.input_usd_per_mtok,
             output_usd_per_mtok=body.output_usd_per_mtok,
             cache_write_usd_per_mtok=body.cache_write_usd_per_mtok,
             cache_read_usd_per_mtok=body.cache_read_usd_per_mtok,
+            reasoning_usd_per_mtok=body.reasoning_usd_per_mtok,
+            compute_usd_per_hour=body.compute_usd_per_hour,
+            request_base_usd=body.request_base_usd,
             tool_call_usd=body.tool_call_usd,
             batch_discount_bps=body.batch_discount_bps,
+            long_context_threshold=body.long_context_threshold,
+            long_context_multiplier_bps=body.long_context_multiplier_bps,
             effective_from=body.effective_from,
         )
         return {
             "pricing_version_id": pv.id,
             "model": pv.model,
+            "provider": pv.provider,
+            "billing_mode": pv.billing_mode,
             "effective_from": pv.effective_from.isoformat(),
+        }
+
+    @app.post("/v1/pricing/estimate")
+    async def estimate_pricing(body: EstimateCostRequest) -> dict[str, object]:
+        pv, bd = await container.pricing.estimate_cost(
+            body.model,
+            input_tokens=body.input_tokens,
+            output_tokens=body.output_tokens,
+            reasoning_tokens=body.reasoning_tokens,
+            cache_creation_input_tokens=body.cache_creation_input_tokens,
+            cache_read_input_tokens=body.cache_read_input_tokens,
+            compute_ms=body.compute_ms,
+            tool_calls=body.tool_calls,
+            is_batch=body.is_batch,
+            as_of=body.as_of,
+        )
+        return {
+            "model": pv.model,
+            "provider": pv.provider,
+            "billing_mode": pv.billing_mode,
+            "pricing_version_id": pv.id,
+            "estimated_cost_nanos": bd.total_nanos,
+            "estimated_cost_nanos_str": str(bd.total_nanos),
+            "estimated_cost_usd": nanos_to_usd_str(bd.total_nanos),
+            "breakdown": {
+                "input_nanos": bd.input_nanos,
+                "output_nanos": bd.output_nanos,
+                "reasoning_nanos": bd.reasoning_nanos,
+                "cache_write_nanos": bd.cache_write_nanos,
+                "cache_read_nanos": bd.cache_read_nanos,
+                "compute_nanos": bd.compute_nanos,
+                "request_base_nanos": bd.request_base_nanos,
+                "tool_call_nanos": bd.tool_call_nanos,
+                "long_context_applied": bd.long_context_applied,
+                "batch_discount_applied": bd.batch_discount_applied,
+            },
         }
 
     @app.post("/v1/usage/events", status_code=201)
@@ -375,10 +489,14 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             idempotency_key=body.idempotency_key,
             request_id=body.request_id,
             model=body.model,
+            provider=body.provider,
+            deployment=body.deployment,
             input_tokens=body.input_tokens,
             output_tokens=body.output_tokens,
+            reasoning_tokens=body.reasoning_tokens,
             cache_creation_input_tokens=body.cache_creation_input_tokens,
             cache_read_input_tokens=body.cache_read_input_tokens,
+            compute_ms=body.compute_ms,
             tool_calls=body.tool_calls,
             is_batch=body.is_batch,
             hold_id=body.hold_id,
@@ -387,6 +505,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {
             "event_id": res.event.id,
             "idempotent_replay": res.idempotent_replay,
+            "model": res.event.model,
+            "provider": res.event.provider,
+            "deployment": res.event.deployment,
             "pricing_version_id": res.event.pricing_version_id,
             "computed_cost_nanos": res.event.computed_cost_nanos,
             "computed_cost_nanos_str": str(res.event.computed_cost_nanos),
@@ -395,9 +516,15 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "hold_id": res.event.hold_id,
         }
 
+    @app.get("/v1/usage/summary")
+    async def get_usage_summary(org_id: str | None = None) -> dict[str, object]:
+        return await container.metering.get_usage_summary(org_id=org_id)
+
     @app.get("/v1/usage/events")
     async def list_usage_events(
         org_id: str | None = None,
+        provider: str | None = None,
+        deployment: str | None = None,
         limit: int = Query(default=40, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
@@ -410,6 +537,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
             if org_id:
                 stmt = stmt.where(UsageEvent.org_id == org_id)
+            if provider:
+                stmt = stmt.where(UsageEvent.provider == provider)
+            if deployment:
+                stmt = stmt.where(UsageEvent.deployment == deployment)
             rows = (await session.execute(stmt)).scalars().all()
         return {
             "events": [
@@ -419,11 +550,15 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "org_id": ev.org_id,
                     "request_id": ev.request_id,
                     "model": ev.model,
+                    "provider": ev.provider,
+                    "deployment": ev.deployment,
                     "pricing_version_id": ev.pricing_version_id,
                     "input_tokens": ev.input_tokens,
                     "output_tokens": ev.output_tokens,
+                    "reasoning_tokens": ev.reasoning_tokens,
                     "cache_creation_input_tokens": ev.cache_creation_input_tokens,
                     "cache_read_input_tokens": ev.cache_read_input_tokens,
+                    "compute_ms": ev.compute_ms,
                     "tool_calls": ev.tool_calls,
                     "is_batch": ev.is_batch,
                     "computed_cost_nanos": ev.computed_cost_nanos,
@@ -462,7 +597,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     @app.post("/v1/reconciliation/run")
     async def run_reconciliation(body: RunReconciliationRequest | None = None) -> dict[str, object]:
         ext = (
-            usd_to_nanos(body.external_stripe_net_settled_usd)
+            _parse_usd_nanos(
+                body.external_stripe_net_settled_usd, "external_stripe_net_settled_usd"
+            )
             if body and body.external_stripe_net_settled_usd is not None
             else None
         )
@@ -598,10 +735,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     async def demo_stripe_webhook(body: DemoStripeWebhookRequest) -> dict[str, object]:
         if not c.enable_demo_endpoints:
             raise DemoDisabledError("Demo endpoints are disabled in this environment.")
-        nanos = usd_to_nanos(body.amount_usd)
-        amount_cents = round(nanos / 10_000_000)
+        nanos = _parse_usd_nanos(body.amount_usd, "amount_usd")
+        amount_cents = (nanos + NANO_PER_CENT // 2) // NANO_PER_CENT
         if amount_cents <= 0:
-            raise ValueError("amount_usd must be at least $0.01")
+            raise InvalidRequestError("amount_usd must be at least $0.01")
         ev_id = body.event_id or f"evt_qa_{uuid.uuid4().hex[:10]}"
         obj_field = (
             "amount_paid"

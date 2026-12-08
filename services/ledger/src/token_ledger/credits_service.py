@@ -13,6 +13,7 @@ from token_ledger.db import Database
 from token_ledger.errors import (
     EntityNotFoundError,
     InsufficientCreditsError,
+    InvalidRequestError,
     OrganizationFrozenError,
     SpendCapExceededError,
 )
@@ -72,9 +73,9 @@ class CreditsService:
         effective_at: datetime | None = None,
     ) -> CreditGrant:
         if amount_nanos <= 0:
-            raise ValueError("Grant amount must be positive")
+            raise InvalidRequestError("Grant amount must be positive")
         if grant_type not in ("PREPAID", "PROMOTIONAL"):
-            raise ValueError(f"Unsupported grant_type: {grant_type}")
+            raise InvalidRequestError(f"Unsupported grant_type: {grant_type}")
 
         debit_account = SYS_PROMO_EXPENSE if grant_type == "PROMOTIONAL" else SYS_STRIPE_CLEARING
         credit_account = org_prepaid_account(org_id)

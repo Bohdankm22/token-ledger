@@ -25,7 +25,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
-from token_ledger.errors import EntityNotFoundError, WebhookSignatureError
+from token_ledger.errors import EntityNotFoundError, InvalidRequestError, WebhookSignatureError
 from token_ledger.ledger_service import (
     SYS_CHARGEBACK_LOSS,
     SYS_REFUND_CONTRA_REVENUE,
@@ -99,10 +99,18 @@ class StripeWebhookResult:
 
 
 class StripeService:
-    def __init__(self, db: Database, ledger: LedgerService, webhook_secret: str) -> None:
+    def __init__(
+        self,
+        db: Database,
+        ledger: LedgerService,
+        webhook_secret: str,
+        *,
+        require_custom_secret: bool = False,
+    ) -> None:
         self.db = db
         self.ledger = ledger
         self.webhook_secret = webhook_secret
+        self.require_custom_secret = require_custom_secret
 
     async def _lock_prepaid_grants(self, session: AsyncSession, org_id: str) -> list[CreditGrant]:
         stmt = (
@@ -162,15 +170,22 @@ class StripeService:
         signature_header: str,
         skip_timestamp_check: bool = False,
     ) -> StripeWebhookResult:
+        if self.require_custom_secret and self.webhook_secret in ("", "whsec_local_dev_secret"):
+            raise WebhookSignatureError(
+                "Production environment requires a non-default STRIPE_WEBHOOK_SECRET."
+            )
         verify_stripe_signature(
             raw_body,
             signature_header,
             self.webhook_secret,
             tolerance_seconds=0 if skip_timestamp_check else 300,
         )
-        payload = json.loads(raw_body.decode("utf-8"))
-        stripe_event_id = str(payload["id"])
-        event_type = str(payload["type"])
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+            stripe_event_id = str(payload["id"])
+            event_type = str(payload["type"])
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise InvalidRequestError(f"Malformed Stripe webhook payload: {exc}") from exc
         data_obj = payload.get("data", {}).get("object", {})
         metadata = data_obj.get("metadata", {}) or {}
         org_id = metadata.get("org_id")
@@ -184,11 +199,11 @@ class StripeService:
         )
         amount_nanos = cents_to_nanos(amount_cents)
         if amount_nanos <= 0:
-            raise ValueError(
+            raise InvalidRequestError(
                 f"Stripe event {stripe_event_id} has non-positive amount: {amount_cents}"
             )
         if not org_id:
-            raise ValueError(f"Stripe event {stripe_event_id} missing metadata.org_id")
+            raise InvalidRequestError(f"Stripe event {stripe_event_id} missing metadata.org_id")
 
         lock_keys = [
             f"stripe:{stripe_event_id}",
@@ -387,7 +402,7 @@ class StripeService:
                 if clawback_prepaid > 0:
                     self._cut_grants(prepaid_grants, clawback_prepaid)
             else:
-                raise ValueError(f"Unsupported Stripe event type: {event_type}")
+                raise InvalidRequestError(f"Unsupported Stripe event type: {event_type}")
 
             rec = StripeEvent(
                 id=f"se_{uuid.uuid4().hex[:16]}",

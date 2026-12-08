@@ -159,6 +159,8 @@ class CreditHold(Base):
     idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom")
+    deployment: Mapped[str | None] = mapped_column(String(128), nullable=True)
     held_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     held_prepaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     held_postpaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -197,10 +199,15 @@ class PricingVersion(Base):
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     model: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom", index=True)
+    billing_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="PER_TOKEN")
     input_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
     output_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cache_write_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cache_read_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reasoning_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    compute_nanos_per_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    request_base_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     tool_call_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     batch_discount_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=5000)
     long_context_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=200_000)
@@ -214,10 +221,17 @@ class PricingVersion(Base):
     )
 
     __table_args__ = (
+        CheckConstraint(
+            "billing_mode IN ('PER_TOKEN', 'PER_SECOND', 'HYBRID')",
+            name="ck_pv_billing_mode",
+        ),
         CheckConstraint("input_nanos_per_token >= 0", name="ck_pv_input_nonneg"),
         CheckConstraint("output_nanos_per_token >= 0", name="ck_pv_output_nonneg"),
         CheckConstraint("cache_write_nanos_per_token >= 0", name="ck_pv_cw_nonneg"),
         CheckConstraint("cache_read_nanos_per_token >= 0", name="ck_pv_cr_nonneg"),
+        CheckConstraint("reasoning_nanos_per_token >= 0", name="ck_pv_reasoning_nonneg"),
+        CheckConstraint("compute_nanos_per_ms >= 0", name="ck_pv_compute_nonneg"),
+        CheckConstraint("request_base_nanos >= 0", name="ck_pv_req_base_nonneg"),
         CheckConstraint("tool_call_nanos >= 0", name="ck_pv_tool_nonneg"),
         CheckConstraint("batch_discount_bps BETWEEN 0 AND 10000", name="ck_pv_batch_bps"),
         Index("idx_pricing_versions_lookup", "model", "effective_from", "effective_to"),
@@ -233,13 +247,17 @@ class UsageEvent(Base):
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
     request_id: Mapped[str] = mapped_column(String(256), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom", index=True)
+    deployment: Mapped[str] = mapped_column(String(128), nullable=False, default="cloud-api")
     pricing_version_id: Mapped[str] = mapped_column(
         ForeignKey("pricing_versions.id"), nullable=False
     )
     input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    reasoning_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     cache_creation_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     cache_read_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    compute_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     tool_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     is_batch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     computed_cost_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -255,11 +273,14 @@ class UsageEvent(Base):
     __table_args__ = (
         CheckConstraint("input_tokens >= 0", name="ck_usage_in_nonneg"),
         CheckConstraint("output_tokens >= 0", name="ck_usage_out_nonneg"),
+        CheckConstraint("reasoning_tokens >= 0", name="ck_usage_reasoning_nonneg"),
         CheckConstraint("cache_creation_input_tokens >= 0", name="ck_usage_cw_nonneg"),
         CheckConstraint("cache_read_input_tokens >= 0", name="ck_usage_cr_nonneg"),
+        CheckConstraint("compute_ms >= 0", name="ck_usage_compute_nonneg"),
         CheckConstraint("tool_calls >= 0", name="ck_usage_tools_nonneg"),
         CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
         Index("idx_usage_org_time", "org_id", "event_timestamp"),
+        Index("idx_usage_provider_model", "provider", "model", "deployment"),
     )
 
 
