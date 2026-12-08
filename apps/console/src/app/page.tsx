@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Cpu,
   CreditCard,
   Flame,
   Hourglass,
@@ -30,7 +31,21 @@ import {
   type PricingVersionItem,
   type ReconciliationResult,
   type UsageEventItem,
+  type UsageSummaryResponse,
 } from "@/lib/api";
+
+const FALLBACK_MODELS = [
+  "gpt-4.1",
+  "o4-mini",
+  "claude-sonnet-4-5",
+  "claude-opus-4-5",
+  "claude-haiku-4-5",
+  "gemini-2.5-pro",
+  "deepseek-r1",
+  "meta-llama/llama-3.3-70b-instruct",
+  "oss/llama-3.3-70b-vllm-h100",
+  "ollama/llama-3.2-3b",
+];
 
 function formatShortTime(iso: string): string {
   try {
@@ -44,6 +59,12 @@ function formatShortTime(iso: string): string {
   }
 }
 
+function formatGpuHourlyFromNanosPerMs(nanosPerMs: number): string {
+  // 1 hour = 3,600,000 ms; 1 USD = 1,000,000,000 nanos -> nanosPerMs * 3.6 / 1000 USD/hr
+  const nanosPerHour = BigInt(Math.trunc(nanosPerMs)) * 3_600_000n;
+  return `${formatNanosUsd(nanosPerHour)}/GPU-hr`;
+}
+
 function StatusBadge({ status }: { status: string }) {
   const styles: Record<string, string> = {
     ACTIVE: "bg-amber-500/15 text-amber-300 border-amber-500/30",
@@ -53,6 +74,9 @@ function StatusBadge({ status }: { status: string }) {
     CLEAN: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
     DISCREPANCY_FOUND: "bg-rose-500/15 text-rose-300 border-rose-500/30",
     FROZEN: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+    PER_TOKEN: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+    PER_SECOND: "bg-purple-500/15 text-purple-300 border-purple-500/30",
+    HYBRID: "bg-amber-500/15 text-amber-300 border-amber-500/30",
   };
   return (
     <span
@@ -65,7 +89,7 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
-type ActivityTab = "holds" | "usage" | "recon";
+type ActivityTab = "holds" | "usage" | "finops" | "recon";
 type WorkbenchTab = "org_grant" | "hold_usage" | "stripe";
 
 export default function ConsolePage() {
@@ -75,6 +99,7 @@ export default function ConsolePage() {
   const [selectedOrgDetail, setSelectedOrgDetail] = useState<OrgDetail | null>(null);
   const [holds, setHolds] = useState<HoldItem[]>([]);
   const [usageEvents, setUsageEvents] = useState<UsageEventItem[]>([]);
+  const [usageSummary, setUsageSummary] = useState<UsageSummaryResponse | null>(null);
   const [reconRuns, setReconRuns] = useState<ReconciliationResult[]>([]);
   const [entries, setEntries] = useState<JournalEntryItem[]>([]);
   const [pricing, setPricing] = useState<PricingVersionItem[]>([]);
@@ -94,11 +119,15 @@ export default function ConsolePage() {
   const [grantType, setGrantType] = useState<"PREPAID" | "PROMOTIONAL">("PROMOTIONAL");
   const [grantExpiryDays, setGrantExpiryDays] = useState("7");
 
-  const [holdModel, setHoldModel] = useState("claude-sonnet-4-5");
-  const [holdMaxUsd, setHoldMaxUsd] = useState("1.50");
+  const [holdModel, setHoldModel] = useState("o4-mini");
+  const [deploymentTag, setDeploymentTag] = useState("cloud-api");
+  const [autoEstimateHold, setAutoEstimateHold] = useState(true);
+  const [holdMaxUsd, setHoldMaxUsd] = useState("0.50");
   const [usageInputTok, setUsageInputTok] = useState("25000");
   const [usageOutputTok, setUsageOutputTok] = useState("4000");
+  const [usageReasoningTok, setUsageReasoningTok] = useState("2000");
   const [usageCacheReadTok, setUsageCacheReadTok] = useState("50000");
+  const [usageComputeMs, setUsageComputeMs] = useState("3500");
   const [usageIsBatch, setUsageIsBatch] = useState(false);
 
   const [stripeEventType, setStripeEventType] = useState("invoice.paid");
@@ -115,12 +144,13 @@ export default function ConsolePage() {
     async (orgToInspect?: string | null) => {
       try {
         setError(null);
-        const [ov, orgRes, holdsRes, usageRes, reconRes, entriesRes, pricingRes] =
+        const [ov, orgRes, holdsRes, usageRes, finopsRes, reconRes, entriesRes, pricingRes] =
           await Promise.all([
             api.getOverview(),
             api.listOrgs(),
             api.listHolds(20),
             api.listUsageEvents(20),
+            api.getUsageSummary(),
             api.listReconRuns(12),
             api.listEntries(25),
             api.listPricing(),
@@ -129,6 +159,7 @@ export default function ConsolePage() {
         setOrgs(orgRes.orgs);
         setHolds(holdsRes.holds);
         setUsageEvents(usageRes.events);
+        setUsageSummary(finopsRes);
         setReconRuns(reconRes.runs);
         if (reconRes.runs[0]) {
           setRecon(reconRes.runs[0]);
@@ -210,9 +241,12 @@ export default function ConsolePage() {
           idempotency_key: `qa_settle_${hold.hold_id}_${Date.now()}`,
           request_id: `req_qa_${Date.now()}`,
           model: hold.model,
+          deployment: hold.deployment ?? deploymentTag,
           input_tokens: Number(usageInputTok) || 10_000,
           output_tokens: Number(usageOutputTok) || 2_000,
+          reasoning_tokens: Number(usageReasoningTok) || 0,
           cache_read_input_tokens: Number(usageCacheReadTok) || 0,
+          compute_ms: Number(usageComputeMs) || 0,
           is_batch: usageIsBatch,
           hold_id: hold.hold_id,
         }),
@@ -242,6 +276,22 @@ export default function ConsolePage() {
     "0";
 
   const activeOrgForForms = selectedOrgId || newOrgId;
+  const activePricingOptions =
+    pricing.length > 0
+      ? pricing.filter((p) => !p.effective_to)
+      : FALLBACK_MODELS.map((m) => ({
+          id: m,
+          model: m,
+          provider: "catalog",
+          billing_mode: "PER_TOKEN",
+          input_nanos_per_token: 0,
+          output_nanos_per_token: 0,
+          cache_write_nanos_per_token: 0,
+          cache_read_nanos_per_token: 0,
+          batch_discount_bps: 5000,
+          effective_from: "",
+          effective_to: null,
+        }));
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
@@ -258,10 +308,14 @@ export default function ConsolePage() {
             <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-400">
               BIGINT nanodollars (10⁻⁹ USD)
             </span>
+            <span className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] text-sky-300">
+              <Cpu className="h-3 w-3" />
+              Frontier AI + OSS GPU
+            </span>
           </div>
           <p className="mt-1.5 text-sm text-zinc-400">
-            Double-entry LLM metering, pre-flight credit holds, FIFO grant burn &amp; 3-way Stripe
-            reconciliation
+            Universal double-entry AI &amp; OSS metering, pre-flight credit holds, token + GPU-second
+            pricing &amp; 3-way Stripe reconciliation
           </p>
         </div>
 
@@ -377,7 +431,7 @@ export default function ConsolePage() {
             {formatNanosUsd(usageRevenue)}
           </p>
           <p className="mt-1 font-mono text-[11px] text-zinc-500">
-            sys:usage_revenue · {overview?.counts.usage_events ?? 0} usage events
+            sys:usage_revenue · {overview?.counts.usage_events ?? 0} AI &amp; OSS events
           </p>
         </div>
 
@@ -414,14 +468,14 @@ export default function ConsolePage() {
             <div className="flex items-center gap-2">
               <PlusCircle className="h-4 w-4 text-emerald-400" />
               <h2 className="text-sm font-semibold text-zinc-100">
-                Interactive QA &amp; Manual Testing Workbench
+                Interactive Multi-AI &amp; OSS QA Workbench
               </h2>
             </div>
             <div className="flex gap-1.5">
               {(
                 [
                   ["org_grant", "Org & Grants"],
-                  ["hold_usage", "Hold & Usage Metering"],
+                  ["hold_usage", "AI / OSS Hold & Metering"],
                   ["stripe", "Signed Stripe Webhook"],
                 ] as const
               ).map(([id, label]) => (
@@ -498,7 +552,8 @@ export default function ConsolePage() {
 
               <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                  Grant Credits to <span className="font-mono text-emerald-400">{activeOrgForForms}</span>
+                  Grant Credits to{" "}
+                  <span className="font-mono text-emerald-400">{activeOrgForForms}</span>
                 </h3>
                 <div className="grid grid-cols-3 gap-2.5 text-xs">
                   <input
@@ -562,100 +617,170 @@ export default function ConsolePage() {
                   <select
                     value={holdModel}
                     onChange={(e) => setHoldModel(e.target.value)}
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                    className="col-span-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
                   >
-                    <option value="claude-sonnet-4-5">claude-sonnet-4-5</option>
-                    <option value="claude-opus-4-5">claude-opus-4-5</option>
-                    <option value="claude-haiku-4-5">claude-haiku-4-5</option>
+                    {activePricingOptions.map((p) => (
+                      <option key={p.id} value={p.model}>
+                        [{p.provider ?? "custom"}] {p.model} ({p.billing_mode ?? "PER_TOKEN"})
+                      </option>
+                    ))}
                   </select>
                   <input
-                    value={holdMaxUsd}
-                    onChange={(e) => setHoldMaxUsd(e.target.value)}
-                    placeholder="Estimated Max USD"
+                    value={deploymentTag}
+                    onChange={(e) => setDeploymentTag(e.target.value)}
+                    placeholder="Deployment (e.g. k8s-vllm-h100)"
                     className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
                   />
+                  {!autoEstimateHold && (
+                    <input
+                      value={holdMaxUsd}
+                      onChange={(e) => setHoldMaxUsd(e.target.value)}
+                      placeholder="Estimated Max USD"
+                      className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-zinc-100"
+                    />
+                  )}
                 </div>
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() =>
-                    void runAction(
-                      "place_hold",
-                      `Place $${holdMaxUsd} Hold on ${activeOrgForForms}`,
-                      () =>
-                        api.placeHold({
-                          org_id: activeOrgForForms,
-                          model: holdModel,
-                          estimated_max_usd: holdMaxUsd,
-                          idempotency_key: `qa_hold_${Date.now()}`,
-                        }),
-                      activeOrgForForms,
-                    )
-                  }
-                  className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
-                >
-                  POST /v1/holds
-                </button>
-              </div>
-
-              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
-                  2. Direct Usage Metering (or Settle ACTIVE Hold Below)
-                </h3>
-                <div className="grid grid-cols-3 gap-2 text-xs">
-                  <input
-                    value={usageInputTok}
-                    onChange={(e) => setUsageInputTok(e.target.value)}
-                    placeholder="Input tok"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
-                  />
-                  <input
-                    value={usageOutputTok}
-                    onChange={(e) => setUsageOutputTok(e.target.value)}
-                    placeholder="Output tok"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
-                  />
-                  <input
-                    value={usageCacheReadTok}
-                    onChange={(e) => setUsageCacheReadTok(e.target.value)}
-                    placeholder="Cache read"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
-                  />
-                </div>
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="flex items-center gap-1.5 text-xs text-zinc-300">
                     <input
                       type="checkbox"
-                      checked={usageIsBatch}
-                      onChange={(e) => setUsageIsBatch(e.target.checked)}
+                      checked={autoEstimateHold}
+                      onChange={(e) => setAutoEstimateHold(e.target.checked)}
                     />
-                    Batch API (-50%)
+                    Auto-estimate hold from Token / GPU bounds
                   </label>
                   <button
                     type="button"
                     disabled={busyAction !== null}
                     onClick={() =>
                       void runAction(
-                        "ingest_usage",
-                        `Ingest Usage on ${activeOrgForForms}`,
+                        "place_hold",
+                        `Place Hold (${holdModel}) on ${activeOrgForForms}`,
                         () =>
-                          api.ingestUsage({
+                          api.placeHold({
                             org_id: activeOrgForForms,
-                            idempotency_key: `qa_usage_${Date.now()}`,
-                            request_id: `req_qa_${Date.now()}`,
                             model: holdModel,
-                            input_tokens: Number(usageInputTok) || 0,
-                            output_tokens: Number(usageOutputTok) || 0,
-                            cache_read_input_tokens: Number(usageCacheReadTok) || 0,
-                            is_batch: usageIsBatch,
+                            deployment: deploymentTag || "cloud-api",
+                            ...(autoEstimateHold
+                              ? {
+                                  estimated_input_tokens: Number(usageInputTok) || 0,
+                                  max_output_tokens: Number(usageOutputTok) || 0,
+                                  estimated_reasoning_tokens: Number(usageReasoningTok) || 0,
+                                  estimated_compute_ms: Number(usageComputeMs) || 0,
+                                }
+                              : { estimated_max_usd: holdMaxUsd }),
+                            idempotency_key: `qa_hold_${Date.now()}`,
                           }),
                         activeOrgForForms,
                       )
                     }
-                    className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    className="rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
                   >
-                    POST /v1/usage/events
+                    POST /v1/holds
                   </button>
+                </div>
+              </div>
+
+              <div className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">
+                  2. Direct Usage Metering (Tokens + Reasoning + GPU ms)
+                </h3>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <input
+                    value={usageInputTok}
+                    onChange={(e) => setUsageInputTok(e.target.value)}
+                    placeholder="Input tok"
+                    title="Uncached input tokens"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageOutputTok}
+                    onChange={(e) => setUsageOutputTok(e.target.value)}
+                    placeholder="Output tok"
+                    title="Output tokens"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageReasoningTok}
+                    onChange={(e) => setUsageReasoningTok(e.target.value)}
+                    placeholder="Reasoning tok"
+                    title="Reasoning / thinking tokens (o4-mini, DeepSeek-R1, Gemini 2.5)"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageCacheReadTok}
+                    onChange={(e) => setUsageCacheReadTok(e.target.value)}
+                    placeholder="Cache read tok"
+                    title="Cached prompt / prefix-cache tokens"
+                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                  <input
+                    value={usageComputeMs}
+                    onChange={(e) => setUsageComputeMs(e.target.value)}
+                    placeholder="GPU ms"
+                    title="GPU execution duration in milliseconds (self-hosted vLLM / RunPod / Modal)"
+                    className="col-span-2 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-zinc-100"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-xs text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={usageIsBatch}
+                      onChange={(e) => setUsageIsBatch(e.target.checked)}
+                    />
+                    Batch API discount
+                  </label>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        void runAction("estimate_cost", `Estimate Cost (${holdModel})`, () =>
+                          api.estimateCost({
+                            model: holdModel,
+                            input_tokens: Number(usageInputTok) || 0,
+                            output_tokens: Number(usageOutputTok) || 0,
+                            reasoning_tokens: Number(usageReasoningTok) || 0,
+                            cache_read_input_tokens: Number(usageCacheReadTok) || 0,
+                            compute_ms: Number(usageComputeMs) || 0,
+                            is_batch: usageIsBatch,
+                          }),
+                        )
+                      }
+                      className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                    >
+                      Estimate
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        void runAction(
+                          "ingest_usage",
+                          `Ingest Usage (${holdModel}) on ${activeOrgForForms}`,
+                          () =>
+                            api.ingestUsage({
+                              org_id: activeOrgForForms,
+                              idempotency_key: `qa_usage_${Date.now()}`,
+                              request_id: `req_qa_${Date.now()}`,
+                              model: holdModel,
+                              deployment: deploymentTag || "cloud-api",
+                              input_tokens: Number(usageInputTok) || 0,
+                              output_tokens: Number(usageOutputTok) || 0,
+                              reasoning_tokens: Number(usageReasoningTok) || 0,
+                              cache_read_input_tokens: Number(usageCacheReadTok) || 0,
+                              compute_ms: Number(usageComputeMs) || 0,
+                              is_batch: usageIsBatch,
+                            }),
+                          activeOrgForForms,
+                        )
+                      }
+                      className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      POST /v1/usage/events
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -734,7 +859,7 @@ export default function ConsolePage() {
             onClick={() =>
               void runSimulation(
                 "concurrency_holds",
-                "60× Concurrent Claude Hold + Settle Storm",
+                "60× Concurrent AI Hold + Settle Storm",
                 "org_acme_demo",
               )
             }
@@ -795,8 +920,8 @@ export default function ConsolePage() {
                 : "3. Chargeback & Auto-Freeze"}
             </span>
             <span className="mt-1 text-xs text-zinc-400">
-              $50 top-up → $30 Opus burn → dispute.created (auto-freeze) → dispute.lost (claws back
-              $20 unspent + books $30 net loss).
+              $50 top-up → $30 high-tier model burn → dispute.created (auto-freeze) → dispute.lost
+              (claws back $20 unspent + books $30 net loss).
             </span>
           </button>
         </div>
@@ -816,7 +941,7 @@ export default function ConsolePage() {
 
       {/* Main Two-Column Inspector */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left 7 columns: Organizations, Grants, Tabbed Holds / Usage / Recon */}
+        {/* Left 7 columns: Organizations, Grants, Tabbed Holds / Usage / FinOps / Recon */}
         <div className="space-y-6 lg:col-span-7">
           {/* Organizations */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
@@ -954,14 +1079,15 @@ export default function ConsolePage() {
             </section>
           )}
 
-          {/* Tabbed Holds / Usage Events / Reconciliation History */}
+          {/* Tabbed Holds / Usage Events / FinOps Spend / Reconciliation History */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 px-4 py-3">
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {(
                   [
                     ["holds", `Pre-Flight Holds (${holds.length})`],
                     ["usage", `Usage Events (${usageEvents.length})`],
+                    ["finops", `FinOps by Model (${usageSummary?.groups.length ?? 0})`],
                     ["recon", `Recon History (${reconRuns.length})`],
                   ] as const
                 ).map(([tab, label]) => (
@@ -990,7 +1116,7 @@ export default function ConsolePage() {
                   <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
                     <tr>
                       <th className="px-4 py-2.5">Hold</th>
-                      <th className="px-4 py-2.5">Model</th>
+                      <th className="px-4 py-2.5">Model / Deployment</th>
                       <th className="px-4 py-2.5">Status</th>
                       <th className="px-4 py-2.5 text-right">Reserved</th>
                       <th className="px-4 py-2.5 text-right">Settled / Actions</th>
@@ -1018,7 +1144,13 @@ export default function ConsolePage() {
                             <div className="text-zinc-200">{h.hold_id}</div>
                             <div className="text-[10px] text-zinc-500">{h.org_id}</div>
                           </td>
-                          <td className="px-4 py-2 text-zinc-300">{h.model}</td>
+                          <td className="px-4 py-2">
+                            <div className="text-zinc-300">{h.model}</div>
+                            <div className="text-[10px] text-zinc-500">
+                              {h.provider ?? "custom"}
+                              {h.deployment ? ` · ${h.deployment}` : ""}
+                            </div>
+                          </td>
                           <td className="px-4 py-2">
                             <StatusBadge status={h.status} />
                           </td>
@@ -1069,8 +1201,8 @@ export default function ConsolePage() {
                   <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
                     <tr>
                       <th className="px-4 py-2.5">Event</th>
-                      <th className="px-4 py-2.5">Model</th>
-                      <th className="px-4 py-2.5">Tokens (In / Out / Cache)</th>
+                      <th className="px-4 py-2.5">Provider / Model</th>
+                      <th className="px-4 py-2.5">Units (In / Out / Reas / GPU)</th>
                       <th className="px-4 py-2.5 text-right">Cost</th>
                     </tr>
                   </thead>
@@ -1092,13 +1224,91 @@ export default function ConsolePage() {
                             <div className="text-zinc-200">{ev.event_id}</div>
                             <div className="text-[10px] text-zinc-500">{ev.org_id}</div>
                           </td>
-                          <td className="px-4 py-2 text-zinc-300">{ev.model}</td>
+                          <td className="px-4 py-2">
+                            <div className="text-zinc-300">{ev.model}</div>
+                            <div className="text-[10px] text-zinc-500">
+                              {ev.provider ?? "custom"} · {ev.deployment ?? "cloud-api"}
+                            </div>
+                          </td>
                           <td className="px-4 py-2 text-zinc-400">
-                            {ev.input_tokens.toLocaleString()} / {ev.output_tokens.toLocaleString()}{" "}
-                            / {ev.cache_read_input_tokens.toLocaleString()}
+                            <div>
+                              {ev.input_tokens.toLocaleString()} in /{" "}
+                              {ev.output_tokens.toLocaleString()} out
+                            </div>
+                            <div className="text-[10px] text-zinc-500">
+                              {(ev.reasoning_tokens ?? 0) > 0
+                                ? `${(ev.reasoning_tokens ?? 0).toLocaleString()} reas · `
+                                : ""}
+                              {ev.cache_read_input_tokens > 0
+                                ? `${ev.cache_read_input_tokens.toLocaleString()} cache · `
+                                : ""}
+                              {(ev.compute_ms ?? 0) > 0
+                                ? `${(ev.compute_ms ?? 0).toLocaleString()} ms GPU`
+                                : "0 ms"}
+                            </div>
                           </td>
                           <td className="px-4 py-2 text-right text-emerald-300">
                             {formatNanosUsd(ev.computed_cost_nanos_str ?? ev.computed_cost_nanos)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {activityTab === "finops" && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-zinc-800/80 text-[11px] uppercase tracking-wider text-zinc-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Provider / Model</th>
+                      <th className="px-4 py-2.5">Deployment</th>
+                      <th className="px-4 py-2.5 text-right">Calls</th>
+                      <th className="px-4 py-2.5 text-right">Tokens + GPU</th>
+                      <th className="px-4 py-2.5 text-right">Total Spend</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-800/60 font-mono tabular-nums">
+                    {!usageSummary || usageSummary.groups.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-5 text-center font-sans text-zinc-500">
+                          No multi-provider / OSS spend recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      usageSummary.groups.map((g) => (
+                        <tr
+                          key={`${g.provider}:${g.model}:${g.deployment}`}
+                          className="hover:bg-zinc-800/30"
+                        >
+                          <td className="px-4 py-2">
+                            <div className="text-zinc-200">{g.model}</div>
+                            <div className="text-[10px] text-sky-300">{g.provider}</div>
+                          </td>
+                          <td className="px-4 py-2 text-zinc-400">{g.deployment}</td>
+                          <td className="px-4 py-2 text-right text-zinc-300">
+                            {g.event_count.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2 text-right text-zinc-400">
+                            <div>
+                              {(
+                                g.input_tokens +
+                                g.output_tokens +
+                                g.reasoning_tokens +
+                                g.cached_tokens
+                              ).toLocaleString()}{" "}
+                              tok
+                            </div>
+                            {g.compute_ms > 0 && (
+                              <div className="text-[10px] text-purple-300">
+                                {(g.compute_ms / 1000).toFixed(2)}s GPU
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-right font-medium text-emerald-300">
+                            {formatNanosUsd(g.total_cost_nanos_str ?? g.total_cost_nanos)}
                           </td>
                         </tr>
                       ))
@@ -1157,7 +1367,7 @@ export default function ConsolePage() {
           </section>
         </div>
 
-        {/* Right 5 columns: Immutable Double-Entry Journal & Pricing Catalog */}
+        {/* Right 5 columns: Immutable Double-Entry Journal & Universal AI/OSS Pricing Catalog */}
         <div className="space-y-6 lg:col-span-5">
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
             <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
@@ -1178,7 +1388,9 @@ export default function ConsolePage() {
                     <div
                       key={entry.id}
                       className={`px-4 py-3 transition ${
-                        isHighlighted ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-500/40" : ""
+                        isHighlighted
+                          ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-500/40"
+                          : ""
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -1222,31 +1434,71 @@ export default function ConsolePage() {
             </div>
           </section>
 
-          {/* Effective-Dated Pricing Catalog */}
+          {/* Effective-Dated Universal AI & OSS Pricing Catalog */}
           <section className="rounded-xl border border-zinc-800 bg-zinc-900/50">
             <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
               <h2 className="text-sm font-semibold text-zinc-100">
-                Effective-Dated Claude Pricing Catalog
+                Effective-Dated AI &amp; OSS Pricing Catalog
               </h2>
-              <span className="font-mono text-[11px] text-zinc-500">nanos / token</span>
+              <span className="font-mono text-[11px] text-zinc-500">nanos/tok · nanos/ms</span>
             </div>
-            <div className="divide-y divide-zinc-800/60">
-              {pricing.map((p) => (
-                <div key={p.id} className="px-4 py-3 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono font-semibold text-zinc-100">{p.model}</span>
-                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                      Batch -{(p.batch_discount_bps / 100).toFixed(0)}%
-                    </span>
+            <div className="max-h-[520px] divide-y divide-zinc-800/60 overflow-y-auto">
+              {pricing.map((p) => {
+                const computeNanos = p.compute_nanos_per_ms ?? 0;
+                const isZeroFree =
+                  p.input_nanos_per_token === 0 &&
+                  p.output_nanos_per_token === 0 &&
+                  computeNanos === 0;
+                return (
+                  <div key={p.id} className="px-4 py-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div>
+                        <span className="font-mono font-semibold text-zinc-100">{p.model}</span>
+                        <span className="ml-2 font-mono text-[10px] text-sky-300">
+                          {p.provider ?? "custom"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <StatusBadge status={p.billing_mode ?? "PER_TOKEN"} />
+                        {p.batch_discount_bps > 0 && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                            Batch -{(p.batch_discount_bps / 100).toFixed(0)}%
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {isZeroFree ? (
+                      <p className="mt-1.5 font-mono text-[11px] text-emerald-400">
+                        $0.00 Free Local / OSS Dev Telemetry (no zero-amount ledger lines)
+                      </p>
+                    ) : (
+                      <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-zinc-400">
+                        {(p.input_nanos_per_token > 0 || p.output_nanos_per_token > 0) && (
+                          <>
+                            <div>In: {p.input_nanos_per_token.toLocaleString()} n/tok</div>
+                            <div>Out: {p.output_nanos_per_token.toLocaleString()} n/tok</div>
+                            <div>
+                              Reas:{" "}
+                              {(
+                                p.reasoning_nanos_per_token || p.output_nanos_per_token
+                              ).toLocaleString()}{" "}
+                              n/tok
+                            </div>
+                            <div>Cache R: {p.cache_read_nanos_per_token.toLocaleString()} n/tok</div>
+                          </>
+                        )}
+                        {computeNanos > 0 && (
+                          <div className="col-span-2 text-purple-300">
+                            GPU Compute: {computeNanos.toLocaleString()} n/ms (
+                            {formatGpuHourlyFromNanosPerMs(computeNanos)})
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px] tabular-nums text-zinc-400">
-                    <div>In: {p.input_nanos_per_token.toLocaleString()} n/tok</div>
-                    <div>Out: {p.output_nanos_per_token.toLocaleString()} n/tok</div>
-                    <div>Cache W: {p.cache_write_nanos_per_token.toLocaleString()}</div>
-                    <div>Cache R: {p.cache_read_nanos_per_token.toLocaleString()}</div>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         </div>

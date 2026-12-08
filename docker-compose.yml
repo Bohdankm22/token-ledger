@@ -21,6 +21,7 @@ services:
       context: ./services/ledger
       dockerfile: Dockerfile
     environment:
+      APP_ENV: development
       DATABASE_URL: postgresql+asyncpg://tokenledger:tokenledger_dev_password@postgres:5432/tokenledger
       STRIPE_WEBHOOK_SECRET: whsec_local_dev_secret
       ENABLE_DEMO_ENDPOINTS: "true"
@@ -30,17 +31,24 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   console:
     build:
       context: ./apps/console
       dockerfile: Dockerfile
     environment:
-      NEXT_PUBLIC_LEDGER_API_URL: http://localhost:8000
+      # Server-side runtime proxy URL (no build-time NEXT_PUBLIC_* lock-in; works on any host/IP)
+      LEDGER_API_URL: http://ledger-api:8000
     ports:
       - "3000:3000"
     depends_on:
-      - ledger-api
+      ledger-api:
+        condition: service_healthy
 
 volumes:
   pgdata:
