@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import Text, bindparam, event, text
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
@@ -147,25 +148,82 @@ class AccountLockManager:
                 lock.release()
 
 
+def normalize_database_url(raw_url: str) -> tuple[str, dict[str, object]]:
+    """Normalize cloud-provider database URLs (`postgres://`, `?sslmode=...`, `sqlite:///`)
+    into async SQLAlchemy DSNs + driver `connect_args` for deploy-anywhere portability.
+
+    Handles standard DSNs injected by Render, Railway, Neon, Supabase, Fly.io, Heroku,
+    AWS RDS, GCP Cloud SQL, Azure Database for PostgreSQL, Kubernetes Secrets, and SQLite.
+    """
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg2://") :]
+    elif url.startswith("postgresql+psycopg://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg://") :]
+    elif url.startswith("sqlite://") and not url.startswith("sqlite+aiosqlite://"):
+        url = "sqlite+aiosqlite://" + url[len("sqlite://") :]
+
+    connect_args: dict[str, object] = {}
+    if url.startswith("postgresql+asyncpg://"):
+        parts = urlsplit(url)
+        if parts.query:
+            kept_params: list[tuple[str, str]] = []
+            for key, val in parse_qsl(parts.query, keep_blank_values=True):
+                k_lower = key.lower()
+                if k_lower == "sslmode":
+                    v_lower = val.lower()
+                    if v_lower == "disable":
+                        connect_args["ssl"] = False
+                    elif v_lower in ("allow", "prefer", "require", "verify-ca", "verify-full"):
+                        connect_args["ssl"] = v_lower
+                elif k_lower == "channel_binding":
+                    # Neon appends channel_binding=require which libpq uses but asyncpg rejects
+                    continue
+                else:
+                    kept_params.append((key, val))
+            url = urlunsplit(
+                (
+                    parts.scheme,
+                    parts.netloc,
+                    parts.path,
+                    urlencode(kept_params),
+                    parts.fragment,
+                )
+            )
+    return url, connect_args
+
+
 class Database:
-    def __init__(self, database_url: str) -> None:
-        self.database_url = database_url
-        self.is_sqlite = database_url.startswith("sqlite")
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool_size: int = 20,
+        max_overflow: int = 30,
+    ) -> None:
+        normalized_url, extra_connect_args = normalize_database_url(database_url)
+        self.database_url = normalized_url
+        self.is_sqlite = normalized_url.startswith("sqlite")
         if self.is_sqlite:
             self.engine: AsyncEngine = create_async_engine(
-                database_url,
+                normalized_url,
                 echo=False,
                 pool_pre_ping=True,
-                connect_args={"timeout": 30},
+                connect_args={"timeout": 30, **extra_connect_args},
             )
         else:
             self.engine = create_async_engine(
-                database_url,
+                normalized_url,
                 echo=False,
                 pool_pre_ping=True,
-                pool_size=20,
-                max_overflow=30,
+                pool_size=pool_size,
+                max_overflow=max_overflow,
                 pool_timeout=60,
+                connect_args=extra_connect_args,
             )
         if self.is_sqlite:
 
@@ -200,6 +258,15 @@ class Database:
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
             await self._install_triggers(conn)
+
+    async def ping(self) -> bool:
+        """Execute a lightweight `SELECT 1` connectivity check for `/ready` probes."""
+        try:
+            async with self.engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     async def dispose(self) -> None:
         await self.engine.dispose()

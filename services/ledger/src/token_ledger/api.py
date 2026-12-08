@@ -78,7 +78,11 @@ def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
 
 def build_container(cfg: Settings | None = None) -> LedgerContainer:
     c = cfg or settings
-    db = Database(c.database_url)
+    db = Database(
+        c.database_url,
+        pool_size=c.db_pool_size,
+        max_overflow=c.db_max_overflow,
+    )
     ledger = LedgerService(db)
     credits = CreditsService(db, ledger)
     holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
@@ -140,7 +144,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             path = request.url.path
             if (
                 request.method == "OPTIONS"
-                or path in ("/health", "/docs", "/openapi.json", "/redoc")
+                or path in ("/health", "/ready", "/docs", "/openapi.json", "/redoc")
                 or path == "/v1/webhooks/stripe"
             ):
                 return await call_next(request)
@@ -168,8 +172,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "token-ledger",
+            "environment": c.app_env,
             "demo_endpoints_enabled": c.enable_demo_endpoints,
         }
+
+    @app.get("/ready", response_model=None)
+    async def ready() -> dict[str, object] | JSONResponse:
+        db_ok = await container.db.ping()
+        backend = "sqlite" if container.db.is_sqlite else "postgresql"
+        if not db_ok:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "unavailable", "database": backend},
+            )
+        return {"status": "ready", "database": backend}
 
     # --- Organizations & Credits ---
     @app.post("/v1/orgs", status_code=201)

@@ -1,5 +1,5 @@
 export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_LEDGER_API_URL?.replace(/\/$/, "") || "http://localhost:8000";
+  process.env.NEXT_PUBLIC_LEDGER_API_URL?.replace(/\/$/, "") || "/api/ledger";
 
 const API_KEY = process.env.NEXT_PUBLIC_LEDGER_API_KEY || "";
 
@@ -83,6 +83,8 @@ export interface HoldItem {
   hold_id: string;
   org_id: string;
   model: string;
+  provider?: string;
+  deployment?: string | null;
   status: "ACTIVE" | "SETTLED" | "RELEASED" | "EXPIRED";
   held_nanos: number;
   held_nanos_str?: string;
@@ -104,11 +106,15 @@ export interface UsageEventItem {
   org_id: string;
   request_id: string;
   model: string;
+  provider?: string;
+  deployment?: string;
   pricing_version_id: string;
   input_tokens: number;
   output_tokens: number;
+  reasoning_tokens?: number;
   cache_creation_input_tokens: number;
   cache_read_input_tokens: number;
+  compute_ms?: number;
   tool_calls: number;
   is_batch: boolean;
   computed_cost_nanos: number;
@@ -118,6 +124,39 @@ export interface UsageEventItem {
   journal_entry_id: string | null;
   event_timestamp: string;
   ingested_at: string;
+}
+
+export interface UsageSummaryGroup {
+  provider: string;
+  model: string;
+  deployment: string;
+  event_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  compute_ms: number;
+  tool_calls: number;
+  total_cost_nanos: number;
+  total_cost_nanos_str?: string;
+  total_cost_usd: string;
+}
+
+export interface UsageSummaryResponse {
+  org_id: string | null;
+  groups: UsageSummaryGroup[];
+  totals: {
+    event_count: number;
+    input_tokens: number;
+    output_tokens: number;
+    reasoning_tokens: number;
+    cached_tokens: number;
+    compute_ms: number;
+    tool_calls: number;
+    total_cost_nanos: number;
+    total_cost_nanos_str?: string;
+    total_cost_usd: string;
+  };
 }
 
 export interface JournalLineItem {
@@ -141,11 +180,18 @@ export interface JournalEntryItem {
 export interface PricingVersionItem {
   id: string;
   model: string;
+  provider?: string;
+  billing_mode?: "PER_TOKEN" | "PER_SECOND" | "HYBRID" | string;
   input_nanos_per_token: number;
   output_nanos_per_token: number;
   cache_write_nanos_per_token: number;
   cache_read_nanos_per_token: number;
+  reasoning_nanos_per_token?: number;
+  compute_nanos_per_ms?: number;
+  request_base_nanos?: number;
+  tool_call_nanos?: number;
   batch_discount_bps: number;
+  long_context_threshold?: number;
   effective_from: string;
   effective_to: string | null;
 }
@@ -206,7 +252,6 @@ export function formatNanosUsd(nanos: NanoValue | undefined | null): string {
   const abs = raw < 0n ? -raw : raw;
   const whole = abs / NANO_PER_USD;
   const remNanos = abs % NANO_PER_USD;
-  // Format with 6 fractional digits (microdollars) unless sub-microdollar digits are non-zero
   const fullNine = remNanos.toString().padStart(9, "0");
   const trimmed = fullNine.replace(/0+$/, "");
   const decimals =
@@ -215,7 +260,6 @@ export function formatNanosUsd(nanos: NanoValue | undefined | null): string {
       : trimmed.length <= 6
         ? trimmed
         : trimmed;
-  // Format whole part with US thousands separators using BigInt-safe string chunking
   const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `${neg}$${wholeStr}.${decimals}`;
 }
@@ -252,7 +296,12 @@ export const api = {
   placeHold: (payload: {
     org_id: string;
     model: string;
-    estimated_max_usd: string;
+    estimated_max_usd?: string | null;
+    estimated_input_tokens?: number;
+    max_output_tokens?: number;
+    estimated_reasoning_tokens?: number;
+    estimated_compute_ms?: number;
+    deployment?: string;
     idempotency_key: string;
     ttl_seconds?: number;
   }) =>
@@ -265,15 +314,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ reason, org_id: orgId ?? null }),
     }),
+  estimateCost: (payload: {
+    model: string;
+    input_tokens?: number;
+    output_tokens?: number;
+    reasoning_tokens?: number;
+    cache_read_input_tokens?: number;
+    compute_ms?: number;
+    is_batch?: boolean;
+  }) =>
+    requestJson<Record<string, unknown>>("/v1/pricing/estimate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   ingestUsage: (payload: {
     org_id: string;
     idempotency_key: string;
     request_id: string;
     model: string;
+    deployment?: string;
     input_tokens: number;
     output_tokens: number;
+    reasoning_tokens?: number;
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
+    compute_ms?: number;
     tool_calls?: number;
     is_batch?: boolean;
     hold_id?: string | null;
@@ -282,6 +347,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  getUsageSummary: (orgId?: string | null) =>
+    requestJson<UsageSummaryResponse>(
+      orgId ? `/v1/usage/summary?org_id=${encodeURIComponent(orgId)}` : "/v1/usage/summary",
+    ),
   listHolds: (limit = 25) => requestJson<{ holds: HoldItem[] }>(`/v1/holds?limit=${limit}`),
   listUsageEvents: (limit = 25) =>
     requestJson<{ events: UsageEventItem[] }>(`/v1/usage/events?limit=${limit}`),
