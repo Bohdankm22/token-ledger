@@ -1,0 +1,37 @@
+name: Financial Invariant / Billing Bug Report
+description: Report a discrepancy in ledger accounting, pricing math, SDK token normalization, or Console UI
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - "services/ledger (Double-Entry Ledger / Holds / Credits / Recon)"
+        - "services/ledger (Multi-Provider & OSS Pricing / Metering)"
+        - "services/ledger (Stripe Webhooks & Dispute Freeze)"
+        - "sdk/python (token-ledger-sdk / Usage Normalization / DLQ)"
+        - "apps/console (Next.js 15 Console / Runtime Proxy / BigInt UI)"
+        - "deploy (Docker / Kubernetes / Cloud Database Portability)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Include exact nanodollar amounts, account balances, or HTTP status codes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      placeholder: |
+        1. Create org & grant $10.00 PREPAID...
+        2. Place hold / ingest usage...
+        3. Run POST /v1/reconciliation/run...
+    validations:
+      required: true
