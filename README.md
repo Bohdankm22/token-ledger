@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **36 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
+All **38 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
 
 ```text
-36 passed in ~4.9s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
+38 passed in ~4.9s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end
@@ -207,8 +207,11 @@ cd apps/console && npm install && npm run dev
 
 ---
 
-## Scaling Beyond Single-Node PostgreSQL (Production Roadmap)
+## 30-Day Engineering Roadmap & Scaling Path (`v0.2` → `v1.0`)
 
+See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the full 6-phase, 30-day execution checklist (scoped RBAC & hierarchical agent budgets, TypeScript SDK, `/gateway/v1/*` OpenAI-compatible HTTP billing proxy, multimodal & margin FinOps, sharded Postgres scaling, hash-chained ASC-606 audit exports, Prometheus/OTel, MCP server, and Console v2 analytics) and **[CONTRIBUTING.md](CONTRIBUTING.md)** for our financial invariant rules and PR workflow.
+
+Key hyperscale database milestones tracked in Phase 3:
 1. **Sharded Hot System Accounts ([#8](https://github.com/Bohdankm22/token-ledger/issues/8)) — Unlocks ~3,000–5,000 multi-org RPS on PostgreSQL:** Partition `sys:usage_revenue:00..63` and `sys:stripe_clearing:00..15` by `hash(idempotency_key) % N` to eliminate cross-tenant hot-row serialization.
 2. **Time-Range Table Partitioning & Balance Checkpoints:** Monthly `PARTITION BY RANGE (created_at)` on `ledger_lines` and `usage_events` + periodic balance snapshots.
 3. **Split Hot-Plane Quota Leasing + Micro-Batched Rollup Ledger ([#11](https://github.com/Bohdankm22/token-ledger/issues/11)) — Unlocks 100,000+ RPS:** Sub-millisecond Redis/gateway quota leases on the hot path + Kafka/Redpanda partitioned usage streams + 1-minute rollup journal entries (or TigerBeetle two-phase transfers).
@@ -222,14 +225,17 @@ token-ledger/
 ├── services/ledger/          # FastAPI + SQLAlchemy 2.0 async double-entry ledger (token + GPU billing)
 │   ├── migrations/           # PostgreSQL 16 DDL (triggers, CHECK constraints, fillfactor)
 │   ├── src/token_ledger/     # money, db, ledger, credits, holds, pricing, metering, stripe, recon
-│   ├── tests/                # 36 unit, multi-AI/OSS, SDK, portability, chaos & Hypothesis tests
+│   ├── tests/                # 38 unit, multi-AI/OSS, SDK, portability, chaos & Hypothesis tests
 │   └── benchmarks/           # End-to-end hold+settle throughput & latency benchmark
 ├── sdk/python/               # Universal SDK: OpenAI/vLLM, Gemini, Anthropic, Ollama & custom GPU + DLQ
 ├── apps/console/             # Next.js 15 standalone Console, /api/ledger runtime proxy & FinOps UI
 ├── deploy/kubernetes.yaml    # Cloud-agnostic Kubernetes Deployments, Services, Probes & TTL CronJob
 ├── render.yaml               # 1-click Render Blueprint (Postgres 16 + API + Console)
 ├── .env.example              # Documented runtime configuration template
-├── docs/adr/                 # Architecture Decision Records (0001–0005)
+├── CONTRIBUTING.md           # Financial invariants & Issue -> Branch -> Green-CI PR workflow
+└── docs/
+    ├── ROADMAP.md            # Living 6-phase / 30-day execution checklist (v0.2 -> v1.0)
+    └── adr/                  # Architecture Decision Records (0001–0005)
 └── docker-compose.yml        # PostgreSQL 16 + Ledger API + Standalone Console
 ```
 

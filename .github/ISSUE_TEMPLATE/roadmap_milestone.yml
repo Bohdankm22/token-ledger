@@ -1,0 +1,46 @@
+name: Roadmap Milestone / Feature Slice
+description: Scope an atomic daily roadmap milestone or feature slice for TokenLedger
+title: "[Roadmap][Day N] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Roadmap Phase
+      options:
+        - "Phase 1 (Days 1–5): Multi-Tenant Auth, Hierarchical Budgets & Real-Time Alerts"
+        - "Phase 2 (Days 6–10): Universal AI Gateway Proxy, TS SDK, Multimodal & Margin FinOps"
+        - "Phase 3 (Days 11–15): High-Throughput PostgreSQL Scaling & Hot/Warm Split"
+        - "Phase 4 (Days 16–20): Enterprise Invoicing, Auto-Topup, Hash Chain & ASC-606"
+        - "Phase 5 (Days 21–25): SRE Observability, CLI, Worker & Agent Ecosystem"
+        - "Phase 6 (Days 26–30): Console v2 Analytics, Governance UI, Playwright E2E, Helm & v1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: day_ref
+    attributes:
+      label: Roadmap Day Reference
+      description: Reference the corresponding milestone in docs/ROADMAP.md
+      placeholder: "Day 2 — Scoped Per-Tenant API Keys & RBAC"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Architectural Summary & Motivation
+      description: Why does this slice exist and which codebase modules does it evolve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: deliverables
+    attributes:
+      label: Deliverables & Acceptance Criteria
+      value: |
+        - [ ] Core implementation preserving integer nanodollar & double-entry invariants
+        - [ ] Unit, API, and concurrency/reconciliation tests (SQLite WAL & PostgreSQL 16)
+        - [ ] Update `- [x]` milestone status in `docs/ROADMAP.md`
+    validations:
+      required: true
