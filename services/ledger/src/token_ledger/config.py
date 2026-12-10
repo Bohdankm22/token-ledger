@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     default_hold_ttl_seconds: int = 300
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     enable_demo_endpoints: bool = True
+    require_auth: bool = False
     api_key: str | None = Field(
         default=None,
         validation_alias=AliasChoices("api_key", "LEDGER_API_KEY", "API_KEY"),

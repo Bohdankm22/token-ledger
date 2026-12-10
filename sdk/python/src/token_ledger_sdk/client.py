@@ -73,12 +73,15 @@ class TokenLedgerClient:
         timeout: float = 10.0,
     ) -> None:
         self._owns_client = http_client is None
-        headers = {"X-API-Key": api_key} if api_key else {}
+        self._auth_headers: dict[str, str] = {"X-API-Key": api_key} if api_key else {}
         self._client = http_client or httpx.AsyncClient(
             base_url=base_url,
-            headers=headers,
+            headers=self._auth_headers,
             timeout=timeout,
         )
+
+    def _req_headers(self) -> dict[str, str] | None:
+        return dict(self._auth_headers) if self._auth_headers else None
 
     async def __aenter__(self) -> TokenLedgerClient:
         return self
@@ -137,7 +140,7 @@ class TokenLedgerClient:
         if deployment is not None:
             body["deployment"] = deployment
 
-        resp = await self._client.post("/v1/holds", json=body)
+        resp = await self._client.post("/v1/holds", json=body, headers=self._req_headers())
         resp.raise_for_status()
         return resp.json()
 
@@ -151,7 +154,9 @@ class TokenLedgerClient:
         body: dict[str, Any] = {"reason": reason}
         if org_id is not None:
             body["org_id"] = org_id
-        resp = await self._client.post(f"/v1/holds/{hold_id}/release", json=body)
+        resp = await self._client.post(
+            f"/v1/holds/{hold_id}/release", json=body, headers=self._req_headers()
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -181,18 +186,79 @@ class TokenLedgerClient:
                 "tool_calls": tool_calls,
                 "is_batch": is_batch,
             },
+            headers=self._req_headers(),
         )
         resp.raise_for_status()
         return resp.json()
 
     async def ingest_usage(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = await self._client.post("/v1/usage/events", json=payload)
+        resp = await self._client.post(
+            "/v1/usage/events", json=payload, headers=self._req_headers()
+        )
         resp.raise_for_status()
         return resp.json()
 
     async def get_usage_summary(self, *, org_id: str | None = None) -> dict[str, Any]:
         params = {"org_id": org_id} if org_id else None
-        resp = await self._client.get("/v1/usage/summary", params=params)
+        resp = await self._client.get(
+            "/v1/usage/summary", params=params, headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def whoami(self) -> dict[str, Any]:
+        resp = await self._client.get("/v1/auth/whoami", headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_api_key(
+        self,
+        *,
+        name: str,
+        org_id: str | None = None,
+        scopes: list[str] | None = None,
+        expires_at: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"name": name}
+        if scopes is not None:
+            body["scopes"] = scopes
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        path = f"/v1/orgs/{org_id}/api-keys" if org_id is not None else "/v1/api-keys"
+        resp = await self._client.post(path, json=body, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_api_keys(self, *, org_id: str | None = None) -> dict[str, Any]:
+        path = f"/v1/orgs/{org_id}/api-keys" if org_id is not None else "/v1/api-keys"
+        resp = await self._client.get(path, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def revoke_api_key(self, key_id: str) -> dict[str, Any]:
+        resp = await self._client.post(f"/v1/api-keys/{key_id}/revoke", headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def rotate_api_key(
+        self,
+        key_id: str,
+        *,
+        name: str | None = None,
+        scopes: list[str] | None = None,
+        expires_at: str | None = None,
+        clear_expiry: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"clear_expiry": clear_expiry}
+        if name is not None:
+            body["name"] = name
+        if scopes is not None:
+            body["scopes"] = scopes
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        resp = await self._client.post(
+            f"/v1/api-keys/{key_id}/rotate", json=body, headers=self._req_headers()
+        )
         resp.raise_for_status()
         return resp.json()
 

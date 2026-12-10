@@ -67,6 +67,16 @@ class UnauthorizedError(TokenLedgerError):
     error_code = "unauthorized"
 
 
+class ForbiddenError(TokenLedgerError):
+    status_code = 403
+    error_code = "insufficient_scope"
+
+
+class TenantIsolationError(TokenLedgerError):
+    status_code = 403
+    error_code = "tenant_isolation_violation"
+
+
 class DemoDisabledError(TokenLedgerError):
     status_code = 403
     error_code = "demo_endpoints_disabled"
