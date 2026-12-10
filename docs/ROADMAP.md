@@ -41,7 +41,7 @@ flowchart LR
   - **Scope:** `docs/ROADMAP.md`, `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`, `services/ledger/tests/test_roadmap_integrity.py`.
   - **Deliverables:** Publish the 30-day execution spec, non-negotiable financial invariants guide, GitHub templates, and an automated CI integrity test ensuring the roadmap checklist remains well-formed.
 
-- [ ] **Day 2 — Scoped Per-Tenant API Keys & RBAC (`api_keys`)**
+- [x] **Day 2 — Scoped Per-Tenant API Keys & RBAC (`api_keys`)** ([#31](https://github.com/Bohdankm22/token-ledger/issues/31))
   - **Scope:** `models.py`, `migrations/001_initial_schema.sql`, `auth_service.py`, `api.py`, `sdk/python`.
   - **Deliverables:** Issue `tl_live_<prefix>_<secret>` API keys storing only SHA-256 digests + key prefixes; enforce fine-grained scopes (`admin:*`, `holds:write`, `usage:write`, `org:read`), key rotation/revocation, `last_used_at` tracking, and strict tenant isolation so an org-scoped key cannot access or charge another `org_id` (while preserving root `LEDGER_API_KEY` admin compatibility).
 

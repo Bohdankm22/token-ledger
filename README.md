@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **38 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
+All **41 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
 
 ```text
-38 passed in ~4.9s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
+41 passed in ~5.0s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end
@@ -225,7 +225,7 @@ token-ledger/
 ├── services/ledger/          # FastAPI + SQLAlchemy 2.0 async double-entry ledger (token + GPU billing)
 │   ├── migrations/           # PostgreSQL 16 DDL (triggers, CHECK constraints, fillfactor)
 │   ├── src/token_ledger/     # money, db, ledger, credits, holds, pricing, metering, stripe, recon
-│   ├── tests/                # 38 unit, multi-AI/OSS, SDK, portability, chaos & Hypothesis tests
+│   ├── tests/                # 41 unit, RBAC, multi-AI/OSS, SDK, portability, chaos & Hypothesis tests
 │   └── benchmarks/           # End-to-end hold+settle throughput & latency benchmark
 ├── sdk/python/               # Universal SDK: OpenAI/vLLM, Gemini, Anthropic, Ollama & custom GPU + DLQ
 ├── apps/console/             # Next.js 15 standalone Console, /api/ledger runtime proxy & FinOps UI

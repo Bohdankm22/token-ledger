@@ -114,3 +114,23 @@ class DemoStripeWebhookRequest(BaseModel):
     amount_usd: str
     event_id: str | None = None
     auto_freeze: bool = True
+
+
+class CreateOrgApiKeyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=250)
+    scopes: list[str] | None = None
+    expires_at: datetime | None = None
+
+
+class CreateApiKeyRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=250)
+    org_id: str | None = None
+    scopes: list[str] | None = None
+    expires_at: datetime | None = None
+
+
+class RotateApiKeyRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=250)
+    scopes: list[str] | None = None
+    expires_at: datetime | None = None
+    clear_expiry: bool = False

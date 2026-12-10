@@ -16,11 +16,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 
+from token_ledger.auth_service import (
+    SCOPE_ADMIN,
+    SCOPE_HOLDS_WRITE,
+    SCOPE_ORG_READ,
+    SCOPE_USAGE_WRITE,
+    AuthPrincipal,
+    AuthService,
+    serialize_api_key,
+)
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
     DemoDisabledError,
+    EntityNotFoundError,
     InvalidRequestError,
     PricingNotFoundError,
     TokenLedgerError,
@@ -34,6 +44,7 @@ from token_ledger.models import (
     JournalEntry,
     LedgerAccount,
     LedgerLine,
+    Organization,
     StripeEvent,
     UsageEvent,
 )
@@ -41,6 +52,8 @@ from token_ledger.money import NANO_PER_CENT, nanos_to_usd_str, usd_to_nanos
 from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
+    CreateApiKeyRequest,
+    CreateOrgApiKeyRequest,
     CreateOrgRequest,
     DemoStripeWebhookRequest,
     EstimateCostRequest,
@@ -49,6 +62,7 @@ from token_ledger.schemas import (
     PlaceHoldRequest,
     PublishPricingRequest,
     ReleaseHoldRequest,
+    RotateApiKeyRequest,
     RunReconciliationRequest,
     SimulateChaosRequest,
 )
@@ -58,6 +72,7 @@ from token_ledger.stripe_service import StripeService, sign_stripe_payload
 @dataclass
 class LedgerContainer:
     db: Database
+    auth: AuthService
     ledger: LedgerService
     credits: CreditsService
     holds: HoldsService
@@ -83,6 +98,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         pool_size=c.db_pool_size,
         max_overflow=c.db_max_overflow,
     )
+    auth = AuthService(db)
     ledger = LedgerService(db)
     credits = CreditsService(db, ledger)
     holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
@@ -97,6 +113,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     reconciliation = ReconciliationService(db, ledger)
     return LedgerContainer(
         db=db,
+        auth=auth,
         ledger=ledger,
         credits=credits,
         holds=holds,
@@ -136,29 +153,66 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    if c.api_key:
-        expected_key = c.api_key
+    expected_root_key = c.api_key
 
-        @app.middleware("http")
-        async def _api_key_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
-            path = request.url.path
-            if (
-                request.method == "OPTIONS"
-                or path in ("/health", "/ready", "/docs", "/openapi.json", "/redoc")
-                or path == "/v1/webhooks/stripe"
-            ):
-                return await call_next(request)
-            provided = request.headers.get("X-API-Key") or ""
-            if not provided:
-                auth_header = request.headers.get("Authorization") or ""
-                if auth_header.startswith("Bearer "):
-                    provided = auth_header[7:].strip()
-            if not provided or not hmac.compare_digest(provided, expected_key):
-                return JSONResponse(
-                    status_code=401,
-                    content={"error": "unauthorized", "detail": "Invalid or missing API key."},
-                )
+    def _principal(req: Request) -> AuthPrincipal:
+        p = getattr(req.state, "principal", None)
+        if isinstance(p, AuthPrincipal):
+            return p
+        return AuthPrincipal(
+            key_id="open_dev",
+            org_id=None,
+            scopes=frozenset({SCOPE_ADMIN}),
+            auth_source="open_dev",
+        )
+
+    @app.middleware("http")
+    async def _api_key_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+        path = request.url.path
+        if (
+            request.method == "OPTIONS"
+            or path in ("/health", "/ready", "/docs", "/openapi.json", "/redoc")
+            or path == "/v1/webhooks/stripe"
+        ):
             return await call_next(request)
+
+        provided = (request.headers.get("X-API-Key") or "").strip()
+        if not provided:
+            auth_header = request.headers.get("Authorization") or ""
+            if auth_header.startswith("Bearer "):
+                provided = auth_header[7:].strip()
+
+        if provided:
+            if expected_root_key and hmac.compare_digest(provided, expected_root_key):
+                request.state.principal = AuthPrincipal(
+                    key_id="root_env_key",
+                    org_id=None,
+                    scopes=frozenset({SCOPE_ADMIN}),
+                    auth_source="root_env",
+                )
+                return await call_next(request)
+            try:
+                request.state.principal = await container.auth.authenticate_token(provided)
+                return await call_next(request)
+            except TokenLedgerError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={"error": exc.error_code, "detail": exc.message},
+                )
+
+        if expected_root_key or c.require_auth:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized", "detail": "Invalid or missing API key."},
+            )
+
+        request.state.principal = AuthPrincipal(
+            key_id="open_dev",
+            org_id=None,
+            scopes=frozenset({SCOPE_ADMIN}),
+            auth_source="open_dev",
+        )
+        return await call_next(request)
 
     @app.exception_handler(TokenLedgerError)
     async def _domain_error_handler(_req: Request, exc: TokenLedgerError) -> JSONResponse:
@@ -187,9 +241,97 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
         return {"status": "ready", "database": backend}
 
+    # --- Scoped API Keys & RBAC ---
+    @app.get("/v1/auth/whoami")
+    async def auth_whoami(request: Request) -> dict[str, object]:
+        p = _principal(request)
+        return {
+            "key_id": p.key_id,
+            "org_id": p.org_id,
+            "scopes": sorted(p.scopes),
+            "is_admin": p.is_admin,
+            "auth_source": p.auth_source,
+        }
+
+    @app.post("/v1/orgs/{org_id}/api-keys", status_code=201)
+    async def create_org_api_key(
+        org_id: str, body: CreateOrgApiKeyRequest, request: Request
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        issued = await container.auth.create_api_key(
+            name=body.name,
+            org_id=org_id,
+            scopes=body.scopes,
+            expires_at=body.expires_at,
+        )
+        return {
+            **serialize_api_key(issued.record),
+            "api_key": issued.plaintext_key,
+        }
+
+    @app.get("/v1/orgs/{org_id}/api-keys")
+    async def list_org_api_keys(org_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        async with container.db.session_factory() as session:
+            if await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+        keys = await container.auth.list_api_keys(org_id=org_id)
+        return {"api_keys": [serialize_api_key(k) for k in keys]}
+
+    @app.post("/v1/api-keys", status_code=201)
+    async def create_api_key(body: CreateApiKeyRequest, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        issued = await container.auth.create_api_key(
+            name=body.name,
+            org_id=body.org_id,
+            scopes=body.scopes,
+            expires_at=body.expires_at,
+        )
+        return {
+            **serialize_api_key(issued.record),
+            "api_key": issued.plaintext_key,
+        }
+
+    @app.get("/v1/api-keys")
+    async def list_all_api_keys(request: Request, org_id: str | None = None) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        keys = await container.auth.list_api_keys(org_id=org_id)
+        return {"api_keys": [serialize_api_key(k) for k in keys]}
+
+    @app.post("/v1/api-keys/{key_id}/revoke")
+    async def revoke_api_key(key_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        ak = await container.auth.revoke_api_key(key_id)
+        return serialize_api_key(ak)
+
+    @app.post("/v1/api-keys/{key_id}/rotate", status_code=201)
+    async def rotate_api_key(
+        key_id: str, request: Request, body: RotateApiKeyRequest | None = None
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        issued = await container.auth.rotate_api_key(
+            key_id,
+            name=body.name if body else None,
+            scopes=body.scopes if body else None,
+            expires_at=body.expires_at if body else None,
+            keep_existing_expiry=not (body.clear_expiry if body else False),
+        )
+        return {
+            **serialize_api_key(issued.record),
+            "api_key": issued.plaintext_key,
+        }
+
     # --- Organizations & Credits ---
     @app.post("/v1/orgs", status_code=201)
-    async def create_org(body: CreateOrgRequest) -> dict[str, object]:
+    async def create_org(body: CreateOrgRequest, request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         spend_limit_nanos = _parse_usd_nanos(body.spend_limit_usd, "spend_limit_usd")
         postpaid_limit_nanos = _parse_usd_nanos(
             body.postpaid_credit_limit_usd, "postpaid_credit_limit_usd"
@@ -211,14 +353,23 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/orgs")
     async def list_orgs(
+        request: Request,
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        if p.org_id is not None:
+            summaries = [await container.ledger.get_org_summary(p.org_id)] if offset == 0 else []
+            return {"orgs": summaries, "limit": limit, "offset": offset}
         summaries = await container.ledger.list_org_summaries(limit=limit, offset=offset)
         return {"orgs": summaries, "limit": limit, "offset": offset}
 
     @app.get("/v1/orgs/{org_id}/summary")
-    async def get_org_summary(org_id: str) -> dict[str, object]:
+    async def get_org_summary(org_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
         summary = await container.ledger.get_org_summary(org_id)
         grants = await container.credits.list_grants(org_id)
         return {
@@ -248,7 +399,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/orgs/{org_id}/credits", status_code=201)
-    async def grant_credits(org_id: str, body: GrantCreditsRequest) -> dict[str, object]:
+    async def grant_credits(
+        org_id: str, body: GrantCreditsRequest, request: Request
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         grant = await container.credits.grant_credits(
             org_id=org_id,
             amount_nanos=_parse_usd_nanos(body.amount_usd, "amount_usd"),
@@ -269,7 +423,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/credits/sweep-expired")
-    async def sweep_expired_grants() -> dict[str, object]:
+    async def sweep_expired_grants(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         swept = await container.credits.sweep_expired_grants()
         return {
             "expired_count": len(swept),
@@ -289,7 +444,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     # --- Pre-Flight Credit Holds ---
     @app.post("/v1/holds", status_code=201)
-    async def place_hold(body: PlaceHoldRequest) -> dict[str, object]:
+    async def place_hold(body: PlaceHoldRequest, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_HOLDS_WRITE)
+        p.enforce_org(body.org_id)
         resolved_provider = body.provider
         if body.estimated_max_usd is not None:
             estimated_nanos = _parse_usd_nanos(body.estimated_max_usd, "estimated_max_usd")
@@ -344,11 +502,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/holds/{hold_id}/release")
-    async def release_hold(hold_id: str, body: ReleaseHoldRequest) -> dict[str, object]:
+    async def release_hold(
+        hold_id: str, body: ReleaseHoldRequest, request: Request
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_HOLDS_WRITE)
+        expected_org = body.org_id
+        if p.org_id is not None:
+            if expected_org is not None:
+                p.enforce_org(expected_org)
+            expected_org = p.org_id
         hold = await container.holds.release_hold(
             hold_id=hold_id,
             reason=body.reason,
-            expected_org_id=body.org_id,
+            expected_org_id=expected_org,
         )
         return {
             "hold_id": hold.id,
@@ -358,16 +525,21 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/holds/sweep-expired")
-    async def sweep_expired_holds() -> dict[str, object]:
+    async def sweep_expired_holds(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         swept = await container.holds.sweep_expired_holds()
         return {"expired_count": len(swept), "hold_ids": [h.id for h in swept]}
 
     @app.get("/v1/holds")
     async def list_holds(
+        request: Request,
         org_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
         async with container.db.session_factory() as session:
             stmt = (
                 select(CreditHold)
@@ -375,8 +547,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 .limit(limit)
                 .offset(offset)
             )
-            if org_id:
-                stmt = stmt.where(CreditHold.org_id == org_id)
+            if effective_org:
+                stmt = stmt.where(CreditHold.org_id == effective_org)
             rows = (await session.execute(stmt)).scalars().all()
         return {
             "holds": [
@@ -408,7 +580,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     # --- Pricing & Usage Metering ---
     @app.get("/v1/pricing")
-    async def list_pricing() -> dict[str, object]:
+    async def list_pricing(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
         versions = await container.pricing.list_versions()
         return {
             "pricing_versions": [
@@ -436,7 +609,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/pricing", status_code=201)
-    async def publish_pricing(body: PublishPricingRequest) -> dict[str, object]:
+    async def publish_pricing(body: PublishPricingRequest, request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         pv = await container.pricing.publish_pricing_version(
             model=body.model,
             provider=body.provider,
@@ -463,7 +637,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/pricing/estimate")
-    async def estimate_pricing(body: EstimateCostRequest) -> dict[str, object]:
+    async def estimate_pricing(body: EstimateCostRequest, request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
         pv, bd = await container.pricing.estimate_cost(
             body.model,
             input_tokens=body.input_tokens,
@@ -499,7 +674,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/usage/events", status_code=201)
-    async def ingest_usage(body: IngestUsageRequest) -> dict[str, object]:
+    async def ingest_usage(body: IngestUsageRequest, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_USAGE_WRITE)
+        p.enforce_org(body.org_id)
         res = await container.metering.ingest_usage(
             org_id=body.org_id,
             idempotency_key=body.idempotency_key,
@@ -533,17 +711,24 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/v1/usage/summary")
-    async def get_usage_summary(org_id: str | None = None) -> dict[str, object]:
-        return await container.metering.get_usage_summary(org_id=org_id)
+    async def get_usage_summary(request: Request, org_id: str | None = None) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
+        return await container.metering.get_usage_summary(org_id=effective_org)
 
     @app.get("/v1/usage/events")
     async def list_usage_events(
+        request: Request,
         org_id: str | None = None,
         provider: str | None = None,
         deployment: str | None = None,
         limit: int = Query(default=40, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
         async with container.db.session_factory() as session:
             stmt = (
                 select(UsageEvent)
@@ -551,8 +736,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 .limit(limit)
                 .offset(offset)
             )
-            if org_id:
-                stmt = stmt.where(UsageEvent.org_id == org_id)
+            if effective_org:
+                stmt = stmt.where(UsageEvent.org_id == effective_org)
             if provider:
                 stmt = stmt.where(UsageEvent.provider == provider)
             if deployment:
@@ -611,7 +796,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/reconciliation/run")
-    async def run_reconciliation(body: RunReconciliationRequest | None = None) -> dict[str, object]:
+    async def run_reconciliation(
+        request: Request, body: RunReconciliationRequest | None = None
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         ext = (
             _parse_usd_nanos(
                 body.external_stripe_net_settled_usd, "external_stripe_net_settled_usd"
@@ -635,8 +823,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     @app.get("/v1/reconciliation/runs")
     async def list_reconciliation_runs(
+        request: Request,
         limit: int = Query(default=20, ge=1, le=200),
     ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         runs = await container.reconciliation.list_runs(limit=limit)
         return {
             "runs": [
@@ -657,10 +847,14 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     # --- Ledger Inspection (for Console & Audits) ---
     @app.get("/v1/ledger/entries")
     async def list_journal_entries(
+        request: Request,
         org_id: str | None = None,
         limit: int = Query(default=40, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
         async with container.db.session_factory() as session:
             stmt = (
                 select(JournalEntry)
@@ -668,8 +862,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 .limit(limit)
                 .offset(offset)
             )
-            if org_id:
-                stmt = stmt.where(JournalEntry.org_id == org_id)
+            if effective_org:
+                stmt = stmt.where(JournalEntry.org_id == effective_org)
             entries = (await session.execute(stmt)).scalars().all()
             e_ids = [e.id for e in entries]
             lines = (
@@ -712,7 +906,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/v1/ledger/overview")
-    async def ledger_overview() -> dict[str, object]:
+    async def ledger_overview(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         async with container.db.read_snapshot() as session:
             invariants = await container.ledger.verify_global_invariants_in_session(session)
             sys_accs = (
@@ -748,7 +943,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
     @app.post("/v1/demo/stripe-webhook")
-    async def demo_stripe_webhook(body: DemoStripeWebhookRequest) -> dict[str, object]:
+    async def demo_stripe_webhook(
+        body: DemoStripeWebhookRequest, request: Request
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         if not c.enable_demo_endpoints:
             raise DemoDisabledError("Demo endpoints are disabled in this environment.")
         nanos = _parse_usd_nanos(body.amount_usd, "amount_usd")
@@ -784,7 +982,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/v1/demo/simulate")
-    async def simulate_chaos(body: SimulateChaosRequest) -> dict[str, object]:
+    async def simulate_chaos(body: SimulateChaosRequest, request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
         if not c.enable_demo_endpoints:
             raise DemoDisabledError("Demo endpoints are disabled in this environment.")
         org_id = body.org_id
