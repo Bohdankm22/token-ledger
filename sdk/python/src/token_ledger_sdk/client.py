@@ -112,6 +112,11 @@ class TokenLedgerClient:
         is_batch: bool = False,
         provider: str | None = None,
         deployment: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        metadata: dict[str, Any] | None = None,
         idempotency_key: str,
         ttl_seconds: int = 300,
     ) -> dict[str, Any]:
@@ -139,6 +144,16 @@ class TokenLedgerClient:
             body["provider"] = provider
         if deployment is not None:
             body["deployment"] = deployment
+        if project_id is not None:
+            body["project_id"] = project_id
+        if end_user_id is not None:
+            body["end_user_id"] = end_user_id
+        if agent_run_id is not None:
+            body["agent_run_id"] = agent_run_id
+        if agent_run_limit_usd is not None:
+            body["agent_run_limit_usd"] = agent_run_limit_usd
+        if metadata is not None:
+            body["metadata"] = metadata
 
         resp = await self._client.post("/v1/holds", json=body, headers=self._req_headers())
         resp.raise_for_status()
@@ -198,10 +213,73 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def get_usage_summary(self, *, org_id: str | None = None) -> dict[str, Any]:
-        params = {"org_id": org_id} if org_id else None
+    async def get_usage_summary(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        group_by: str = "model",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"group_by": group_by}
+        if org_id is not None:
+            params["org_id"] = org_id
+        if project_id is not None:
+            params["project_id"] = project_id
+        if end_user_id is not None:
+            params["end_user_id"] = end_user_id
+        if agent_run_id is not None:
+            params["agent_run_id"] = agent_run_id
         resp = await self._client.get(
             "/v1/usage/summary", params=params, headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_project(
+        self,
+        *,
+        org_id: str,
+        project_id: str,
+        name: str,
+        spend_limit_usd: str = "0",
+        default_agent_run_limit_usd: str = "0",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "project_id": project_id,
+            "name": name,
+            "spend_limit_usd": spend_limit_usd,
+            "default_agent_run_limit_usd": default_agent_run_limit_usd,
+        }
+        if metadata is not None:
+            body["metadata"] = metadata
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/projects", json=body, headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_projects(self, *, org_id: str) -> dict[str, Any]:
+        resp = await self._client.get(f"/v1/orgs/{org_id}/projects", headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_project(self, *, org_id: str, project_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/v1/orgs/{org_id}/projects/{project_id}", headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def freeze_project(
+        self, *, org_id: str, project_id: str, is_frozen: bool = True
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/projects/{project_id}/freeze",
+            json={"is_frozen": is_frozen},
+            headers=self._req_headers(),
         )
         resp.raise_for_status()
         return resp.json()
@@ -269,6 +347,11 @@ class TokenLedgerClient:
         model: str,
         provider: str | None = None,
         deployment: str = "self-hosted",
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        metadata: dict[str, Any] | None = None,
         estimated_max_usd: str | None = None,
         estimated_input_tokens: int = 0,
         max_output_tokens: int = 0,
@@ -287,6 +370,11 @@ class TokenLedgerClient:
             model=model,
             provider=provider,
             deployment=deployment,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            agent_run_limit_usd=agent_run_limit_usd,
+            metadata=metadata,
             estimated_max_usd=estimated_max_usd,
             estimated_input_tokens=estimated_input_tokens,
             max_output_tokens=max_output_tokens,
@@ -311,6 +399,11 @@ class MeteredInferenceSession:
         model: str,
         provider: str | None = None,
         deployment: str = "self-hosted",
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        metadata: dict[str, Any] | None = None,
         estimated_max_usd: str | None = None,
         estimated_input_tokens: int = 0,
         max_output_tokens: int = 0,
@@ -327,6 +420,11 @@ class MeteredInferenceSession:
         self.model = model
         self.provider = provider
         self.deployment = deployment
+        self.project_id = project_id
+        self.end_user_id = end_user_id
+        self.agent_run_id = agent_run_id
+        self.agent_run_limit_usd = agent_run_limit_usd
+        self.metadata = metadata
         self._estimated_max_usd = estimated_max_usd
         self._estimated_input_tokens = estimated_input_tokens
         self._max_output_tokens = max_output_tokens
@@ -366,6 +464,11 @@ class MeteredInferenceSession:
                 is_batch=self.is_batch,
                 provider=self.provider,
                 deployment=self.deployment,
+                project_id=self.project_id,
+                end_user_id=self.end_user_id,
+                agent_run_id=self.agent_run_id,
+                agent_run_limit_usd=self.agent_run_limit_usd,
+                metadata=self.metadata,
                 idempotency_key=f"sdk_hold:{self._idem_base}",
             )
             self.hold_id = str(hold["hold_id"])
@@ -461,6 +564,16 @@ class MeteredInferenceSession:
         }
         if self.provider is not None:
             payload["provider"] = self.provider
+        if self.project_id is not None:
+            payload["project_id"] = self.project_id
+        if self.end_user_id is not None:
+            payload["end_user_id"] = self.end_user_id
+        if self.agent_run_id is not None:
+            payload["agent_run_id"] = self.agent_run_id
+        if self.agent_run_limit_usd is not None:
+            payload["agent_run_limit_usd"] = self.agent_run_limit_usd
+        if self.metadata is not None:
+            payload["metadata"] = self.metadata
 
         self.settlement = await self.dlq.send_with_retry(
             idempotency_key=payload["idempotency_key"],
@@ -482,12 +595,14 @@ class _BaseMeteredProviderClient:
         org_id: str,
         provider: str | None = None,
         deployment: str = "cloud-api",
+        project_id: str | None = None,
         dlq: RetryDeadLetterQueue | None = None,
     ) -> None:
         self.ledger = ledger
         self.org_id = org_id
         self.provider = provider or self.default_provider
         self.deployment = deployment
+        self.project_id = project_id
         self.dlq = dlq or RetryDeadLetterQueue()
 
     async def _safe_release_hold(self, hold_id: str, *, reason: str) -> None:
@@ -513,6 +628,11 @@ class _BaseMeteredProviderClient:
         tool_calls: int = 0,
         is_batch: bool = False,
         deployment: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        ledger_metadata: dict[str, Any] | None = None,
     ) -> str | None:
         if not use_hold:
             return None
@@ -528,6 +648,11 @@ class _BaseMeteredProviderClient:
             is_batch=is_batch,
             provider=self.provider,
             deployment=deployment or self.deployment,
+            project_id=project_id if project_id is not None else self.project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            agent_run_limit_usd=agent_run_limit_usd,
+            metadata=ledger_metadata,
             idempotency_key=f"sdk_hold:{req_id}",
         )
         return str(hold["hold_id"])
@@ -542,7 +667,13 @@ class _BaseMeteredProviderClient:
         tool_calls: int,
         is_batch: bool,
         deployment: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        ledger_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        resolved_proj = project_id if project_id is not None else self.project_id
         payload: dict[str, Any] = {
             "org_id": self.org_id,
             "idempotency_key": f"sdk_usage:{req_id}",
@@ -561,6 +692,16 @@ class _BaseMeteredProviderClient:
             "hold_id": hold_id,
             "event_timestamp": datetime.now(UTC).isoformat(),
         }
+        if resolved_proj is not None:
+            payload["project_id"] = resolved_proj
+        if end_user_id is not None:
+            payload["end_user_id"] = end_user_id
+        if agent_run_id is not None:
+            payload["agent_run_id"] = agent_run_id
+        if agent_run_limit_usd is not None and hold_id is None:
+            payload["agent_run_limit_usd"] = agent_run_limit_usd
+        if ledger_metadata is not None:
+            payload["metadata"] = ledger_metadata
         return await self.dlq.send_with_retry(
             idempotency_key=payload["idempotency_key"],
             payload=payload,
@@ -721,6 +862,7 @@ class MeteredOpenAIClient(_BaseMeteredProviderClient):
         org_id: str,
         provider: str = "openai",
         deployment: str = "cloud-api",
+        project_id: str | None = None,
         dlq: RetryDeadLetterQueue | None = None,
     ) -> None:
         super().__init__(
@@ -728,6 +870,7 @@ class MeteredOpenAIClient(_BaseMeteredProviderClient):
             org_id=org_id,
             provider=provider,
             deployment=deployment,
+            project_id=project_id,
             dlq=dlq,
         )
         self.openai = openai_client
@@ -746,6 +889,11 @@ class MeteredOpenAIClient(_BaseMeteredProviderClient):
         tool_calls: int = 0,
         is_batch: bool = False,
         deployment: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_usd: str | None = None,
+        ledger_metadata: dict[str, Any] | None = None,
         **openai_kwargs: Any,
     ) -> tuple[Any, dict[str, Any] | None]:
         req_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
@@ -770,6 +918,11 @@ class MeteredOpenAIClient(_BaseMeteredProviderClient):
             tool_calls=tool_calls,
             is_batch=is_batch,
             deployment=deployment,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            agent_run_limit_usd=agent_run_limit_usd,
+            ledger_metadata=ledger_metadata,
         )
 
         start_ns = time.perf_counter_ns()
@@ -795,6 +948,11 @@ class MeteredOpenAIClient(_BaseMeteredProviderClient):
             tool_calls=tool_calls,
             is_batch=is_batch,
             deployment=deployment,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            agent_run_limit_usd=agent_run_limit_usd,
+            ledger_metadata=ledger_metadata,
         )
         return response, settlement
 
@@ -1038,6 +1196,7 @@ class MeteredGeminiClient(_BaseMeteredProviderClient):
         org_id: str,
         provider: str = "google",
         deployment: str = "google-ai",
+        project_id: str | None = None,
         dlq: RetryDeadLetterQueue | None = None,
     ) -> None:
         super().__init__(
@@ -1045,6 +1204,7 @@ class MeteredGeminiClient(_BaseMeteredProviderClient):
             org_id=org_id,
             provider=provider,
             deployment=deployment,
+            project_id=project_id,
             dlq=dlq,
         )
         self.gemini = gemini_client
@@ -1260,6 +1420,7 @@ class MeteredAnthropicClient(_BaseMeteredProviderClient):
         org_id: str,
         provider: str = "anthropic",
         deployment: str = "cloud-api",
+        project_id: str | None = None,
         dlq: RetryDeadLetterQueue | None = None,
     ) -> None:
         super().__init__(
@@ -1267,6 +1428,7 @@ class MeteredAnthropicClient(_BaseMeteredProviderClient):
             org_id=org_id,
             provider=provider,
             deployment=deployment,
+            project_id=project_id,
             dlq=dlq,
         )
         self.anthropic = anthropic_client

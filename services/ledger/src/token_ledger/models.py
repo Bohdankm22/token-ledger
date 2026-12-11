@@ -52,6 +52,33 @@ class Organization(Base):
     )
 
 
+class Project(Base):
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    spend_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cumulative_spend_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    default_agent_run_limit_nanos: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0
+    )
+    is_frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("spend_limit_nanos >= 0", name="ck_proj_spend_limit_nonneg"),
+        CheckConstraint("cumulative_spend_nanos >= 0", name="ck_proj_cumulative_spend_nonneg"),
+        CheckConstraint(
+            "default_agent_run_limit_nanos >= 0",
+            name="ck_proj_agent_run_limit_nonneg",
+        ),
+    )
+
+
 class LedgerAccount(Base):
     __tablename__ = "ledger_accounts"
 
@@ -158,6 +185,13 @@ class CreditHold(Base):
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    project_id: Mapped[str | None] = mapped_column(
+        ForeignKey("projects.id"), nullable=True, index=True
+    )
+    end_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    agent_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    agent_run_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom")
     deployment: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -190,7 +224,10 @@ class CreditHold(Base):
             name="ck_hold_split_sum",
         ),
         CheckConstraint("settled_nanos >= 0", name="ck_hold_settled_nonneg"),
+        CheckConstraint("agent_run_limit_nanos >= 0", name="ck_hold_agent_limit_nonneg"),
         Index("idx_holds_status_expiry", "status", "expires_at"),
+        Index("idx_holds_org_project_status", "org_id", "project_id", "status"),
+        Index("idx_holds_org_agent_run_status", "org_id", "agent_run_id", "status"),
     )
 
 
@@ -245,6 +282,12 @@ class UsageEvent(Base):
     idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    project_id: Mapped[str | None] = mapped_column(
+        ForeignKey("projects.id"), nullable=True, index=True
+    )
+    end_user_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    agent_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     request_id: Mapped[str] = mapped_column(String(256), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom", index=True)
@@ -281,6 +324,9 @@ class UsageEvent(Base):
         CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
         Index("idx_usage_org_time", "org_id", "event_timestamp"),
         Index("idx_usage_provider_model", "provider", "model", "deployment"),
+        Index("idx_usage_org_project", "org_id", "project_id"),
+        Index("idx_usage_org_agent_run", "org_id", "agent_run_id"),
+        Index("idx_usage_org_end_user", "org_id", "end_user_id"),
     )
 
 

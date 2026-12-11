@@ -6,8 +6,9 @@ Guarantees:
 - Reusing an `idempotency_key` with a different payload raises `409 IdempotencyConflictError`.
 - Late-arriving / out-of-order events are priced using the pricing version effective at
   `event_timestamp`, NOT ingestion time.
-- If `hold_id` is provided, usage ingestion atomically settles the pre-flight hold and posts
-  the ledger journal inside a single ACID transaction.
+- If `hold_id` is provided, usage ingestion atomically settles the pre-flight hold, inherits
+  hierarchical attribution tags (`project_id`, `end_user_id`, `agent_run_id`, `metadata`), and
+  posts the ledger journal inside a single ACID transaction.
 - Zero-cost local OSS telemetry events (e.g., `ollama/llama-3.2-3b` @ `$0.00`) are durably
   recorded for FinOps observability without posting zero-amount ledger lines, keeping double-entry
   and 5-assertion reconciliation strictly `CLEAN`.
@@ -20,9 +21,14 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select
 
+from token_ledger.attribution_service import (
+    canonicalize_metadata,
+    lock_and_check_attribution_in_tx,
+)
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
@@ -43,6 +49,8 @@ from token_ledger.ledger_service import (
 from token_ledger.models import Organization, UsageEvent
 from token_ledger.money import UsageCostBreakdown, compute_usage_cost, nanos_to_usd_str
 from token_ledger.pricing_service import PricingService
+
+VALID_SUMMARY_GROUP_BY = ("model", "project", "end_user", "agent_run")
 
 
 def _norm(dt: datetime | None) -> datetime:
@@ -70,10 +78,18 @@ def compute_payload_hash(
     event_timestamp: datetime | None = None,
     deployment: str = "cloud-api",
     provider: str | None = None,
+    project_id: str | None = None,
+    end_user_id: str | None = None,
+    agent_run_id: str | None = None,
+    metadata_json: str | None = None,
 ) -> str:
     canonical = json.dumps(
         {
             "org_id": org_id,
+            "project_id": project_id,
+            "end_user_id": end_user_id,
+            "agent_run_id": agent_run_id,
+            "metadata_json": metadata_json,
             "request_id": request_id,
             "model": model,
             "provider": provider,
@@ -138,8 +154,14 @@ class MeteringService:
         event_timestamp: datetime | None = None,
         deployment: str = "cloud-api",
         provider: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_nanos: int = 0,
+        metadata: dict[str, Any] | None = None,
     ) -> MeteringResult:
         eff_ts = _norm(event_timestamp)
+        meta_json = canonicalize_metadata(metadata)
         payload_hash = compute_payload_hash(
             org_id=org_id,
             request_id=request_id,
@@ -156,6 +178,10 @@ class MeteringService:
             event_timestamp=event_timestamp,
             deployment=deployment,
             provider=provider,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            metadata_json=meta_json,
         )
 
         # Resolve effective-dated rate before entering write lock
@@ -186,6 +212,10 @@ class MeteringService:
         ]
         if hold_id:
             lock_keys.append(hold_id)
+        if project_id:
+            lock_keys.append(f"proj:{project_id}")
+        if agent_run_id:
+            lock_keys.append(f"agent_run:{org_id}:{agent_run_id}")
 
         async with self.db.transaction(lock_keys=lock_keys) as session:
             existing = (
@@ -206,7 +236,7 @@ class MeteringService:
 
             journal_id: str | None = None
             if hold_id is not None:
-                _, journal_id = await self.holds.settle_hold_in_tx(
+                settled_hold, journal_id = await self.holds.settle_hold_in_tx(
                     session,
                     hold_id=hold_id,
                     actual_cost_nanos=breakdown.total_nanos,
@@ -214,51 +244,104 @@ class MeteringService:
                     effective_at=eff_ts,
                     expected_org_id=org_id,
                 )
-            elif breakdown.total_nanos == 0:
-                # Zero-cost local/OSS telemetry event (e.g., Ollama dev tier or 0-unit probe):
-                # verify org is active, record UsageEvent for observability, and omit 0-amount journal lines.
-                if org.is_frozen:
-                    raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
-                journal_id = None
+                if (
+                    project_id is not None
+                    and settled_hold.project_id is not None
+                    and project_id != settled_hold.project_id
+                ):
+                    raise InvalidRequestError(
+                        f"Usage event project_id '{project_id}' conflicts with "
+                        f"hold project_id '{settled_hold.project_id}'."
+                    )
+                resolved_project_id = (
+                    project_id if project_id is not None else settled_hold.project_id
+                )
+                resolved_end_user_id = (
+                    end_user_id if end_user_id is not None else settled_hold.end_user_id
+                )
+                resolved_agent_run_id = (
+                    agent_run_id if agent_run_id is not None else settled_hold.agent_run_id
+                )
+                resolved_meta_json = (
+                    meta_json if meta_json is not None else settled_hold.metadata_json
+                )
+                # Lock project (if any) to verify ownership & increment cumulative_spend_nanos,
+                # while permitting already-authorized holds to settle even if project froze mid-stream.
+                proj, _ = await lock_and_check_attribution_in_tx(
+                    session,
+                    is_sqlite=self.db.is_sqlite,
+                    org_id=org_id,
+                    requested_nanos=breakdown.total_nanos,
+                    project_id=resolved_project_id,
+                    agent_run_id=resolved_agent_run_id,
+                    enforce_caps=False,
+                )
             else:
-                alloc = await self.credits.allocate_usage_funding_in_tx(
+                resolved_project_id = project_id
+                resolved_end_user_id = end_user_id
+                resolved_agent_run_id = agent_run_id
+                resolved_meta_json = meta_json
+                proj, _ = await lock_and_check_attribution_in_tx(
                     session,
+                    is_sqlite=self.db.is_sqlite,
                     org_id=org_id,
-                    amount_nanos=breakdown.total_nanos,
-                    as_of=eff_ts,
-                    allow_postpaid=True,
+                    requested_nanos=breakdown.total_nanos,
+                    project_id=resolved_project_id,
+                    agent_run_id=resolved_agent_run_id,
+                    agent_run_limit_nanos=agent_run_limit_nanos,
+                    enforce_caps=True,
                 )
-                lines: list[PostingLine] = [
-                    PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
-                ]
-                if alloc.prepaid_nanos > 0:
-                    lines.append(
-                        PostingLine(org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos)
+                if breakdown.total_nanos == 0:
+                    if org.is_frozen:
+                        raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+                    journal_id = None
+                else:
+                    alloc = await self.credits.allocate_usage_funding_in_tx(
+                        session,
+                        org_id=org_id,
+                        amount_nanos=breakdown.total_nanos,
+                        as_of=eff_ts,
+                        allow_postpaid=True,
                     )
-                if alloc.postpaid_nanos > 0:
-                    lines.append(
-                        PostingLine(org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos)
-                    )
+                    lines: list[PostingLine] = [
+                        PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
+                    ]
+                    if alloc.prepaid_nanos > 0:
+                        lines.append(
+                            PostingLine(org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos)
+                        )
+                    if alloc.postpaid_nanos > 0:
+                        lines.append(
+                            PostingLine(
+                                org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos
+                            )
+                        )
 
-                entry = await self.ledger.post_entry_in_tx(
-                    session,
-                    entry_type="USAGE_CHARGE",
-                    description=f"AI usage charge {resolved_provider}/{model} ({deployment}) req={request_id}",
-                    org_id=org_id,
-                    reference_id=request_id,
-                    idempotency_key=f"usage:{idempotency_key}",
-                    effective_at=eff_ts,
-                    lines=lines,
-                )
-                journal_id = entry.id
+                    entry = await self.ledger.post_entry_in_tx(
+                        session,
+                        entry_type="USAGE_CHARGE",
+                        description=f"AI usage charge {resolved_provider}/{model} ({deployment}) req={request_id}",
+                        org_id=org_id,
+                        reference_id=request_id,
+                        idempotency_key=f"usage:{idempotency_key}",
+                        effective_at=eff_ts,
+                        lines=lines,
+                    )
+                    journal_id = entry.id
 
             org.cumulative_spend_nanos += breakdown.total_nanos
+            if proj is not None:
+                proj.cumulative_spend_nanos += breakdown.total_nanos
 
             ev = UsageEvent(
                 id=f"ue_{uuid.uuid4().hex[:18]}",
                 idempotency_key=idempotency_key,
                 payload_hash=payload_hash,
                 org_id=org_id,
+                project_id=resolved_project_id,
+                end_user_id=resolved_end_user_id,
+                agent_run_id=resolved_agent_run_id,
+                metadata_json=resolved_meta_json,
                 request_id=request_id,
                 model=model,
                 provider=resolved_provider,
@@ -281,34 +364,67 @@ class MeteringService:
             await session.flush()
             return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)
 
-    async def get_usage_summary(self, *, org_id: str | None = None) -> dict[str, object]:
-        """Aggregate usage telemetry and spend across providers, models, and deployments."""
+    async def get_usage_summary(
+        self,
+        *,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        group_by: str = "model",
+    ) -> dict[str, object]:
+        """Aggregate usage telemetry and spend by model, project, end-user, or agent-run."""
+        if group_by not in VALID_SUMMARY_GROUP_BY:
+            raise InvalidRequestError(
+                f"Unsupported group_by '{group_by}'; expected one of {VALID_SUMMARY_GROUP_BY}."
+            )
+
         cost_sum = func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0).label("total_cost")
         cnt_col = func.count(UsageEvent.id).label("event_count")
-        stmt = (
-            select(
+
+        if group_by == "model":
+            dim_cols: tuple[Any, ...] = (
                 UsageEvent.provider,
                 UsageEvent.model,
                 UsageEvent.deployment,
-                cnt_col,
-                func.coalesce(func.sum(UsageEvent.input_tokens), 0),
-                func.coalesce(func.sum(UsageEvent.output_tokens), 0),
-                func.coalesce(func.sum(UsageEvent.reasoning_tokens), 0),
-                func.coalesce(func.sum(UsageEvent.cache_creation_input_tokens), 0),
-                func.coalesce(func.sum(UsageEvent.cache_read_input_tokens), 0),
-                func.coalesce(func.sum(UsageEvent.compute_ms), 0),
-                func.coalesce(func.sum(UsageEvent.tool_calls), 0),
-                cost_sum,
             )
-            .group_by(UsageEvent.provider, UsageEvent.model, UsageEvent.deployment)
+        elif group_by == "project":
+            dim_cols = (UsageEvent.project_id,)
+        elif group_by == "end_user":
+            dim_cols = (UsageEvent.end_user_id,)
+        else:
+            dim_cols = (UsageEvent.agent_run_id,)
+
+        metric_cols = (
+            cnt_col,
+            func.coalesce(func.sum(UsageEvent.input_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.output_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.reasoning_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.cache_creation_input_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.cache_read_input_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.compute_ms), 0),
+            func.coalesce(func.sum(UsageEvent.tool_calls), 0),
+            cost_sum,
+        )
+
+        stmt = (
+            select(*dim_cols, *metric_cols)
+            .group_by(*dim_cols)
             .order_by(cost_sum.desc(), cnt_col.desc())
         )
         if org_id:
             stmt = stmt.where(UsageEvent.org_id == org_id)
+        if project_id:
+            stmt = stmt.where(UsageEvent.project_id == project_id)
+        if end_user_id:
+            stmt = stmt.where(UsageEvent.end_user_id == end_user_id)
+        if agent_run_id:
+            stmt = stmt.where(UsageEvent.agent_run_id == agent_run_id)
 
         async with self.db.session_factory() as session:
             rows = (await session.execute(stmt)).all()
 
+        offset = len(dim_cols)
         groups: list[dict[str, object]] = []
         tot_events = 0
         tot_in = 0
@@ -320,16 +436,16 @@ class MeteringService:
         tot_cost = 0
 
         for row in rows:
-            ev_count = int(row[3] or 0)
-            in_tok = int(row[4] or 0)
-            out_tok = int(row[5] or 0)
-            reas_tok = int(row[6] or 0)
-            cw_tok = int(row[7] or 0)
-            cr_tok = int(row[8] or 0)
+            ev_count = int(row[offset + 0] or 0)
+            in_tok = int(row[offset + 1] or 0)
+            out_tok = int(row[offset + 2] or 0)
+            reas_tok = int(row[offset + 3] or 0)
+            cw_tok = int(row[offset + 4] or 0)
+            cr_tok = int(row[offset + 5] or 0)
             cached_tok = cw_tok + cr_tok
-            comp_ms = int(row[9] or 0)
-            tools = int(row[10] or 0)
-            cost_nanos = int(row[11] or 0)
+            comp_ms = int(row[offset + 6] or 0)
+            tools = int(row[offset + 7] or 0)
+            cost_nanos = int(row[offset + 8] or 0)
 
             tot_events += ev_count
             tot_in += in_tok
@@ -340,11 +456,22 @@ class MeteringService:
             tot_tools += tools
             tot_cost += cost_nanos
 
-            groups.append(
-                {
+            if group_by == "model":
+                dim_dict: dict[str, object] = {
                     "provider": str(row[0]),
                     "model": str(row[1]),
                     "deployment": str(row[2]),
+                }
+            elif group_by == "project":
+                dim_dict = {"project_id": str(row[0]) if row[0] is not None else None}
+            elif group_by == "end_user":
+                dim_dict = {"end_user_id": str(row[0]) if row[0] is not None else None}
+            else:
+                dim_dict = {"agent_run_id": str(row[0]) if row[0] is not None else None}
+
+            groups.append(
+                {
+                    **dim_dict,
                     "event_count": ev_count,
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
@@ -362,6 +489,7 @@ class MeteringService:
 
         return {
             "org_id": org_id,
+            "group_by": group_by,
             "groups": groups,
             "totals": {
                 "event_count": tot_events,

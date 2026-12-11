@@ -14,6 +14,20 @@ CREATE TABLE IF NOT EXISTS organizations (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    name TEXT NOT NULL,
+    spend_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (spend_limit_nanos >= 0),
+    cumulative_spend_nanos BIGINT NOT NULL DEFAULT 0 CHECK (cumulative_spend_nanos >= 0),
+    default_agent_run_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (default_agent_run_limit_nanos >= 0),
+    is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    metadata_json TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_projects_org_id ON projects(org_id);
+
 CREATE TABLE IF NOT EXISTS ledger_accounts (
     id TEXT PRIMARY KEY,
     org_id TEXT REFERENCES organizations(id),
@@ -71,6 +85,11 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     id TEXT PRIMARY KEY,
     idempotency_key TEXT NOT NULL UNIQUE,
     org_id TEXT NOT NULL REFERENCES organizations(id),
+    project_id TEXT REFERENCES projects(id),
+    end_user_id TEXT,
+    agent_run_id TEXT,
+    agent_run_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (agent_run_limit_nanos >= 0),
+    metadata_json TEXT,
     model TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'custom',
     deployment TEXT,
@@ -88,6 +107,8 @@ CREATE TABLE IF NOT EXISTS credit_holds (
 ) WITH (fillfactor = 80);
 
 CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_holds_org_project_status ON credit_holds(org_id, project_id, status);
+CREATE INDEX IF NOT EXISTS idx_holds_org_agent_run_status ON credit_holds(org_id, agent_run_id, status);
 
 CREATE TABLE IF NOT EXISTS pricing_versions (
     id TEXT PRIMARY KEY,
@@ -118,6 +139,10 @@ CREATE TABLE IF NOT EXISTS usage_events (
     idempotency_key TEXT NOT NULL UNIQUE,
     payload_hash TEXT NOT NULL,
     org_id TEXT NOT NULL REFERENCES organizations(id),
+    project_id TEXT REFERENCES projects(id),
+    end_user_id TEXT,
+    agent_run_id TEXT,
+    metadata_json TEXT,
     request_id TEXT NOT NULL,
     model TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'custom',
@@ -140,6 +165,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
 
 CREATE INDEX IF NOT EXISTS idx_usage_events_org_time ON usage_events(org_id, event_timestamp);
 CREATE INDEX IF NOT EXISTS idx_usage_provider_model ON usage_events(provider, model, deployment);
+CREATE INDEX IF NOT EXISTS idx_usage_org_project ON usage_events(org_id, project_id);
+CREATE INDEX IF NOT EXISTS idx_usage_org_agent_run ON usage_events(org_id, agent_run_id);
+CREATE INDEX IF NOT EXISTS idx_usage_org_end_user ON usage_events(org_id, end_user_id);
 
 CREATE TABLE IF NOT EXISTS stripe_events (
     id TEXT PRIMARY KEY,
