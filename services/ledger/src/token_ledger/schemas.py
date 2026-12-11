@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +34,11 @@ class PlaceHoldRequest(BaseModel):
     is_batch: bool = False
     provider: str | None = None
     deployment: str | None = None
+    project_id: str | None = None
+    end_user_id: str | None = None
+    agent_run_id: str | None = None
+    agent_run_limit_usd: str | None = None
+    metadata: dict[str, Any] | None = None
     idempotency_key: str
     ttl_seconds: int | None = Field(default=None, ge=1, le=86400)
 
@@ -62,6 +68,11 @@ class IngestUsageRequest(BaseModel):
     model: str
     provider: str | None = None
     deployment: str = "cloud-api"
+    project_id: str | None = None
+    end_user_id: str | None = None
+    agent_run_id: str | None = None
+    agent_run_limit_usd: str | None = None
+    metadata: dict[str, Any] | None = None
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
@@ -134,3 +145,15 @@ class RotateApiKeyRequest(BaseModel):
     scopes: list[str] | None = None
     expires_at: datetime | None = None
     clear_expiry: bool = False
+
+
+class CreateProjectRequest(BaseModel):
+    project_id: str = Field(..., min_length=2, max_length=120)
+    name: str = Field(..., min_length=1, max_length=250)
+    spend_limit_usd: str = "0"
+    default_agent_run_limit_usd: str = "0"
+    metadata: dict[str, Any] | None = None
+
+
+class FreezeProjectRequest(BaseModel):
+    is_frozen: bool = True

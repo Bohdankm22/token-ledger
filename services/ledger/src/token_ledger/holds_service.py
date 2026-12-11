@@ -16,10 +16,15 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from token_ledger.attribution_service import (
+    canonicalize_metadata,
+    lock_and_check_attribution_in_tx,
+)
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
@@ -76,9 +81,15 @@ class HoldsService:
         now: datetime | None = None,
         provider: str = "custom",
         deployment: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        agent_run_limit_nanos: int = 0,
+        metadata: dict[str, Any] | None = None,
     ) -> CreditHold:
         if estimated_max_nanos <= 0:
             raise InvalidRequestError("estimated_max_nanos must be positive")
+        meta_json = canonicalize_metadata(metadata)
 
         ts = _norm(now) if now is not None else _utcnow()
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
@@ -92,6 +103,10 @@ class HoldsService:
             held_acc_id,
             postpaid_acc_id,
         ]
+        if project_id:
+            lock_keys.append(f"proj:{project_id}")
+        if agent_run_id:
+            lock_keys.append(f"agent_run:{org_id}:{agent_run_id}")
         async with self.db.transaction(lock_keys=lock_keys) as session:
             existing = (
                 await session.execute(
@@ -106,6 +121,17 @@ class HoldsService:
                 raise EntityNotFoundError(f"Organization not found: {org_id}")
             if org.is_frozen:
                 raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+
+            _, effective_run_limit = await lock_and_check_attribution_in_tx(
+                session,
+                is_sqlite=self.db.is_sqlite,
+                org_id=org_id,
+                requested_nanos=estimated_max_nanos,
+                project_id=project_id,
+                agent_run_id=agent_run_id,
+                agent_run_limit_nanos=agent_run_limit_nanos,
+                enforce_caps=True,
+            )
 
             # Lazily expire past-due promo/prepaid grants BEFORE evaluating available balance
             await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
@@ -175,6 +201,11 @@ class HoldsService:
                 id=f"hld_{uuid.uuid4().hex[:16]}",
                 idempotency_key=idempotency_key,
                 org_id=org_id,
+                project_id=project_id,
+                end_user_id=end_user_id,
+                agent_run_id=agent_run_id,
+                agent_run_limit_nanos=effective_run_limit,
+                metadata_json=meta_json,
                 model=model,
                 provider=provider,
                 deployment=deployment,

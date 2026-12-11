@@ -45,7 +45,7 @@ flowchart LR
   - **Scope:** `models.py`, `migrations/001_initial_schema.sql`, `auth_service.py`, `api.py`, `sdk/python`.
   - **Deliverables:** Issue `tl_live_<prefix>_<secret>` API keys storing only SHA-256 digests + key prefixes; enforce fine-grained scopes (`admin:*`, `holds:write`, `usage:write`, `org:read`), key rotation/revocation, `last_used_at` tracking, and strict tenant isolation so an org-scoped key cannot access or charge another `org_id` (while preserving root `LEDGER_API_KEY` admin compatibility).
 
-- [ ] **Day 3 — Hierarchical Cost Attribution (`Project` / `End-User` / `Agent-Run` Circuit Breakers)**
+- [x] **Day 3 — Hierarchical Cost Attribution (`Project` / `End-User` / `Agent-Run` Circuit Breakers)** ([#33](https://github.com/Bohdankm22/token-ledger/issues/33))
   - **Scope:** `models.py`, `holds_service.py`, `metering_service.py`, `schemas.py`, `api.py`.
   - **Deliverables:** Add `projects` belonging to organizations plus optional `project_id`, `end_user_id`, `agent_run_id`, and structured JSON `metadata` tags on `CreditHold` and `UsageEvent`. Enforce optional per-project and per-agent-run spend caps so a single runaway agent loop cannot drain an organization's entire wallet, and expose grouped FinOps summaries by project/end-user/agent-run.
 

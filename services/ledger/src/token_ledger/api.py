@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 
+from token_ledger.attribution_service import AttributionService, parse_metadata
 from token_ledger.auth_service import (
     SCOPE_ADMIN,
     SCOPE_HOLDS_WRITE,
@@ -55,8 +56,10 @@ from token_ledger.schemas import (
     CreateApiKeyRequest,
     CreateOrgApiKeyRequest,
     CreateOrgRequest,
+    CreateProjectRequest,
     DemoStripeWebhookRequest,
     EstimateCostRequest,
+    FreezeProjectRequest,
     GrantCreditsRequest,
     IngestUsageRequest,
     PlaceHoldRequest,
@@ -73,6 +76,7 @@ from token_ledger.stripe_service import StripeService, sign_stripe_payload
 class LedgerContainer:
     db: Database
     auth: AuthService
+    attribution: AttributionService
     ledger: LedgerService
     credits: CreditsService
     holds: HoldsService
@@ -99,6 +103,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         max_overflow=c.db_max_overflow,
     )
     auth = AuthService(db)
+    attribution = AttributionService(db)
     ledger = LedgerService(db)
     credits = CreditsService(db, ledger)
     holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
@@ -114,6 +119,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     return LedgerContainer(
         db=db,
         auth=auth,
+        attribution=attribution,
         ledger=ledger,
         credits=credits,
         holds=holds,
@@ -422,6 +428,56 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "journal_entry_id": grant.journal_entry_id,
         }
 
+    # --- Projects & Sub-Tenant Attribution ---
+    @app.post("/v1/orgs/{org_id}/projects", status_code=201)
+    async def create_project(
+        org_id: str, body: CreateProjectRequest, request: Request
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        spend_limit_nanos = _parse_usd_nanos(body.spend_limit_usd, "spend_limit_usd")
+        run_limit_nanos = _parse_usd_nanos(
+            body.default_agent_run_limit_usd, "default_agent_run_limit_usd"
+        )
+        proj = await container.attribution.create_or_update_project(
+            org_id=org_id,
+            project_id=body.project_id,
+            name=body.name,
+            spend_limit_nanos=spend_limit_nanos,
+            default_agent_run_limit_nanos=run_limit_nanos,
+            metadata=body.metadata,
+        )
+        return await container.attribution.get_project_summary(org_id=org_id, project_id=proj.id)
+
+    @app.get("/v1/orgs/{org_id}/projects")
+    async def list_projects(org_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        projects = await container.attribution.list_project_summaries(org_id=org_id)
+        return {"org_id": org_id, "projects": projects}
+
+    @app.get("/v1/orgs/{org_id}/projects/{project_id}")
+    async def get_project(org_id: str, project_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        return await container.attribution.get_project_summary(org_id=org_id, project_id=project_id)
+
+    @app.post("/v1/orgs/{org_id}/projects/{project_id}/freeze")
+    async def freeze_project(
+        org_id: str,
+        project_id: str,
+        body: FreezeProjectRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        await container.attribution.set_project_frozen(
+            org_id=org_id,
+            project_id=project_id,
+            is_frozen=body.is_frozen,
+        )
+        return await container.attribution.get_project_summary(org_id=org_id, project_id=project_id)
+
     @app.post("/v1/credits/sweep-expired")
     async def sweep_expired_grants(request: Request) -> dict[str, object]:
         _principal(request).require_scope(SCOPE_ADMIN)
@@ -476,6 +532,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             if resolved_provider is None:
                 resolved_provider = pv.provider
 
+        agent_run_limit_nanos = (
+            _parse_usd_nanos(body.agent_run_limit_usd, "agent_run_limit_usd")
+            if body.agent_run_limit_usd is not None
+            else 0
+        )
         hold = await container.holds.place_hold(
             org_id=body.org_id,
             model=body.model,
@@ -484,10 +545,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             ttl_seconds=body.ttl_seconds,
             provider=resolved_provider or "custom",
             deployment=body.deployment,
+            project_id=body.project_id,
+            end_user_id=body.end_user_id,
+            agent_run_id=body.agent_run_id,
+            agent_run_limit_nanos=agent_run_limit_nanos,
+            metadata=body.metadata,
         )
         return {
             "hold_id": hold.id,
             "org_id": hold.org_id,
+            "project_id": hold.project_id,
+            "end_user_id": hold.end_user_id,
+            "agent_run_id": hold.agent_run_id,
+            "agent_run_limit_nanos": hold.agent_run_limit_nanos,
+            "metadata": parse_metadata(hold.metadata_json),
             "model": hold.model,
             "provider": hold.provider,
             "deployment": hold.deployment,
@@ -534,6 +605,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     async def list_holds(
         request: Request,
         org_id: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, object]:
@@ -549,12 +623,23 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
             if effective_org:
                 stmt = stmt.where(CreditHold.org_id == effective_org)
+            if project_id:
+                stmt = stmt.where(CreditHold.project_id == project_id)
+            if end_user_id:
+                stmt = stmt.where(CreditHold.end_user_id == end_user_id)
+            if agent_run_id:
+                stmt = stmt.where(CreditHold.agent_run_id == agent_run_id)
             rows = (await session.execute(stmt)).scalars().all()
         return {
             "holds": [
                 {
                     "hold_id": h.id,
                     "org_id": h.org_id,
+                    "project_id": h.project_id,
+                    "end_user_id": h.end_user_id,
+                    "agent_run_id": h.agent_run_id,
+                    "agent_run_limit_nanos": h.agent_run_limit_nanos,
+                    "metadata": parse_metadata(h.metadata_json),
                     "model": h.model,
                     "provider": h.provider,
                     "deployment": h.deployment,
@@ -678,6 +763,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         p = _principal(request)
         p.require_scope(SCOPE_USAGE_WRITE)
         p.enforce_org(body.org_id)
+        agent_run_limit_nanos = (
+            _parse_usd_nanos(body.agent_run_limit_usd, "agent_run_limit_usd")
+            if body.agent_run_limit_usd is not None
+            else 0
+        )
         res = await container.metering.ingest_usage(
             org_id=body.org_id,
             idempotency_key=body.idempotency_key,
@@ -685,6 +775,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             model=body.model,
             provider=body.provider,
             deployment=body.deployment,
+            project_id=body.project_id,
+            end_user_id=body.end_user_id,
+            agent_run_id=body.agent_run_id,
+            agent_run_limit_nanos=agent_run_limit_nanos,
+            metadata=body.metadata,
             input_tokens=body.input_tokens,
             output_tokens=body.output_tokens,
             reasoning_tokens=body.reasoning_tokens,
@@ -699,6 +794,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {
             "event_id": res.event.id,
             "idempotent_replay": res.idempotent_replay,
+            "org_id": res.event.org_id,
+            "project_id": res.event.project_id,
+            "end_user_id": res.event.end_user_id,
+            "agent_run_id": res.event.agent_run_id,
+            "metadata": parse_metadata(res.event.metadata_json),
             "model": res.event.model,
             "provider": res.event.provider,
             "deployment": res.event.deployment,
@@ -711,16 +811,32 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/v1/usage/summary")
-    async def get_usage_summary(request: Request, org_id: str | None = None) -> dict[str, object]:
+    async def get_usage_summary(
+        request: Request,
+        org_id: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
+        group_by: str = Query(default="model", pattern="^(model|project|end_user|agent_run)$"),
+    ) -> dict[str, object]:
         p = _principal(request)
         p.require_scope(SCOPE_ORG_READ)
         effective_org = p.effective_org_filter(org_id)
-        return await container.metering.get_usage_summary(org_id=effective_org)
+        return await container.metering.get_usage_summary(
+            org_id=effective_org,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            group_by=group_by,
+        )
 
     @app.get("/v1/usage/events")
     async def list_usage_events(
         request: Request,
         org_id: str | None = None,
+        project_id: str | None = None,
+        end_user_id: str | None = None,
+        agent_run_id: str | None = None,
         provider: str | None = None,
         deployment: str | None = None,
         limit: int = Query(default=40, ge=1, le=500),
@@ -738,6 +854,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
             if effective_org:
                 stmt = stmt.where(UsageEvent.org_id == effective_org)
+            if project_id:
+                stmt = stmt.where(UsageEvent.project_id == project_id)
+            if end_user_id:
+                stmt = stmt.where(UsageEvent.end_user_id == end_user_id)
+            if agent_run_id:
+                stmt = stmt.where(UsageEvent.agent_run_id == agent_run_id)
             if provider:
                 stmt = stmt.where(UsageEvent.provider == provider)
             if deployment:
@@ -749,6 +871,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "event_id": ev.id,
                     "idempotency_key": ev.idempotency_key,
                     "org_id": ev.org_id,
+                    "project_id": ev.project_id,
+                    "end_user_id": ev.end_user_id,
+                    "agent_run_id": ev.agent_run_id,
+                    "metadata": parse_metadata(ev.metadata_json),
                     "request_id": ev.request_id,
                     "model": ev.model,
                     "provider": ev.provider,

@@ -62,6 +62,16 @@ class HoldOwnershipError(TokenLedgerError):
     error_code = "hold_org_mismatch"
 
 
+class ProjectOwnershipError(TokenLedgerError):
+    status_code = 403
+    error_code = "project_org_mismatch"
+
+
+class ProjectFrozenError(TokenLedgerError):
+    status_code = 403
+    error_code = "project_frozen"
+
+
 class UnauthorizedError(TokenLedgerError):
     status_code = 401
     error_code = "unauthorized"
