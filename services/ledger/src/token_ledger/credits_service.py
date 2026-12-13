@@ -329,15 +329,23 @@ class CreditsService:
         postpaid_acc_id = org_postpaid_ar_account(org_id)
         accs = await self.ledger.lock_accounts(session, [prepaid_acc_id, postpaid_acc_id])
 
-        # Hard spend cap applies to cumulative org usage (both prepaid and postpaid)
-        if (
-            not allow_frozen_settlement
-            and org.spend_limit_nanos > 0
-            and org.cumulative_spend_nanos + amount_nanos > org.spend_limit_nanos
-        ):
-            raise SpendCapExceededError(
-                f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
+        # Hard spend cap applies to cumulative org usage + active holds (both prepaid and postpaid)
+        if not allow_frozen_settlement and org.spend_limit_nanos > 0:
+            active_org_holds = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditHold.held_nanos), 0)).where(
+                            CreditHold.org_id == org_id,
+                            CreditHold.status == "ACTIVE",
+                        )
+                    )
+                ).scalar_one()
+                or 0
             )
+            if org.cumulative_spend_nanos + active_org_holds + amount_nanos > org.spend_limit_nanos:
+                raise SpendCapExceededError(
+                    f"Org {org_id} hit hard spend cap ({org.spend_limit_nanos} nanos)."
+                )
 
         # Available prepaid backing includes any active prepaid hold being settled right now
         available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos) + from_held_nanos

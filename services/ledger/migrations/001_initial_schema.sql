@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     model TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'custom',
     deployment TEXT,
+    estimated_tokens BIGINT NOT NULL DEFAULT 0 CHECK (estimated_tokens >= 0),
     held_nanos BIGINT NOT NULL CHECK (held_nanos > 0),
     held_prepaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_prepaid_nanos >= 0),
     held_postpaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_postpaid_nanos >= 0),
@@ -109,6 +110,7 @@ CREATE TABLE IF NOT EXISTS credit_holds (
 CREATE INDEX IF NOT EXISTS idx_credit_holds_active_expiry ON credit_holds(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_holds_org_project_status ON credit_holds(org_id, project_id, status);
 CREATE INDEX IF NOT EXISTS idx_holds_org_agent_run_status ON credit_holds(org_id, agent_run_id, status);
+CREATE INDEX IF NOT EXISTS idx_holds_org_status_created ON credit_holds(org_id, status, created_at);
 
 CREATE TABLE IF NOT EXISTS pricing_versions (
     id TEXT PRIMARY KEY,
@@ -210,6 +212,24 @@ CREATE TABLE IF NOT EXISTS api_keys (
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_org_id ON api_keys(org_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(key_prefix);
+
+CREATE TABLE IF NOT EXISTS budget_policies (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    project_id TEXT REFERENCES projects(id),
+    name TEXT NOT NULL,
+    period_type TEXT NOT NULL CHECK (period_type IN ('HOURLY', 'DAILY', 'WEEKLY', 'MONTHLY')),
+    window_mode TEXT NOT NULL DEFAULT 'CALENDAR_UTC' CHECK (window_mode IN ('CALENDAR_UTC', 'ROLLING')),
+    max_spend_nanos BIGINT NOT NULL DEFAULT 0 CHECK (max_spend_nanos >= 0),
+    max_tokens BIGINT NOT NULL DEFAULT 0 CHECK (max_tokens >= 0),
+    max_requests BIGINT NOT NULL DEFAULT 0 CHECK (max_requests >= 0),
+    is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_bp_has_limit CHECK (max_spend_nanos > 0 OR max_tokens > 0 OR max_requests > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_budget_policies_org_enabled ON budget_policies(org_id, is_enabled);
+CREATE INDEX IF NOT EXISTS idx_budget_policies_org_project ON budget_policies(org_id, project_id);
 
 -- =============================================================================
 -- Database-Level Financial Invariant Triggers (Append-Only + Balanced Journals)

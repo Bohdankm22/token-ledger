@@ -25,6 +25,7 @@ from token_ledger.attribution_service import (
     canonicalize_metadata,
     lock_and_check_attribution_in_tx,
 )
+from token_ledger.budget_service import check_budget_policies_in_tx
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
@@ -85,10 +86,13 @@ class HoldsService:
         end_user_id: str | None = None,
         agent_run_id: str | None = None,
         agent_run_limit_nanos: int = 0,
+        estimated_tokens: int = 0,
         metadata: dict[str, Any] | None = None,
     ) -> CreditHold:
         if estimated_max_nanos <= 0:
             raise InvalidRequestError("estimated_max_nanos must be positive")
+        if estimated_tokens < 0:
+            raise InvalidRequestError("estimated_tokens cannot be negative")
         meta_json = canonicalize_metadata(metadata)
 
         ts = _norm(now) if now is not None else _utcnow()
@@ -131,6 +135,15 @@ class HoldsService:
                 agent_run_id=agent_run_id,
                 agent_run_limit_nanos=agent_run_limit_nanos,
                 enforce_caps=True,
+            )
+            await check_budget_policies_in_tx(
+                session,
+                org_id=org_id,
+                project_id=project_id,
+                requested_nanos=estimated_max_nanos,
+                requested_tokens=estimated_tokens,
+                requested_requests=1,
+                as_of=ts,
             )
 
             # Lazily expire past-due promo/prepaid grants BEFORE evaluating available balance
@@ -209,6 +222,7 @@ class HoldsService:
                 model=model,
                 provider=provider,
                 deployment=deployment,
+                estimated_tokens=estimated_tokens,
                 held_nanos=estimated_max_nanos,
                 held_prepaid_nanos=held_prepaid_nanos,
                 held_postpaid_nanos=held_postpaid_nanos,

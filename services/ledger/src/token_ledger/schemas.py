@@ -157,3 +157,21 @@ class CreateProjectRequest(BaseModel):
 
 class FreezeProjectRequest(BaseModel):
     is_frozen: bool = True
+
+
+class CreateBudgetPolicyRequest(BaseModel):
+    policy_id: str | None = Field(default=None, min_length=2, max_length=120)
+    name: str = Field(..., min_length=1, max_length=250)
+    period_type: str = Field(..., pattern="^(HOURLY|DAILY|WEEKLY|MONTHLY)$")
+    window_mode: str = Field(default="CALENDAR_UTC", pattern="^(CALENDAR_UTC|ROLLING)$")
+    project_id: str | None = None
+    max_spend_usd: str = "0"
+    max_tokens: int = Field(default=0, ge=0)
+    max_requests: int = Field(default=0, ge=0)
+    is_enabled: bool = True
+    as_of: datetime | None = None
+
+
+class ToggleBudgetPolicyRequest(BaseModel):
+    is_enabled: bool = True
+    as_of: datetime | None = None
