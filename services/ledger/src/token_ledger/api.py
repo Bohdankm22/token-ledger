@@ -26,6 +26,7 @@ from token_ledger.auth_service import (
     AuthService,
     serialize_api_key,
 )
+from token_ledger.budget_service import BudgetService
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
@@ -54,6 +55,7 @@ from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
     CreateApiKeyRequest,
+    CreateBudgetPolicyRequest,
     CreateOrgApiKeyRequest,
     CreateOrgRequest,
     CreateProjectRequest,
@@ -68,6 +70,7 @@ from token_ledger.schemas import (
     RotateApiKeyRequest,
     RunReconciliationRequest,
     SimulateChaosRequest,
+    ToggleBudgetPolicyRequest,
 )
 from token_ledger.stripe_service import StripeService, sign_stripe_payload
 
@@ -77,6 +80,7 @@ class LedgerContainer:
     db: Database
     auth: AuthService
     attribution: AttributionService
+    budgets: BudgetService
     ledger: LedgerService
     credits: CreditsService
     holds: HoldsService
@@ -104,6 +108,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     )
     auth = AuthService(db)
     attribution = AttributionService(db)
+    budgets = BudgetService(db)
     ledger = LedgerService(db)
     credits = CreditsService(db, ledger)
     holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
@@ -120,6 +125,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         db=db,
         auth=auth,
         attribution=attribution,
+        budgets=budgets,
         ledger=ledger,
         credits=credits,
         holds=holds,
@@ -478,6 +484,71 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         )
         return await container.attribution.get_project_summary(org_id=org_id, project_id=project_id)
 
+    # --- Periodic & Rolling Budget Policies ---
+    @app.post("/v1/orgs/{org_id}/budgets", status_code=201)
+    async def create_budget_policy(
+        org_id: str,
+        body: CreateBudgetPolicyRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        max_spend_nanos = _parse_usd_nanos(body.max_spend_usd, "max_spend_usd")
+        return await container.budgets.create_policy(
+            org_id=org_id,
+            policy_id=body.policy_id,
+            name=body.name,
+            period_type=body.period_type,
+            window_mode=body.window_mode,
+            project_id=body.project_id,
+            max_spend_nanos=max_spend_nanos,
+            max_tokens=body.max_tokens,
+            max_requests=body.max_requests,
+            is_enabled=body.is_enabled,
+            as_of=body.as_of,
+        )
+
+    @app.get("/v1/orgs/{org_id}/budgets")
+    async def list_budget_policies(
+        org_id: str,
+        request: Request,
+        project_id: str | None = None,
+        as_of: datetime | None = None,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        policies = await container.budgets.list_policy_statuses(
+            org_id=org_id,
+            project_id=project_id,
+            as_of=as_of,
+        )
+        return {"org_id": org_id, "policies": policies}
+
+    @app.post("/v1/orgs/{org_id}/budgets/{policy_id}/toggle")
+    async def toggle_budget_policy(
+        org_id: str,
+        policy_id: str,
+        body: ToggleBudgetPolicyRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        return await container.budgets.set_policy_enabled(
+            org_id=org_id,
+            policy_id=policy_id,
+            is_enabled=body.is_enabled,
+            as_of=body.as_of,
+        )
+
+    @app.delete("/v1/orgs/{org_id}/budgets/{policy_id}")
+    async def delete_budget_policy(
+        org_id: str,
+        policy_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        await container.budgets.delete_policy(org_id=org_id, policy_id=policy_id)
+        return {"deleted": True, "policy_id": policy_id, "org_id": org_id}
+
     @app.post("/v1/credits/sweep-expired")
     async def sweep_expired_grants(request: Request) -> dict[str, object]:
         _principal(request).require_scope(SCOPE_ADMIN)
@@ -537,6 +608,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             if body.agent_run_limit_usd is not None
             else 0
         )
+        estimated_tokens = (
+            body.estimated_input_tokens + body.max_output_tokens + body.estimated_reasoning_tokens
+        )
         hold = await container.holds.place_hold(
             org_id=body.org_id,
             model=body.model,
@@ -549,6 +623,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             end_user_id=body.end_user_id,
             agent_run_id=body.agent_run_id,
             agent_run_limit_nanos=agent_run_limit_nanos,
+            estimated_tokens=estimated_tokens,
             metadata=body.metadata,
         )
         return {
@@ -558,6 +633,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "end_user_id": hold.end_user_id,
             "agent_run_id": hold.agent_run_id,
             "agent_run_limit_nanos": hold.agent_run_limit_nanos,
+            "estimated_tokens": hold.estimated_tokens,
             "metadata": parse_metadata(hold.metadata_json),
             "model": hold.model,
             "provider": hold.provider,
@@ -639,6 +715,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "end_user_id": h.end_user_id,
                     "agent_run_id": h.agent_run_id,
                     "agent_run_limit_nanos": h.agent_run_limit_nanos,
+                    "estimated_tokens": h.estimated_tokens,
                     "metadata": parse_metadata(h.metadata_json),
                     "model": h.model,
                     "provider": h.provider,

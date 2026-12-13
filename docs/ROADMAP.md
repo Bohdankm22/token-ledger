@@ -49,7 +49,7 @@ flowchart LR
   - **Scope:** `models.py`, `holds_service.py`, `metering_service.py`, `schemas.py`, `api.py`.
   - **Deliverables:** Add `projects` belonging to organizations plus optional `project_id`, `end_user_id`, `agent_run_id`, and structured JSON `metadata` tags on `CreditHold` and `UsageEvent`. Enforce optional per-project and per-agent-run spend caps so a single runaway agent loop cannot drain an organization's entire wallet, and expose grouped FinOps summaries by project/end-user/agent-run.
 
-- [ ] **Day 4 — Rolling & Periodic Budget Policies (`DAILY` / `WEEKLY` / `MONTHLY`)**
+- [x] **Day 4 — Rolling & Periodic Budget Policies (`DAILY` / `WEEKLY` / `MONTHLY`)** ([#35](https://github.com/Bohdankm22/token-ledger/issues/35))
   - **Scope:** `models.py`, `budget_service.py`, `holds_service.py`, `credits_service.py`, `api.py`.
   - **Deliverables:** Generalize budget enforcement beyond lifetime `cumulative_spend_nanos` with configurable calendar/rolling UTC period budgets (`DAILY`, `WEEKLY`, `MONTHLY`) and token/request velocity caps per organization or project that auto-reset cleanly across period boundaries under concurrency.
 

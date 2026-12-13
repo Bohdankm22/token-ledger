@@ -29,6 +29,7 @@ from token_ledger.attribution_service import (
     canonicalize_metadata,
     lock_and_check_attribution_in_tx,
 )
+from token_ledger.budget_service import check_budget_policies_in_tx
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
@@ -290,6 +291,22 @@ class MeteringService:
                     agent_run_id=resolved_agent_run_id,
                     agent_run_limit_nanos=agent_run_limit_nanos,
                     enforce_caps=True,
+                )
+                total_event_tokens = (
+                    input_tokens
+                    + output_tokens
+                    + reasoning_tokens
+                    + cache_creation_input_tokens
+                    + cache_read_input_tokens
+                )
+                await check_budget_policies_in_tx(
+                    session,
+                    org_id=org_id,
+                    project_id=resolved_project_id,
+                    requested_nanos=breakdown.total_nanos,
+                    requested_tokens=total_event_tokens,
+                    requested_requests=1,
+                    as_of=eff_ts,
                 )
                 if breakdown.total_nanos == 0:
                     if org.is_frozen:

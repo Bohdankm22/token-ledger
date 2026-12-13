@@ -47,6 +47,11 @@ class SpendCapExceededError(TokenLedgerError):
     error_code = "spend_cap_exceeded"
 
 
+class VelocityLimitExceededError(TokenLedgerError):
+    status_code = 429
+    error_code = "velocity_limit_exceeded"
+
+
 class OrganizationFrozenError(TokenLedgerError):
     status_code = 403
     error_code = "organization_frozen"

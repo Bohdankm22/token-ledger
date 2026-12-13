@@ -195,6 +195,7 @@ class CreditHold(Base):
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom")
     deployment: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    estimated_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     held_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     held_prepaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     held_postpaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -225,9 +226,11 @@ class CreditHold(Base):
         ),
         CheckConstraint("settled_nanos >= 0", name="ck_hold_settled_nonneg"),
         CheckConstraint("agent_run_limit_nanos >= 0", name="ck_hold_agent_limit_nonneg"),
+        CheckConstraint("estimated_tokens >= 0", name="ck_hold_est_tokens_nonneg"),
         Index("idx_holds_status_expiry", "status", "expires_at"),
         Index("idx_holds_org_project_status", "org_id", "project_id", "status"),
         Index("idx_holds_org_agent_run_status", "org_id", "agent_run_id", "status"),
+        Index("idx_holds_org_status_created", "org_id", "status", "created_at"),
     )
 
 
@@ -388,4 +391,44 @@ class ApiKey(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
+class BudgetPolicy(Base):
+    __tablename__ = "budget_policies"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    project_id: Mapped[str | None] = mapped_column(
+        ForeignKey("projects.id"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    period_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    window_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="CALENDAR_UTC")
+    max_spend_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    max_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    max_requests: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "period_type IN ('HOURLY', 'DAILY', 'WEEKLY', 'MONTHLY')",
+            name="ck_bp_period_type",
+        ),
+        CheckConstraint(
+            "window_mode IN ('CALENDAR_UTC', 'ROLLING')",
+            name="ck_bp_window_mode",
+        ),
+        CheckConstraint("max_spend_nanos >= 0", name="ck_bp_spend_nonneg"),
+        CheckConstraint("max_tokens >= 0", name="ck_bp_tokens_nonneg"),
+        CheckConstraint("max_requests >= 0", name="ck_bp_requests_nonneg"),
+        CheckConstraint(
+            "max_spend_nanos > 0 OR max_tokens > 0 OR max_requests > 0",
+            name="ck_bp_has_limit",
+        ),
+        Index("idx_budget_policies_org_enabled", "org_id", "is_enabled"),
+        Index("idx_budget_policies_org_project", "org_id", "project_id"),
     )

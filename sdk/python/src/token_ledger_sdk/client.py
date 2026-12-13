@@ -284,6 +284,89 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def create_budget_policy(
+        self,
+        *,
+        org_id: str,
+        name: str,
+        period_type: str,
+        window_mode: str = "CALENDAR_UTC",
+        project_id: str | None = None,
+        max_spend_usd: str = "0",
+        max_tokens: int = 0,
+        max_requests: int = 0,
+        is_enabled: bool = True,
+        policy_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "name": name,
+            "period_type": period_type,
+            "window_mode": window_mode,
+            "max_spend_usd": max_spend_usd,
+            "max_tokens": max_tokens,
+            "max_requests": max_requests,
+            "is_enabled": is_enabled,
+        }
+        if project_id is not None:
+            body["project_id"] = project_id
+        if policy_id is not None:
+            body["policy_id"] = policy_id
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/budgets",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_budget_policies(
+        self,
+        *,
+        org_id: str,
+        project_id: str | None = None,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if project_id is not None:
+            params["project_id"] = project_id
+        if as_of is not None:
+            params["as_of"] = as_of
+        resp = await self._client.get(
+            f"/v1/orgs/{org_id}/budgets",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def toggle_budget_policy(
+        self,
+        *,
+        org_id: str,
+        policy_id: str,
+        is_enabled: bool,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/budgets/{policy_id}/toggle",
+            json={"is_enabled": is_enabled},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def delete_budget_policy(
+        self,
+        *,
+        org_id: str,
+        policy_id: str,
+    ) -> dict[str, Any]:
+        resp = await self._client.delete(
+            f"/v1/orgs/{org_id}/budgets/{policy_id}",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def whoami(self) -> dict[str, Any]:
         resp = await self._client.get("/v1/auth/whoami", headers=self._req_headers())
         resp.raise_for_status()
