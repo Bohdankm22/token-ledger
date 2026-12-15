@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **49 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
+All **57 automated tests** (**49 Python `pytest` + 8 TypeScript `Vitest`**) — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **zero-dependency `BigInt` TypeScript SDK & Vercel AI SDK streaming middleware**, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against **PostgreSQL 16**, **embedded SQLite WAL**, and **Node.js 22**:
 
 ```text
-49 passed in ~5.8s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
+49 pytest passed + 8 Vitest passed (0 warnings, 0 ruff/tsc errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end
@@ -160,6 +160,47 @@ async with TokenLedgerClient("http://localhost:8000", api_key="...") as ledger:
         output_ids = await run_custom_pytorch_or_triton_model()
         session.record_usage(input_tokens=2048, output_tokens=len(output_ids))
     print("GPU cost:", session.settlement["computed_cost_usd"])
+```
+
+---
+
+## Official TypeScript / Node.js & Vercel AI SDK (`@token-ledger/sdk`)
+
+Zero-runtime-dependency, `BigInt`-safe TypeScript SDK (`sdk/typescript`) supporting **Vercel AI SDK v4/v5 middleware**, OpenAI/vLLM, Anthropic, Google `@google/genai`, native Ollama, and durable JSONL DLQ retries:
+
+```ts
+import { wrapLanguageModel, streamText } from "ai";
+import { openai } from "@ai-sdk/openai";
+import {
+  TokenLedgerClient,
+  createTokenLedgerMiddleware,
+  usdToNanos,
+} from "@token-ledger/sdk";
+
+const ledger = new TokenLedgerClient({
+  baseUrl: process.env.LEDGER_API_URL ?? "http://localhost:8000",
+  apiKey: process.env.LEDGER_API_KEY,
+});
+
+// Zero-buffering TransformStream middleware: places pre-flight hold before streaming,
+// releases hold on error/abort, and settles exact disjoint tokens + computeMs on finish
+const model = wrapLanguageModel({
+  model: openai("gpt-4.1"),
+  middleware: createTokenLedgerMiddleware({
+    ledger,
+    orgId: "org_acme",
+    projectId: "proj_nextjs_assistant",
+  }),
+});
+
+const result = streamText({
+  model,
+  prompt: "Explain double-entry authorization holds for streaming AI.",
+  // Optional per-request multi-tenant attribution override:
+  providerOptions: {
+    tokenLedger: { endUserId: "usr_42", agentRunId: "run_99" },
+  },
+});
 ```
 
 ---

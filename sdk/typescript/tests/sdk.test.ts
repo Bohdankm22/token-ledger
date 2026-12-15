@@ -1,0 +1,642 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  MeteredAnthropic,
+  MeteredGemini,
+  MeteredOpenAI,
+  NANO_PER_USD,
+  RetryDeadLetterQueue,
+  TOKEN_LEDGER_SIGNATURE_HEADER,
+  TokenLedgerApiError,
+  TokenLedgerClient,
+  createTokenLedgerMiddleware,
+  extractUsage,
+  meterInference,
+  nanosToUsdString,
+  parseNanos,
+  signWebhookPayload,
+  usdToNanos,
+  verifyWebhookSignature,
+  type IngestUsagePayload,
+} from "../src/index.js";
+
+interface MockLedgerCall {
+  method: string;
+  path: string;
+  body: Record<string, unknown> | null;
+  headers: Record<string, string>;
+}
+
+function createMockLedgerFetch() {
+  const calls: MockLedgerCall[] = [];
+  let holdCounter = 0;
+  let eventCounter = 0;
+  let failIngestAttemptsRemaining = 0;
+  let nextHoldError: { status: number; error: string; detail: string } | null =
+    null;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input.toString());
+    const method = init?.method ?? "GET";
+    const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as Record<string, unknown>)
+        : null;
+
+    calls.push({
+      method,
+      path: url.pathname,
+      body,
+      headers: rawHeaders,
+    });
+
+    if (method === "POST" && url.pathname === "/v1/holds") {
+      if (nextHoldError) {
+        const err = nextHoldError;
+        nextHoldError = null;
+        return new Response(
+          JSON.stringify({ error: err.error, detail: err.detail }),
+          { status: err.status, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      holdCounter += 1;
+      const holdId = `hld_mock_${holdCounter}`;
+      const estTokens =
+        Number(body?.["estimated_input_tokens"] ?? 0) +
+        Number(body?.["max_output_tokens"] ?? 0) +
+        Number(body?.["estimated_reasoning_tokens"] ?? 0);
+      return new Response(
+        JSON.stringify({
+          hold_id: holdId,
+          org_id: body?.["org_id"],
+          project_id: body?.["project_id"] ?? null,
+          end_user_id: body?.["end_user_id"] ?? null,
+          agent_run_id: body?.["agent_run_id"] ?? null,
+          agent_run_limit_nanos: 0,
+          estimated_tokens: estTokens,
+          metadata: body?.["metadata"] ?? null,
+          model: body?.["model"],
+          provider: body?.["provider"] ?? "openai",
+          deployment: body?.["deployment"] ?? "cloud-api",
+          status: "ACTIVE",
+          held_nanos: 15_000_000,
+          held_nanos_str: "15000000",
+          held_prepaid_nanos: 15_000_000,
+          held_postpaid_nanos: 0,
+          held_usd: "0.015000",
+          expires_at: "2026-12-15T12:05:00Z",
+          hold_journal_id: "je_hold_1",
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "POST" &&
+      url.pathname.startsWith("/v1/holds/") &&
+      url.pathname.endsWith("/release")
+    ) {
+      const holdId = url.pathname.split("/")[3];
+      return new Response(
+        JSON.stringify({
+          hold_id: holdId,
+          status: "RELEASED",
+          held_nanos: 15_000_000,
+          settlement_journal_id: "je_rel_1",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/usage/events") {
+      if (failIngestAttemptsRemaining > 0) {
+        failIngestAttemptsRemaining -= 1;
+        return new Response(
+          JSON.stringify({ error: "unavailable", detail: "ledger restarting" }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      eventCounter += 1;
+      const inTok = Number(body?.["input_tokens"] ?? 0);
+      const outTok = Number(body?.["output_tokens"] ?? 0);
+      const costNanos = BigInt(inTok) * 2000n + BigInt(outTok) * 8000n;
+      return new Response(
+        JSON.stringify({
+          event_id: `ue_mock_${eventCounter}`,
+          idempotent_replay: false,
+          org_id: body?.["org_id"],
+          project_id: body?.["project_id"] ?? null,
+          end_user_id: body?.["end_user_id"] ?? null,
+          agent_run_id: body?.["agent_run_id"] ?? null,
+          metadata: body?.["metadata"] ?? null,
+          model: body?.["model"],
+          provider: body?.["provider"] ?? "openai",
+          deployment: body?.["deployment"] ?? "cloud-api",
+          pricing_version_id: "pv_mock_1",
+          computed_cost_nanos: Number(costNanos),
+          computed_cost_nanos_str: costNanos.toString(),
+          computed_cost_usd: nanosToUsdString(costNanos),
+          journal_entry_id: costNanos > 0n ? `je_settle_${eventCounter}` : null,
+          hold_id: body?.["hold_id"] ?? null,
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname.endsWith("/summary")) {
+      // Return enterprise balance exceeding Number.MAX_SAFE_INTEGER (~$25M = 25_000_000_123_456_789 nanos)
+      return new Response(
+        JSON.stringify({
+          org_id: "org_enterprise_whale",
+          prepaid_credits_nanos: 25000000123456788, // truncated JS number
+          prepaid_credits_nanos_str: "25000000123456789", // exact BigInt string!
+          held_credits_nanos: 0,
+          held_credits_nanos_str: "0",
+          available_to_spend_nanos: 25000000123456788,
+          available_to_spend_nanos_str: "25000000123456789",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  return {
+    fetchImpl,
+    calls,
+    setFailIngestAttempts(n: number) {
+      failIngestAttemptsRemaining = n;
+    },
+    setNextHoldError(status: number, error: string, detail: string) {
+      nextHoldError = { status, error, detail };
+    },
+  };
+}
+
+describe("BigInt nanodollar money precision", () => {
+  it("preserves exact precision above Number.MAX_SAFE_INTEGER and rounds half-up", () => {
+    expect(usdToNanos("1")).toBe(NANO_PER_USD);
+    expect(usdToNanos("0.0000003125")).toBe(313n);
+    expect(nanosToUsdString(313n, 9)).toBe("0.000000313");
+    expect(nanosToUsdString(1_500_000_000n)).toBe("1.500000");
+
+    const whaleNanos = usdToNanos("25000000.123456789");
+    expect(whaleNanos).toBe(25_000_000_123_456_789n);
+    expect(whaleNanos > BigInt(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(nanosToUsdString(whaleNanos, 9)).toBe("25000000.123456789");
+  });
+
+  it("rejects floating-point or unsafe JS numbers", () => {
+    expect(() => usdToNanos(1.25 as unknown as string)).toThrow(TypeError);
+    expect(() => usdToNanos("-0.01")).toThrow(RangeError);
+    expect(() => parseNanos(12.34)).toThrow(RangeError);
+    expect(() => parseNanos(Number.MAX_SAFE_INTEGER + 2)).toThrow(RangeError);
+  });
+});
+
+describe("extractUsage cross-provider double-charge prevention", () => {
+  it("subtracts inclusive cached & reasoning tokens for OpenAI, vLLM/DeepSeek, Gemini, and Vercel AI SDK, while keeping Anthropic disjoint", () => {
+    // 1. OpenAI Chat Completions (prompt_tokens=1000 includes 400 cached; completion_tokens=500 includes 300 reasoning)
+    const oai = extractUsage({
+      id: "chatcmpl_1",
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 500,
+        prompt_tokens_details: { cached_tokens: 400 },
+        completion_tokens_details: { reasoning_tokens: 300 },
+      },
+    });
+    expect(oai).toMatchObject({
+      inputTokens: 600,
+      cacheReadInputTokens: 400,
+      outputTokens: 200,
+      reasoningTokens: 300,
+      provider: "openai",
+      requestId: "chatcmpl_1",
+    });
+
+    // 2. OpenAI Responses API
+    const oaiResp = extractUsage({
+      id: "resp_99",
+      object: "response",
+      usage: {
+        input_tokens: 800,
+        input_tokens_details: { cached_tokens: 500 },
+        output_tokens: 400,
+        output_tokens_details: { reasoning_tokens: 250 },
+      },
+    });
+    expect(oaiResp).toMatchObject({
+      inputTokens: 300,
+      cacheReadInputTokens: 500,
+      outputTokens: 150,
+      reasoningTokens: 250,
+      provider: "openai",
+    });
+
+    // 3. Anthropic Messages API (disjoint — must NOT subtract cached tokens from input_tokens!)
+    const claude = extractUsage({
+      id: "msg_claude_1",
+      type: "message",
+      usage: {
+        input_tokens: 600,
+        cache_creation_input_tokens: 250,
+        cache_read_input_tokens: 400,
+        output_tokens: 200,
+      },
+    });
+    expect(claude).toMatchObject({
+      inputTokens: 600,
+      cacheCreationInputTokens: 250,
+      cacheReadInputTokens: 400,
+      outputTokens: 200,
+      provider: "anthropic",
+    });
+
+    // 4. Google `@google/genai` JS SDK camelCase `usageMetadata`
+    const gemini = extractUsage(
+      {
+        responseId: "gem_1",
+        usageMetadata: {
+          promptTokenCount: 1200,
+          cachedContentTokenCount: 500,
+          candidatesTokenCount: 180,
+          thoughtsTokenCount: 320,
+        },
+      },
+      { elapsedMs: 420 },
+    );
+    expect(gemini).toMatchObject({
+      inputTokens: 700,
+      cacheReadInputTokens: 500,
+      outputTokens: 180,
+      reasoningTokens: 320,
+      computeMs: 420,
+      provider: "google",
+    });
+
+    // 5. Native Ollama (`/api/chat` nanoseconds duration -> milliseconds)
+    const ollama = extractUsage({
+      prompt_eval_count: 350,
+      eval_count: 90,
+      total_duration: 1_250_000_000,
+    });
+    expect(ollama).toMatchObject({
+      inputTokens: 350,
+      outputTokens: 90,
+      computeMs: 1250,
+      provider: "ollama-local",
+    });
+
+    // 6. Vercel AI SDK v5 (`inputTokens` / `outputTokens` / `cachedInputTokens` / `reasoningTokens`)
+    const vercelV5 = extractUsage({
+      usage: {
+        inputTokens: 1000,
+        outputTokens: 600,
+        cachedInputTokens: 700,
+        reasoningTokens: 400,
+      },
+      providerMetadata: { openai: {} },
+    });
+    expect(vercelV5).toMatchObject({
+      inputTokens: 300,
+      cacheReadInputTokens: 700,
+      outputTokens: 200,
+      reasoningTokens: 400,
+      provider: "openai",
+    });
+  });
+});
+
+describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrappers", () => {
+  it("deserializes BigInt balances above MAX_SAFE_INTEGER and surfaces typed 429 errors", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({
+      baseUrl: "https://ledger.internal",
+      apiKey: "tl_live_12345678_secret",
+      fetchImpl: mock.fetchImpl,
+    });
+
+    const summary = await ledger.getOrgSummary("org_enterprise_whale");
+    expect(summary.prepaid_credits_bigint).toBe(25_000_000_123_456_789n);
+    expect(mock.calls[0]?.headers["X-API-Key"]).toBe("tl_live_12345678_secret");
+
+    mock.setNextHoldError(429, "velocity_limit_exceeded", "Hourly token cap reached");
+    await expect(
+      ledger.placeHold({
+        orgId: "org_acme",
+        model: "gpt-4.1",
+        idempotencyKey: "hold_429",
+        estimatedMaxUsd: "0.10",
+      }),
+    ).rejects.toMatchObject({
+      name: "TokenLedgerApiError",
+      statusCode: 429,
+      errorCode: "velocity_limit_exceeded",
+    } satisfies Partial<TokenLedgerApiError>);
+  });
+
+  it("executes Vercel AI SDK wrapGenerate & wrapStream with zero buffering and releases holds on stream errors", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+    const settledEvents: Array<{ costBigInt: bigint; inputTokens: number }> = [];
+
+    const middleware = createTokenLedgerMiddleware({
+      ledger,
+      orgId: "org_default",
+      projectId: "proj_default",
+      specificationVersion: "v2",
+      onSettled: (settlement, usage) => {
+        if (settlement) {
+          settledEvents.push({
+            costBigInt: settlement.computed_cost_nanos_bigint,
+            inputTokens: usage.inputTokens,
+          });
+        }
+      },
+    });
+    expect(middleware.specificationVersion).toBe("v2");
+
+    // 1. wrapGenerate with per-request multi-tenant `providerOptions.tokenLedger` override
+    const genRes = await middleware.wrapGenerate({
+      model: { modelId: "gpt-4.1", provider: "openai.chat" },
+      params: {
+        maxOutputTokens: 512,
+        providerOptions: {
+          tokenLedger: {
+            orgId: "org_tenant_42",
+            projectId: "proj_nextjs",
+            endUserId: "usr_alice",
+            agentRunId: "run_step_1",
+          },
+        },
+      },
+      doGenerate: async () => ({
+        text: "Hello from metered Vercel AI SDK!",
+        usage: {
+          promptTokens: 500,
+          completionTokens: 120,
+        },
+        providerMetadata: {
+          openai: { cachedPromptTokens: 200, reasoningTokens: 20 },
+        },
+      }),
+    });
+    expect(genRes.text).toBe("Hello from metered Vercel AI SDK!");
+    expect(settledEvents).toHaveLength(1);
+    expect(settledEvents[0]?.inputTokens).toBe(300);
+
+    const lastUsageCall = mock.calls.find((c) => c.path === "/v1/usage/events");
+    expect(lastUsageCall?.body).toMatchObject({
+      org_id: "org_tenant_42",
+      project_id: "proj_nextjs",
+      end_user_id: "usr_alice",
+      agent_run_id: "run_step_1",
+      input_tokens: 300,
+      cache_read_input_tokens: 200,
+      output_tokens: 100,
+      reasoning_tokens: 20,
+      hold_id: "hld_mock_1",
+    });
+
+    // 2. wrapStream forwards chunks immediately and settles on `finish`
+    const sourceStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue({ type: "response-metadata", id: "resp_stream_1" });
+        controller.enqueue({ type: "text-delta", textDelta: "Double-" });
+        controller.enqueue({ type: "text-delta", textDelta: "entry!" });
+        controller.enqueue({
+          type: "finish",
+          finishReason: "stop",
+          usage: { inputTokens: 250, outputTokens: 50, cachedInputTokens: 50 },
+        });
+        controller.close();
+      },
+    });
+
+    const wrapped = await middleware.wrapStream({
+      model: { modelId: "gpt-4.1", provider: "openai.chat" },
+      params: { maxTokens: 256 },
+      doStream: async () => ({ stream: sourceStream }),
+    });
+
+    const chunks: string[] = [];
+    const reader = wrapped.stream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta") {
+        chunks.push(String(value["textDelta"]));
+      }
+    }
+    expect(chunks.join("")).toBe("Double-entry!");
+    expect(settledEvents).toHaveLength(2);
+    expect(settledEvents[1]?.inputTokens).toBe(200);
+
+    // 3. wrapStream encountering an `error` part releases the pre-flight hold cleanly
+    const errorStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue({ type: "text-delta", textDelta: "Partial..." });
+        controller.enqueue({ type: "error", error: new Error("upstream 503") });
+        controller.close();
+      },
+    });
+    const wrappedErr = await middleware.wrapStream({
+      model: { modelId: "claude-sonnet-4-5", provider: "anthropic.messages" },
+      params: { maxTokens: 256 },
+      doStream: async () => ({ stream: errorStream }),
+    });
+    const errReader = wrappedErr.stream.getReader();
+    while (!(await errReader.read()).done) {
+      // consume
+    }
+    const releaseCall = mock.calls.find((c) => c.path === "/v1/holds/hld_mock_3/release");
+    expect(releaseCall?.body?.["reason"]).toBe("vercel_stream_error_part");
+  });
+
+  it("supports MeteredOpenAI streaming + early abort release, MeteredAnthropic, MeteredGemini, and meterInference", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    // 1. MeteredOpenAI streaming + early break releases hold!
+    const fakeOpenAi = {
+      chat: {
+        completions: {
+          create: async () =>
+            (async function* () {
+              yield { choices: [{ delta: { content: "A" } }] };
+              yield { choices: [{ delta: { content: "B" } }] };
+              yield {
+                choices: [],
+                usage: { prompt_tokens: 100, completion_tokens: 20 },
+              };
+            })(),
+        },
+      },
+    };
+    const meteredOai = new MeteredOpenAI(fakeOpenAi, ledger, { orgId: "org_stream" });
+    const abortedRun = await meteredOai.chatStream({ model: "gpt-4.1", max_tokens: 100 });
+    for await (const _chunk of abortedRun.stream) {
+      break; // Consumer aborts after first token!
+    }
+    expect(
+      mock.calls.some(
+        (c) =>
+          c.path === `/v1/holds/${abortedRun.holdId}/release` &&
+          c.body?.["reason"] === "client_stream_aborted",
+      ),
+    ).toBe(true);
+
+    // 2. MeteredAnthropic & MeteredGemini
+    const meteredClaude = new MeteredAnthropic(
+      {
+        messages: {
+          create: async () => ({
+            id: "msg_1",
+            type: "message",
+            usage: {
+              input_tokens: 200,
+              cache_read_input_tokens: 800,
+              output_tokens: 50,
+            },
+          }),
+        },
+      },
+      ledger,
+      { orgId: "org_claude" },
+    );
+    const claudeRes = await meteredClaude.messagesCreate({
+      model: "claude-sonnet-4-5",
+      max_tokens: 200,
+    });
+    expect(claudeRes.settlement?.hold_id).toBe("hld_mock_2");
+
+    const meteredGem = new MeteredGemini(
+      {
+        models: {
+          generateContent: async () => ({
+            usageMetadata: {
+              promptTokenCount: 300,
+              cachedContentTokenCount: 100,
+              candidatesTokenCount: 60,
+            },
+          }),
+        },
+      },
+      ledger,
+      { orgId: "org_gem" },
+    );
+    const gemRes = await meteredGem.generateContent({ model: "gemini-2.5-pro" });
+    expect(gemRes.settlement?.provider).toBe("google");
+
+    // 3. meterInference custom GPU session releases hold on upstream throw without masking error
+    await expect(
+      meterInference(
+        ledger,
+        {
+          orgId: "org_gpu",
+          model: "meta-llama/Llama-3.3-70B-Instruct-GPU",
+          estimatedComputeMs: 5000,
+          useHold: true,
+        },
+        async () => {
+          throw new Error("CUDA out of memory");
+        },
+      ),
+    ).rejects.toThrow("CUDA out of memory");
+    expect(
+      mock.calls.some(
+        (c) =>
+          c.path === "/v1/holds/hld_mock_4/release" &&
+          c.body?.["reason"] === "upstream_inference_error",
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("Durable JSONL Dead-Letter Queue & HMAC-SHA256 Webhook Verifier", () => {
+  it("persists failed settlements to disk across restarts and drains idempotently on replay", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tl-ts-dlq-"));
+    const dlqPath = join(dir, "unsettled.jsonl");
+    try {
+      const mock = createMockLedgerFetch();
+      mock.setFailIngestAttempts(3); // Force all 2 retry attempts to fail into JSONL DLQ
+      const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+      const dlq1 = new RetryDeadLetterQueue({
+        maxAttempts: 2,
+        baseBackoffMs: 1,
+        storagePath: dlqPath,
+      });
+
+      const res = await meterInference(
+        ledger,
+        {
+          orgId: "org_dlq",
+          model: "gpt-4.1",
+          useHold: false,
+          dlq: dlq1,
+        },
+        async (session) => {
+          session.recordUsage({ inputTokens: 400, outputTokens: 100 });
+          return "completed-inference";
+        },
+      );
+      expect(res.result).toBe("completed-inference");
+      expect(res.settlement).toBeNull();
+      expect(dlq1.deadLetters).toHaveLength(1);
+
+      // Simulate process restart with a brand-new DLQ instance pointing to `dlqPath`
+      mock.setFailIngestAttempts(0);
+      const dlqRestarted = new RetryDeadLetterQueue({ storagePath: dlqPath });
+      const drained = await dlqRestarted.replayAll({
+        sender: (p) => ledger.ingestUsage(p as unknown as IngestUsagePayload),
+      });
+      expect(drained).toBe(1);
+      expect(dlqRestarted.deadLetters).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies valid X-TokenLedger-Signature HMAC-SHA256 headers and rejects tampering or replays", () => {
+    const secret = "whsec_tl_typescript_test_secret_1234";
+    const rawBody = JSON.stringify({
+      id: "evt_tl_abc123",
+      type: "budget.cap_exceeded",
+      org_id: "org_acme",
+      data: { error_code: "spend_cap_exceeded" },
+    });
+    const sig = signWebhookPayload(rawBody, secret, 1_800_000_000);
+    expect(TOKEN_LEDGER_SIGNATURE_HEADER).toBe("X-TokenLedger-Signature");
+
+    const verified = verifyWebhookSignature<{ id: string; type: string }>(
+      rawBody,
+      sig,
+      secret,
+      { nowEpochSeconds: 1_800_000_050 },
+    );
+    expect(verified.type).toBe("budget.cap_exceeded");
+
+    expect(() =>
+      verifyWebhookSignature(`${rawBody} `, sig, secret, {
+        nowEpochSeconds: 1_800_000_050,
+      }),
+    ).toThrow("HMAC-SHA256 signature verification failed");
+
+    expect(() =>
+      verifyWebhookSignature(rawBody, sig, secret, {
+        toleranceSeconds: 60,
+        nowEpochSeconds: 1_800_005_000,
+      }),
+    ).toThrow("outside replay tolerance window");
+  });
+});
