@@ -10,7 +10,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
-from token_ledger.errors import EntityNotFoundError, UnbalancedEntryError
+from token_ledger.errors import EntityNotFoundError, InvalidRequestError, UnbalancedEntryError
 from token_ledger.models import CreditHold, JournalEntry, LedgerAccount, LedgerLine, Organization
 
 SYS_STRIPE_CLEARING = "sys:stripe_clearing"
@@ -92,6 +92,7 @@ class LedgerService:
         name: str,
         spend_limit_nanos: int = 0,
         postpaid_credit_limit_nanos: int = 0,
+        low_balance_threshold_nanos: int = 0,
         soft_alert_threshold_bps: int = 8000,
     ) -> Organization:
         acc_defs = [
@@ -109,10 +110,18 @@ class LedgerService:
                     spend_limit_nanos=spend_limit_nanos,
                     cumulative_spend_nanos=0,
                     postpaid_credit_limit_nanos=postpaid_credit_limit_nanos,
+                    low_balance_threshold_nanos=low_balance_threshold_nanos,
                     soft_alert_threshold_bps=soft_alert_threshold_bps,
                 )
                 session.add(org)
                 await session.flush()
+            else:
+                if spend_limit_nanos > 0:
+                    org.spend_limit_nanos = spend_limit_nanos
+                if postpaid_credit_limit_nanos > 0:
+                    org.postpaid_credit_limit_nanos = postpaid_credit_limit_nanos
+                if low_balance_threshold_nanos > 0:
+                    org.low_balance_threshold_nanos = low_balance_threshold_nanos
 
             for acc_id, acc_type, normal_side in acc_defs:
                 if await session.get(LedgerAccount, acc_id) is None:
@@ -126,6 +135,49 @@ class LedgerService:
                             version=0,
                         )
                     )
+            return org
+
+    async def set_organization_frozen(
+        self,
+        *,
+        org_id: str,
+        is_frozen: bool,
+    ) -> tuple[Organization, bool]:
+        """Set `org.is_frozen` and return `(org, newly_frozen)`."""
+        async with self.db.transaction(lock_keys=[org_id]) as session:
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            newly_frozen = is_frozen and not org.is_frozen
+            org.is_frozen = is_frozen
+            await session.flush()
+            return org, newly_frozen
+
+    async def update_organization_alerts(
+        self,
+        *,
+        org_id: str,
+        spend_limit_nanos: int | None = None,
+        low_balance_threshold_nanos: int | None = None,
+        soft_alert_threshold_bps: int | None = None,
+    ) -> Organization:
+        if spend_limit_nanos is not None and spend_limit_nanos < 0:
+            raise InvalidRequestError("spend_limit_nanos must be >= 0.")
+        if low_balance_threshold_nanos is not None and low_balance_threshold_nanos < 0:
+            raise InvalidRequestError("low_balance_threshold_nanos must be >= 0.")
+        if soft_alert_threshold_bps is not None and not (0 <= soft_alert_threshold_bps <= 10_000):
+            raise InvalidRequestError("soft_alert_threshold_bps must be between 0 and 10000.")
+        async with self.db.transaction(lock_keys=[org_id]) as session:
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            if spend_limit_nanos is not None:
+                org.spend_limit_nanos = spend_limit_nanos
+            if low_balance_threshold_nanos is not None:
+                org.low_balance_threshold_nanos = low_balance_threshold_nanos
+            if soft_alert_threshold_bps is not None:
+                org.soft_alert_threshold_bps = soft_alert_threshold_bps
+            await session.flush()
             return org
 
     async def lock_accounts(
@@ -286,6 +338,8 @@ class LedgerService:
             "postpaid_ar_nanos": postpaid_ar,
             "disputed_ar_nanos": disputed_ar,
             "postpaid_credit_limit_nanos": org.postpaid_credit_limit_nanos,
+            "low_balance_threshold_nanos": org.low_balance_threshold_nanos,
+            "soft_alert_threshold_bps": org.soft_alert_threshold_bps,
             "spend_limit_nanos": org.spend_limit_nanos,
             "cumulative_spend_nanos": org.cumulative_spend_nanos,
             "soft_alert_triggered": soft_alert,

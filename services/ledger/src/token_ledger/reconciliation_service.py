@@ -37,6 +37,7 @@ from token_ledger.models import (
     StripeEvent,
     UsageEvent,
 )
+from token_ledger.webhook_dispatcher import EVENT_RECONCILIATION_DISCREPANCY, WebhookDispatcher
 
 
 @dataclass(frozen=True)
@@ -46,9 +47,15 @@ class ReconciliationReport:
 
 
 class ReconciliationService:
-    def __init__(self, db: Database, ledger: LedgerService) -> None:
+    def __init__(
+        self,
+        db: Database,
+        ledger: LedgerService,
+        webhooks: WebhookDispatcher | None = None,
+    ) -> None:
         self.db = db
         self.ledger = ledger
+        self.webhooks = webhooks
 
     async def run_reconciliation(
         self,
@@ -233,6 +240,7 @@ class ReconciliationService:
             "grant_backing_diff_nanos": grant_backing_diff,
         }
 
+        pending_wh_ids: list[str] = []
         async with self.db.transaction(lock_keys=["reconciliation"]) as session:
             run = ReconciliationRun(
                 id=f"rec_{uuid.uuid4().hex[:16]}",
@@ -246,7 +254,26 @@ class ReconciliationService:
             )
             session.add(run)
             await session.flush()
-            return ReconciliationReport(run=run, details=details)
+            if not is_clean and self.webhooks is not None:
+                pending_wh_ids = await self.webhooks.enqueue_event_in_tx(
+                    session,
+                    event_type=EVENT_RECONCILIATION_DISCREPANCY,
+                    org_id=None,
+                    dedupe_key=f"recon_discrepancy:{run.id}",
+                    data={
+                        "run_id": run.id,
+                        "status": run.status,
+                        "ledger_invariant_ok": run.ledger_invariant_ok,
+                        "usage_vs_ledger_diff_nanos": usage_diff,
+                        "stripe_vs_ledger_diff_nanos": stripe_diff,
+                        "active_holds_diff_nanos": holds_diff,
+                        "grant_backing_diff_nanos": grant_backing_diff,
+                    },
+                )
+
+        if pending_wh_ids and self.webhooks is not None:
+            await self.webhooks.deliver_by_ids(pending_wh_ids)
+        return ReconciliationReport(run=run, details=details)
 
     async def list_runs(self, limit: int = 20) -> list[ReconciliationRun]:
         async with self.db.session_factory() as session:

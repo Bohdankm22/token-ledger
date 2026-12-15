@@ -13,7 +13,10 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import inspect
+import json
 import logging
 import time
 import uuid
@@ -28,6 +31,43 @@ from token_ledger_sdk.dlq import RetryDeadLetterQueue
 from token_ledger_sdk.usage import NormalizedUsage, extract_usage
 
 logger = logging.getLogger(__name__)
+
+
+def verify_webhook_signature(
+    payload: bytes | str,
+    signature_header: str,
+    secret: str,
+    *,
+    tolerance_seconds: int = 300,
+    now_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Verify `X-TokenLedger-Signature: t=...,v1=...` HMAC-SHA256 header and return parsed JSON."""
+    if not signature_header:
+        raise ValueError("Missing X-TokenLedger-Signature header.")
+    raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+    parts: dict[str, list[str]] = {}
+    for chunk in signature_header.split(","):
+        if "=" not in chunk:
+            continue
+        k, v = chunk.strip().split("=", 1)
+        parts.setdefault(k, []).append(v)
+    if "t" not in parts or "v1" not in parts:
+        raise ValueError("Malformed X-TokenLedger-Signature header.")
+    ts = int(parts["t"][0])
+    now = int(time.time()) if now_epoch is None else now_epoch
+    if tolerance_seconds > 0 and abs(now - ts) > tolerance_seconds:
+        raise ValueError("Webhook timestamp outside replay tolerance window.")
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode() + raw,
+        hashlib.sha256,
+    ).hexdigest()
+    if not any(hmac.compare_digest(expected, candidate) for candidate in parts["v1"]):
+        raise ValueError("Webhook HMAC-SHA256 signature verification failed.")
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Webhook JSON root must be an object.")
+    return parsed
 
 
 async def _safe_release_via_dlq(
@@ -362,6 +402,138 @@ class TokenLedgerClient:
     ) -> dict[str, Any]:
         resp = await self._client.delete(
             f"/v1/orgs/{org_id}/budgets/{policy_id}",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def freeze_org(
+        self,
+        *,
+        org_id: str,
+        is_frozen: bool = True,
+        reason: str = "admin_action",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"is_frozen": is_frozen, "reason": reason}
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/freeze",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def update_org_alerts(
+        self,
+        *,
+        org_id: str,
+        spend_limit_usd: str | None = None,
+        low_balance_threshold_usd: str | None = None,
+        soft_alert_threshold_bps: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if spend_limit_usd is not None:
+            body["spend_limit_usd"] = spend_limit_usd
+        if low_balance_threshold_usd is not None:
+            body["low_balance_threshold_usd"] = low_balance_threshold_usd
+        if soft_alert_threshold_bps is not None:
+            body["soft_alert_threshold_bps"] = soft_alert_threshold_bps
+        resp = await self._client.patch(
+            f"/v1/orgs/{org_id}/alerts",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_webhook_endpoint(
+        self,
+        *,
+        url: str,
+        org_id: str | None = None,
+        events: list[str] | None = None,
+        description: str = "",
+        signing_secret: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url, "description": description}
+        if events is not None:
+            body["events"] = events
+        if signing_secret is not None:
+            body["signing_secret"] = signing_secret
+        path = f"/v1/orgs/{org_id}/webhooks" if org_id is not None else "/v1/webhooks/endpoints"
+        resp = await self._client.post(path, json=body, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_webhook_endpoints(self, *, org_id: str | None = None) -> dict[str, Any]:
+        path = f"/v1/orgs/{org_id}/webhooks" if org_id is not None else "/v1/webhooks/endpoints"
+        resp = await self._client.get(path, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def toggle_webhook_endpoint(
+        self,
+        *,
+        org_id: str,
+        endpoint_id: str,
+        is_active: bool,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/webhooks/{endpoint_id}/toggle",
+            json={"is_active": is_active},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def delete_webhook_endpoint(self, *, org_id: str, endpoint_id: str) -> dict[str, Any]:
+        resp = await self._client.delete(
+            f"/v1/orgs/{org_id}/webhooks/{endpoint_id}",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_webhook_deliveries(
+        self,
+        *,
+        org_id: str | None = None,
+        endpoint_id: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if endpoint_id is not None:
+            params["endpoint_id"] = endpoint_id
+        if event_type is not None:
+            params["event_type"] = event_type
+        if status is not None:
+            params["status"] = status
+        path = (
+            f"/v1/orgs/{org_id}/webhooks/deliveries"
+            if org_id is not None
+            else "/v1/webhooks/deliveries"
+        )
+        resp = await self._client.get(path, params=params, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def dispatch_due_webhooks(
+        self,
+        *,
+        as_of: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"limit": limit}
+        if as_of is not None:
+            body["as_of"] = as_of
+        resp = await self._client.post(
+            "/v1/webhooks/dispatch-due",
+            json=body,
             headers=self._req_headers(),
         )
         resp.raise_for_status()

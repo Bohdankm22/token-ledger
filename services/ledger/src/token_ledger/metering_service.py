@@ -37,6 +37,8 @@ from token_ledger.errors import (
     IdempotencyConflictError,
     InvalidRequestError,
     OrganizationFrozenError,
+    SpendCapExceededError,
+    VelocityLimitExceededError,
 )
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
@@ -50,6 +52,11 @@ from token_ledger.ledger_service import (
 from token_ledger.models import Organization, UsageEvent
 from token_ledger.money import UsageCostBreakdown, compute_usage_cost, nanos_to_usd_str
 from token_ledger.pricing_service import PricingService
+from token_ledger.webhook_dispatcher import (
+    EVENT_BUDGET_CAP_EXCEEDED,
+    WebhookDispatcher,
+    evaluate_org_finops_alerts_in_tx,
+)
 
 VALID_SUMMARY_GROUP_BY = ("model", "project", "end_user", "agent_run")
 
@@ -129,12 +136,14 @@ class MeteringService:
         credits: CreditsService,
         holds: HoldsService,
         pricing: PricingService,
+        webhooks: WebhookDispatcher | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.credits = credits
         self.holds = holds
         self.pricing = pricing
+        self.webhooks = webhooks
 
     async def ingest_usage(
         self,
@@ -218,168 +227,205 @@ class MeteringService:
         if agent_run_id:
             lock_keys.append(f"agent_run:{org_id}:{agent_run_id}")
 
-        async with self.db.transaction(lock_keys=lock_keys) as session:
-            existing = (
-                await session.execute(
-                    select(UsageEvent).where(UsageEvent.idempotency_key == idempotency_key)
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                if existing.payload_hash != payload_hash:
-                    raise IdempotencyConflictError(
-                        f"Idempotency key '{idempotency_key}' already used with a different payload."
+        total_event_tokens = (
+            input_tokens
+            + output_tokens
+            + reasoning_tokens
+            + cache_creation_input_tokens
+            + cache_read_input_tokens
+        )
+        pending_wh_ids: list[str] = []
+        try:
+            async with self.db.transaction(lock_keys=lock_keys) as session:
+                existing = (
+                    await session.execute(
+                        select(UsageEvent).where(UsageEvent.idempotency_key == idempotency_key)
                     )
-                return MeteringResult(event=existing, idempotent_replay=True, breakdown=breakdown)
+                ).scalar_one_or_none()
+                if existing is not None:
+                    if existing.payload_hash != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key '{idempotency_key}' already used with a different payload."
+                        )
+                    return MeteringResult(
+                        event=existing, idempotent_replay=True, breakdown=breakdown
+                    )
 
-            org = await session.get(Organization, org_id)
-            if org is None:
-                raise EntityNotFoundError(f"Organization not found: {org_id}")
+                org = await session.get(Organization, org_id)
+                if org is None:
+                    raise EntityNotFoundError(f"Organization not found: {org_id}")
 
-            journal_id: str | None = None
-            if hold_id is not None:
-                settled_hold, journal_id = await self.holds.settle_hold_in_tx(
-                    session,
+                journal_id: str | None = None
+                if hold_id is not None:
+                    settled_hold, journal_id = await self.holds.settle_hold_in_tx(
+                        session,
+                        hold_id=hold_id,
+                        actual_cost_nanos=breakdown.total_nanos,
+                        reference_id=request_id,
+                        effective_at=eff_ts,
+                        expected_org_id=org_id,
+                    )
+                    if (
+                        project_id is not None
+                        and settled_hold.project_id is not None
+                        and project_id != settled_hold.project_id
+                    ):
+                        raise InvalidRequestError(
+                            f"Usage event project_id '{project_id}' conflicts with "
+                            f"hold project_id '{settled_hold.project_id}'."
+                        )
+                    resolved_project_id = (
+                        project_id if project_id is not None else settled_hold.project_id
+                    )
+                    resolved_end_user_id = (
+                        end_user_id if end_user_id is not None else settled_hold.end_user_id
+                    )
+                    resolved_agent_run_id = (
+                        agent_run_id if agent_run_id is not None else settled_hold.agent_run_id
+                    )
+                    resolved_meta_json = (
+                        meta_json if meta_json is not None else settled_hold.metadata_json
+                    )
+                    proj, _ = await lock_and_check_attribution_in_tx(
+                        session,
+                        is_sqlite=self.db.is_sqlite,
+                        org_id=org_id,
+                        requested_nanos=breakdown.total_nanos,
+                        project_id=resolved_project_id,
+                        agent_run_id=resolved_agent_run_id,
+                        enforce_caps=False,
+                    )
+                else:
+                    resolved_project_id = project_id
+                    resolved_end_user_id = end_user_id
+                    resolved_agent_run_id = agent_run_id
+                    resolved_meta_json = meta_json
+                    proj, _ = await lock_and_check_attribution_in_tx(
+                        session,
+                        is_sqlite=self.db.is_sqlite,
+                        org_id=org_id,
+                        requested_nanos=breakdown.total_nanos,
+                        project_id=resolved_project_id,
+                        agent_run_id=resolved_agent_run_id,
+                        agent_run_limit_nanos=agent_run_limit_nanos,
+                        enforce_caps=True,
+                    )
+                    await check_budget_policies_in_tx(
+                        session,
+                        org_id=org_id,
+                        project_id=resolved_project_id,
+                        requested_nanos=breakdown.total_nanos,
+                        requested_tokens=total_event_tokens,
+                        requested_requests=1,
+                        as_of=eff_ts,
+                    )
+                    if breakdown.total_nanos == 0:
+                        if org.is_frozen:
+                            raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+                        journal_id = None
+                    else:
+                        alloc = await self.credits.allocate_usage_funding_in_tx(
+                            session,
+                            org_id=org_id,
+                            amount_nanos=breakdown.total_nanos,
+                            as_of=eff_ts,
+                            allow_postpaid=True,
+                        )
+                        lines: list[PostingLine] = [
+                            PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
+                        ]
+                        if alloc.prepaid_nanos > 0:
+                            lines.append(
+                                PostingLine(
+                                    org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos
+                                )
+                            )
+                        if alloc.postpaid_nanos > 0:
+                            lines.append(
+                                PostingLine(
+                                    org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos
+                                )
+                            )
+
+                        entry = await self.ledger.post_entry_in_tx(
+                            session,
+                            entry_type="USAGE_CHARGE",
+                            description=f"AI usage charge {resolved_provider}/{model} ({deployment}) req={request_id}",
+                            org_id=org_id,
+                            reference_id=request_id,
+                            idempotency_key=f"usage:{idempotency_key}",
+                            effective_at=eff_ts,
+                            lines=lines,
+                        )
+                        journal_id = entry.id
+
+                org.cumulative_spend_nanos += breakdown.total_nanos
+                if proj is not None:
+                    proj.cumulative_spend_nanos += breakdown.total_nanos
+
+                ev = UsageEvent(
+                    id=f"ue_{uuid.uuid4().hex[:18]}",
+                    idempotency_key=idempotency_key,
+                    payload_hash=payload_hash,
+                    org_id=org_id,
+                    project_id=resolved_project_id,
+                    end_user_id=resolved_end_user_id,
+                    agent_run_id=resolved_agent_run_id,
+                    metadata_json=resolved_meta_json,
+                    request_id=request_id,
+                    model=model,
+                    provider=resolved_provider,
+                    deployment=deployment,
+                    pricing_version_id=pv.id,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    reasoning_tokens=reasoning_tokens,
+                    cache_creation_input_tokens=cache_creation_input_tokens,
+                    cache_read_input_tokens=cache_read_input_tokens,
+                    compute_ms=compute_ms,
+                    tool_calls=tool_calls,
+                    is_batch=is_batch,
+                    computed_cost_nanos=breakdown.total_nanos,
                     hold_id=hold_id,
-                    actual_cost_nanos=breakdown.total_nanos,
-                    reference_id=request_id,
-                    effective_at=eff_ts,
-                    expected_org_id=org_id,
+                    journal_entry_id=journal_id,
+                    event_timestamp=eff_ts,
                 )
-                if (
-                    project_id is not None
-                    and settled_hold.project_id is not None
-                    and project_id != settled_hold.project_id
-                ):
-                    raise InvalidRequestError(
-                        f"Usage event project_id '{project_id}' conflicts with "
-                        f"hold project_id '{settled_hold.project_id}'."
-                    )
-                resolved_project_id = (
-                    project_id if project_id is not None else settled_hold.project_id
-                )
-                resolved_end_user_id = (
-                    end_user_id if end_user_id is not None else settled_hold.end_user_id
-                )
-                resolved_agent_run_id = (
-                    agent_run_id if agent_run_id is not None else settled_hold.agent_run_id
-                )
-                resolved_meta_json = (
-                    meta_json if meta_json is not None else settled_hold.metadata_json
-                )
-                # Lock project (if any) to verify ownership & increment cumulative_spend_nanos,
-                # while permitting already-authorized holds to settle even if project froze mid-stream.
-                proj, _ = await lock_and_check_attribution_in_tx(
+                session.add(ev)
+                await session.flush()
+                pending_wh_ids = await evaluate_org_finops_alerts_in_tx(
                     session,
-                    is_sqlite=self.db.is_sqlite,
-                    org_id=org_id,
-                    requested_nanos=breakdown.total_nanos,
+                    self.webhooks,
+                    org=org,
                     project_id=resolved_project_id,
-                    agent_run_id=resolved_agent_run_id,
-                    enforce_caps=False,
-                )
-            else:
-                resolved_project_id = project_id
-                resolved_end_user_id = end_user_id
-                resolved_agent_run_id = agent_run_id
-                resolved_meta_json = meta_json
-                proj, _ = await lock_and_check_attribution_in_tx(
-                    session,
-                    is_sqlite=self.db.is_sqlite,
-                    org_id=org_id,
-                    requested_nanos=breakdown.total_nanos,
-                    project_id=resolved_project_id,
-                    agent_run_id=resolved_agent_run_id,
-                    agent_run_limit_nanos=agent_run_limit_nanos,
-                    enforce_caps=True,
-                )
-                total_event_tokens = (
-                    input_tokens
-                    + output_tokens
-                    + reasoning_tokens
-                    + cache_creation_input_tokens
-                    + cache_read_input_tokens
-                )
-                await check_budget_policies_in_tx(
-                    session,
-                    org_id=org_id,
-                    project_id=resolved_project_id,
-                    requested_nanos=breakdown.total_nanos,
-                    requested_tokens=total_event_tokens,
-                    requested_requests=1,
                     as_of=eff_ts,
                 )
-                if breakdown.total_nanos == 0:
-                    if org.is_frozen:
-                        raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
-                    journal_id = None
-                else:
-                    alloc = await self.credits.allocate_usage_funding_in_tx(
-                        session,
-                        org_id=org_id,
-                        amount_nanos=breakdown.total_nanos,
-                        as_of=eff_ts,
-                        allow_postpaid=True,
-                    )
-                    lines: list[PostingLine] = [
-                        PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
-                    ]
-                    if alloc.prepaid_nanos > 0:
-                        lines.append(
-                            PostingLine(org_prepaid_account(org_id), "DEBIT", alloc.prepaid_nanos)
-                        )
-                    if alloc.postpaid_nanos > 0:
-                        lines.append(
-                            PostingLine(
-                                org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos
-                            )
-                        )
+        except (SpendCapExceededError, VelocityLimitExceededError) as exc:
+            if self.webhooks is not None:
+                await self.webhooks.emit_event(
+                    event_type=EVENT_BUDGET_CAP_EXCEEDED,
+                    org_id=org_id,
+                    dedupe_key=f"cap_exceeded:{org_id}:usage:{idempotency_key}",
+                    occurred_at=eff_ts,
+                    data={
+                        "org_id": org_id,
+                        "project_id": project_id,
+                        "agent_run_id": agent_run_id,
+                        "source": "ingest_usage",
+                        "idempotency_key": idempotency_key,
+                        "request_id": request_id,
+                        "model": model,
+                        "provider": resolved_provider,
+                        "requested_nanos": breakdown.total_nanos,
+                        "requested_tokens": total_event_tokens,
+                        "error_code": exc.error_code,
+                        "reason": exc.message,
+                    },
+                )
+            raise
 
-                    entry = await self.ledger.post_entry_in_tx(
-                        session,
-                        entry_type="USAGE_CHARGE",
-                        description=f"AI usage charge {resolved_provider}/{model} ({deployment}) req={request_id}",
-                        org_id=org_id,
-                        reference_id=request_id,
-                        idempotency_key=f"usage:{idempotency_key}",
-                        effective_at=eff_ts,
-                        lines=lines,
-                    )
-                    journal_id = entry.id
-
-            org.cumulative_spend_nanos += breakdown.total_nanos
-            if proj is not None:
-                proj.cumulative_spend_nanos += breakdown.total_nanos
-
-            ev = UsageEvent(
-                id=f"ue_{uuid.uuid4().hex[:18]}",
-                idempotency_key=idempotency_key,
-                payload_hash=payload_hash,
-                org_id=org_id,
-                project_id=resolved_project_id,
-                end_user_id=resolved_end_user_id,
-                agent_run_id=resolved_agent_run_id,
-                metadata_json=resolved_meta_json,
-                request_id=request_id,
-                model=model,
-                provider=resolved_provider,
-                deployment=deployment,
-                pricing_version_id=pv.id,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
-                cache_creation_input_tokens=cache_creation_input_tokens,
-                cache_read_input_tokens=cache_read_input_tokens,
-                compute_ms=compute_ms,
-                tool_calls=tool_calls,
-                is_batch=is_batch,
-                computed_cost_nanos=breakdown.total_nanos,
-                hold_id=hold_id,
-                journal_entry_id=journal_id,
-                event_timestamp=eff_ts,
-            )
-            session.add(ev)
-            await session.flush()
-            return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)
+        if pending_wh_ids and self.webhooks is not None:
+            await self.webhooks.deliver_by_ids(pending_wh_ids, now=eff_ts)
+        return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)
 
     async def get_usage_summary(
         self,
