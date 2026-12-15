@@ -53,7 +53,7 @@ flowchart LR
   - **Scope:** `models.py`, `budget_service.py`, `holds_service.py`, `credits_service.py`, `api.py`.
   - **Deliverables:** Generalize budget enforcement beyond lifetime `cumulative_spend_nanos` with configurable calendar/rolling UTC period budgets (`DAILY`, `WEEKLY`, `MONTHLY`) and token/request velocity caps per organization or project that auto-reset cleanly across period boundaries under concurrency.
 
-- [ ] **Day 5 — Signed Outbound Alert & FinOps Webhooks**
+- [x] **Day 5 — Signed Outbound Alert & FinOps Webhooks** ([#37](https://github.com/Bohdankm22/token-ledger/issues/37))
   - **Scope:** `models.py`, `webhook_dispatcher.py`, `holds_service.py`, `metering_service.py`, `reconciliation_service.py`, `api.py`.
   - **Deliverables:** Register per-org/system webhook endpoints and emit HMAC-SHA256 signed events (`budget.soft_alert_reached`, `budget.cap_exceeded`, `credits.low_balance`, `org.frozen`, `reconciliation.discrepancy_found`) with idempotent event IDs, exponential backoff retry tracking, and delivery history inspection.
 

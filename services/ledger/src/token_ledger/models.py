@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -35,6 +36,7 @@ class Organization(Base):
     spend_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     cumulative_spend_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     postpaid_credit_limit_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    low_balance_threshold_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     soft_alert_threshold_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=8000)
     is_frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -45,6 +47,7 @@ class Organization(Base):
         CheckConstraint("spend_limit_nanos >= 0", name="ck_org_spend_limit_nonneg"),
         CheckConstraint("cumulative_spend_nanos >= 0", name="ck_org_cumulative_spend_nonneg"),
         CheckConstraint("postpaid_credit_limit_nanos >= 0", name="ck_org_postpaid_limit_nonneg"),
+        CheckConstraint("low_balance_threshold_nanos >= 0", name="ck_org_low_bal_nonneg"),
         CheckConstraint(
             "soft_alert_threshold_bps BETWEEN 0 AND 10000",
             name="ck_org_soft_alert_bps",
@@ -431,4 +434,62 @@ class BudgetPolicy(Base):
         ),
         Index("idx_budget_policies_org_enabled", "org_id", "is_enabled"),
         Index("idx_budget_policies_org_project", "org_id", "project_id"),
+    )
+
+
+class WebhookEndpoint(Base):
+    __tablename__ = "webhook_endpoints"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str | None] = mapped_column(
+        ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    description: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    signing_secret: Mapped[str] = mapped_column(String(256), nullable=False)
+    events_csv: Mapped[str] = mapped_column(Text, nullable=False, default="*")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (Index("idx_webhook_endpoints_org_active", "org_id", "is_active"),)
+
+
+class WebhookDelivery(Base):
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    endpoint_id: Mapped[str] = mapped_column(
+        ForeignKey("webhook_endpoints.id"), nullable=False, index=True
+    )
+    org_id: Mapped[str | None] = mapped_column(
+        ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    event_type: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    dedupe_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING', 'DELIVERED', 'RETRYING', 'DEAD_LETTER')",
+            name="ck_wh_delivery_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_wh_attempt_nonneg"),
+        CheckConstraint("max_attempts >= 1", name="ck_wh_max_attempts_pos"),
+        UniqueConstraint("endpoint_id", "dedupe_key", name="uq_webhook_delivery_endpoint_dedupe"),
+        Index("idx_webhook_deliveries_due", "status", "next_attempt_at"),
     )

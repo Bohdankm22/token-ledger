@@ -36,6 +36,7 @@ from token_ledger.errors import (
     InvalidRequestError,
     OrganizationFrozenError,
     SpendCapExceededError,
+    VelocityLimitExceededError,
 )
 from token_ledger.ledger_service import (
     SYS_USAGE_REVENUE,
@@ -46,6 +47,11 @@ from token_ledger.ledger_service import (
     org_prepaid_account,
 )
 from token_ledger.models import CreditHold, Organization
+from token_ledger.webhook_dispatcher import (
+    EVENT_BUDGET_CAP_EXCEEDED,
+    WebhookDispatcher,
+    evaluate_org_finops_alerts_in_tx,
+)
 
 
 def _utcnow() -> datetime:
@@ -65,11 +71,13 @@ class HoldsService:
         ledger: LedgerService,
         credits: CreditsService,
         default_ttl_seconds: int = 300,
+        webhooks: WebhookDispatcher | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.credits = credits
         self.default_ttl_seconds = default_ttl_seconds
+        self.webhooks = webhooks
 
     async def place_hold(
         self,
@@ -111,130 +119,164 @@ class HoldsService:
             lock_keys.append(f"proj:{project_id}")
         if agent_run_id:
             lock_keys.append(f"agent_run:{org_id}:{agent_run_id}")
-        async with self.db.transaction(lock_keys=lock_keys) as session:
-            existing = (
-                await session.execute(
-                    select(CreditHold).where(CreditHold.idempotency_key == idempotency_key)
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                return existing
+        pending_wh_ids: list[str] = []
+        try:
+            async with self.db.transaction(lock_keys=lock_keys) as session:
+                existing = (
+                    await session.execute(
+                        select(CreditHold).where(CreditHold.idempotency_key == idempotency_key)
+                    )
+                ).scalar_one_or_none()
+                if existing is not None:
+                    return existing
 
-            org = await session.get(Organization, org_id)
-            if org is None:
-                raise EntityNotFoundError(f"Organization not found: {org_id}")
-            if org.is_frozen:
-                raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+                org = await session.get(Organization, org_id)
+                if org is None:
+                    raise EntityNotFoundError(f"Organization not found: {org_id}")
+                if org.is_frozen:
+                    raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
 
-            _, effective_run_limit = await lock_and_check_attribution_in_tx(
-                session,
-                is_sqlite=self.db.is_sqlite,
-                org_id=org_id,
-                requested_nanos=estimated_max_nanos,
-                project_id=project_id,
-                agent_run_id=agent_run_id,
-                agent_run_limit_nanos=agent_run_limit_nanos,
-                enforce_caps=True,
-            )
-            await check_budget_policies_in_tx(
-                session,
-                org_id=org_id,
-                project_id=project_id,
-                requested_nanos=estimated_max_nanos,
-                requested_tokens=estimated_tokens,
-                requested_requests=1,
-                as_of=ts,
-            )
-
-            # Lazily expire past-due promo/prepaid grants BEFORE evaluating available balance
-            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
-
-            accs = await self.ledger.lock_accounts(
-                session, [prepaid_acc_id, held_acc_id, postpaid_acc_id]
-            )
-            available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
-            postpaid_ar = accs[postpaid_acc_id].balance_nanos
-
-            active_hold_sums = (
-                await session.execute(
-                    select(
-                        func.coalesce(func.sum(CreditHold.held_nanos), 0),
-                        func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0),
-                    ).where(CreditHold.org_id == org_id, CreditHold.status == "ACTIVE")
-                )
-            ).one()
-            active_holds_total = int(active_hold_sums[0] or 0)
-            active_held_postpaid = int(active_hold_sums[1] or 0)
-
-            # Enforce spend cap across cumulative settled spend + active holds + this hold
-            if (
-                org.spend_limit_nanos > 0
-                and org.cumulative_spend_nanos + active_holds_total + estimated_max_nanos
-                > org.spend_limit_nanos
-            ):
-                raise SpendCapExceededError(
-                    f"Org {org_id} would exceed hard spend cap ({org.spend_limit_nanos} nanos)."
-                )
-
-            # Block new holds if org has an uncovered AR deficit exceeding its postpaid credit line
-            ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
-            effective_prepaid = max(0, available_prepaid - ar_deficit)
-            remaining_postpaid = max(
-                0, org.postpaid_credit_limit_nanos - postpaid_ar - active_held_postpaid
-            )
-
-            if effective_prepaid + remaining_postpaid < estimated_max_nanos:
-                raise InsufficientCreditsError(
-                    f"Insufficient credits for hold on {org_id}: "
-                    f"requested={estimated_max_nanos}, available_prepaid={effective_prepaid}, "
-                    f"remaining_postpaid={remaining_postpaid}"
-                )
-
-            held_prepaid_nanos = min(estimated_max_nanos, effective_prepaid)
-            held_postpaid_nanos = estimated_max_nanos - held_prepaid_nanos
-
-            hold_journal_id: str | None = None
-            if held_prepaid_nanos > 0:
-                entry = await self.ledger.post_entry_in_tx(
+                _, effective_run_limit = await lock_and_check_attribution_in_tx(
                     session,
-                    entry_type="CREDIT_HOLD_PLACE",
-                    description=f"Pre-flight credit hold for {model} ({org_id})",
+                    is_sqlite=self.db.is_sqlite,
                     org_id=org_id,
-                    idempotency_key=f"hold_place:{idempotency_key}",
-                    effective_at=ts,
-                    lines=[
-                        PostingLine(prepaid_acc_id, "DEBIT", held_prepaid_nanos),
-                        PostingLine(held_acc_id, "CREDIT", held_prepaid_nanos),
-                    ],
-                    locked_accounts=accs,
+                    requested_nanos=estimated_max_nanos,
+                    project_id=project_id,
+                    agent_run_id=agent_run_id,
+                    agent_run_limit_nanos=agent_run_limit_nanos,
+                    enforce_caps=True,
                 )
-                hold_journal_id = entry.id
+                await check_budget_policies_in_tx(
+                    session,
+                    org_id=org_id,
+                    project_id=project_id,
+                    requested_nanos=estimated_max_nanos,
+                    requested_tokens=estimated_tokens,
+                    requested_requests=1,
+                    as_of=ts,
+                )
 
-            hold = CreditHold(
-                id=f"hld_{uuid.uuid4().hex[:16]}",
-                idempotency_key=idempotency_key,
-                org_id=org_id,
-                project_id=project_id,
-                end_user_id=end_user_id,
-                agent_run_id=agent_run_id,
-                agent_run_limit_nanos=effective_run_limit,
-                metadata_json=meta_json,
-                model=model,
-                provider=provider,
-                deployment=deployment,
-                estimated_tokens=estimated_tokens,
-                held_nanos=estimated_max_nanos,
-                held_prepaid_nanos=held_prepaid_nanos,
-                held_postpaid_nanos=held_postpaid_nanos,
-                settled_nanos=0,
-                status="ACTIVE",
-                hold_journal_id=hold_journal_id,
-                expires_at=ts + timedelta(seconds=ttl),
-                created_at=ts,
-            )
-            session.add(hold)
-            await session.flush()
-            return hold
+                # Lazily expire past-due promo/prepaid grants BEFORE evaluating available balance
+                await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=ts)
+
+                accs = await self.ledger.lock_accounts(
+                    session, [prepaid_acc_id, held_acc_id, postpaid_acc_id]
+                )
+                available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
+                postpaid_ar = accs[postpaid_acc_id].balance_nanos
+
+                active_hold_sums = (
+                    await session.execute(
+                        select(
+                            func.coalesce(func.sum(CreditHold.held_nanos), 0),
+                            func.coalesce(func.sum(CreditHold.held_postpaid_nanos), 0),
+                        ).where(CreditHold.org_id == org_id, CreditHold.status == "ACTIVE")
+                    )
+                ).one()
+                active_holds_total = int(active_hold_sums[0] or 0)
+                active_held_postpaid = int(active_hold_sums[1] or 0)
+
+                # Enforce spend cap across cumulative settled spend + active holds + this hold
+                if (
+                    org.spend_limit_nanos > 0
+                    and org.cumulative_spend_nanos + active_holds_total + estimated_max_nanos
+                    > org.spend_limit_nanos
+                ):
+                    raise SpendCapExceededError(
+                        f"Org {org_id} would exceed hard spend cap ({org.spend_limit_nanos} nanos)."
+                    )
+
+                # Block new holds if org has an uncovered AR deficit exceeding its postpaid credit line
+                ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
+                effective_prepaid = max(0, available_prepaid - ar_deficit)
+                remaining_postpaid = max(
+                    0, org.postpaid_credit_limit_nanos - postpaid_ar - active_held_postpaid
+                )
+
+                if effective_prepaid + remaining_postpaid < estimated_max_nanos:
+                    raise InsufficientCreditsError(
+                        f"Insufficient credits for hold on {org_id}: "
+                        f"requested={estimated_max_nanos}, available_prepaid={effective_prepaid}, "
+                        f"remaining_postpaid={remaining_postpaid}"
+                    )
+
+                held_prepaid_nanos = min(estimated_max_nanos, effective_prepaid)
+                held_postpaid_nanos = estimated_max_nanos - held_prepaid_nanos
+
+                hold_journal_id: str | None = None
+                if held_prepaid_nanos > 0:
+                    entry = await self.ledger.post_entry_in_tx(
+                        session,
+                        entry_type="CREDIT_HOLD_PLACE",
+                        description=f"Pre-flight credit hold for {model} ({org_id})",
+                        org_id=org_id,
+                        idempotency_key=f"hold_place:{idempotency_key}",
+                        effective_at=ts,
+                        lines=[
+                            PostingLine(prepaid_acc_id, "DEBIT", held_prepaid_nanos),
+                            PostingLine(held_acc_id, "CREDIT", held_prepaid_nanos),
+                        ],
+                        locked_accounts=accs,
+                    )
+                    hold_journal_id = entry.id
+
+                hold = CreditHold(
+                    id=f"hld_{uuid.uuid4().hex[:16]}",
+                    idempotency_key=idempotency_key,
+                    org_id=org_id,
+                    project_id=project_id,
+                    end_user_id=end_user_id,
+                    agent_run_id=agent_run_id,
+                    agent_run_limit_nanos=effective_run_limit,
+                    metadata_json=meta_json,
+                    model=model,
+                    provider=provider,
+                    deployment=deployment,
+                    estimated_tokens=estimated_tokens,
+                    held_nanos=estimated_max_nanos,
+                    held_prepaid_nanos=held_prepaid_nanos,
+                    held_postpaid_nanos=held_postpaid_nanos,
+                    settled_nanos=0,
+                    status="ACTIVE",
+                    hold_journal_id=hold_journal_id,
+                    expires_at=ts + timedelta(seconds=ttl),
+                    created_at=ts,
+                )
+                session.add(hold)
+                await session.flush()
+                pending_wh_ids = await evaluate_org_finops_alerts_in_tx(
+                    session,
+                    self.webhooks,
+                    org=org,
+                    project_id=project_id,
+                    as_of=ts,
+                )
+        except (SpendCapExceededError, VelocityLimitExceededError) as exc:
+            if self.webhooks is not None:
+                await self.webhooks.emit_event(
+                    event_type=EVENT_BUDGET_CAP_EXCEEDED,
+                    org_id=org_id,
+                    dedupe_key=f"cap_exceeded:{org_id}:hold:{idempotency_key}",
+                    occurred_at=ts,
+                    data={
+                        "org_id": org_id,
+                        "project_id": project_id,
+                        "agent_run_id": agent_run_id,
+                        "source": "place_hold",
+                        "idempotency_key": idempotency_key,
+                        "model": model,
+                        "provider": provider,
+                        "requested_nanos": estimated_max_nanos,
+                        "requested_tokens": estimated_tokens,
+                        "error_code": exc.error_code,
+                        "reason": exc.message,
+                    },
+                )
+            raise
+
+        if pending_wh_ids and self.webhooks is not None:
+            await self.webhooks.deliver_by_ids(pending_wh_ids, now=ts)
+        return hold
 
     async def settle_hold_in_tx(
         self,

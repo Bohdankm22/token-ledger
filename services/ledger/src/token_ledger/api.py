@@ -59,8 +59,11 @@ from token_ledger.schemas import (
     CreateOrgApiKeyRequest,
     CreateOrgRequest,
     CreateProjectRequest,
+    CreateWebhookEndpointRequest,
     DemoStripeWebhookRequest,
+    DispatchDueWebhooksRequest,
     EstimateCostRequest,
+    FreezeOrgRequest,
     FreezeProjectRequest,
     GrantCreditsRequest,
     IngestUsageRequest,
@@ -71,8 +74,16 @@ from token_ledger.schemas import (
     RunReconciliationRequest,
     SimulateChaosRequest,
     ToggleBudgetPolicyRequest,
+    ToggleWebhookEndpointRequest,
+    UpdateOrgAlertsRequest,
 )
 from token_ledger.stripe_service import StripeService, sign_stripe_payload
+from token_ledger.webhook_dispatcher import (
+    EVENT_ORG_FROZEN,
+    WebhookDispatcher,
+    serialize_delivery,
+    serialize_endpoint,
+)
 
 
 @dataclass
@@ -81,6 +92,7 @@ class LedgerContainer:
     auth: AuthService
     attribution: AttributionService
     budgets: BudgetService
+    webhooks: WebhookDispatcher
     ledger: LedgerService
     credits: CreditsService
     holds: HoldsService
@@ -109,23 +121,32 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     auth = AuthService(db)
     attribution = AttributionService(db)
     budgets = BudgetService(db)
+    webhooks = WebhookDispatcher(db)
     ledger = LedgerService(db)
     credits = CreditsService(db, ledger)
-    holds = HoldsService(db, ledger, credits, default_ttl_seconds=c.default_hold_ttl_seconds)
+    holds = HoldsService(
+        db,
+        ledger,
+        credits,
+        default_ttl_seconds=c.default_hold_ttl_seconds,
+        webhooks=webhooks,
+    )
     pricing = PricingService(db)
-    metering = MeteringService(db, ledger, credits, holds, pricing)
+    metering = MeteringService(db, ledger, credits, holds, pricing, webhooks=webhooks)
     stripe = StripeService(
         db,
         ledger,
         webhook_secret=c.stripe_webhook_secret,
         require_custom_secret=(c.app_env.strip().lower() == "production"),
+        webhooks=webhooks,
     )
-    reconciliation = ReconciliationService(db, ledger)
+    reconciliation = ReconciliationService(db, ledger, webhooks=webhooks)
     return LedgerContainer(
         db=db,
         auth=auth,
         attribution=attribution,
         budgets=budgets,
+        webhooks=webhooks,
         ledger=ledger,
         credits=credits,
         holds=holds,
@@ -348,13 +369,19 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         postpaid_limit_nanos = _parse_usd_nanos(
             body.postpaid_credit_limit_usd, "postpaid_credit_limit_usd"
         )
-        if spend_limit_nanos < 0 or postpaid_limit_nanos < 0:
-            raise InvalidRequestError("spend_limit_usd and postpaid_credit_limit_usd must be >= 0.")
+        low_bal_nanos = _parse_usd_nanos(
+            body.low_balance_threshold_usd, "low_balance_threshold_usd"
+        )
+        if spend_limit_nanos < 0 or postpaid_limit_nanos < 0 or low_bal_nanos < 0:
+            raise InvalidRequestError(
+                "spend_limit_usd, postpaid_credit_limit_usd, and low_balance_threshold_usd must be >= 0."
+            )
         org = await container.ledger.create_organization(
             org_id=body.org_id,
             name=body.name,
             spend_limit_nanos=spend_limit_nanos,
             postpaid_credit_limit_nanos=postpaid_limit_nanos,
+            low_balance_threshold_nanos=low_bal_nanos,
             soft_alert_threshold_bps=body.soft_alert_threshold_bps,
         )
         return {
@@ -362,6 +389,52 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "name": org.name,
             "summary": await container.ledger.get_org_summary(org.id),
         }
+
+    @app.post("/v1/orgs/{org_id}/freeze")
+    async def freeze_org(
+        org_id: str,
+        body: FreezeOrgRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        _, newly_frozen = await container.ledger.set_organization_frozen(
+            org_id=org_id,
+            is_frozen=body.is_frozen,
+        )
+        if newly_frozen:
+            dedupe_suffix = body.idempotency_key or uuid.uuid4().hex
+            await container.webhooks.emit_event(
+                event_type=EVENT_ORG_FROZEN,
+                org_id=org_id,
+                dedupe_key=f"org_frozen:{org_id}:admin:{dedupe_suffix}",
+                data={"org_id": org_id, "reason": body.reason, "source": "admin_api"},
+            )
+        return await container.ledger.get_org_summary(org_id)
+
+    @app.patch("/v1/orgs/{org_id}/alerts")
+    async def update_org_alerts(
+        org_id: str,
+        body: UpdateOrgAlertsRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        spend_nanos = (
+            _parse_usd_nanos(body.spend_limit_usd, "spend_limit_usd")
+            if body.spend_limit_usd is not None
+            else None
+        )
+        low_bal_nanos = (
+            _parse_usd_nanos(body.low_balance_threshold_usd, "low_balance_threshold_usd")
+            if body.low_balance_threshold_usd is not None
+            else None
+        )
+        await container.ledger.update_organization_alerts(
+            org_id=org_id,
+            spend_limit_nanos=spend_nanos,
+            low_balance_threshold_nanos=low_bal_nanos,
+            soft_alert_threshold_bps=body.soft_alert_threshold_bps,
+        )
+        return await container.ledger.get_org_summary(org_id)
 
     @app.get("/v1/orgs")
     async def list_orgs(
@@ -548,6 +621,153 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         _principal(request).require_scope(SCOPE_ADMIN)
         await container.budgets.delete_policy(org_id=org_id, policy_id=policy_id)
         return {"deleted": True, "policy_id": policy_id, "org_id": org_id}
+
+    # --- Signed Outbound Alert & FinOps Webhooks ---
+    @app.post("/v1/orgs/{org_id}/webhooks", status_code=201)
+    async def create_org_webhook_endpoint(
+        org_id: str,
+        body: CreateWebhookEndpointRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        ep = await container.webhooks.create_endpoint(
+            url=body.url,
+            org_id=org_id,
+            events=body.events,
+            description=body.description,
+            signing_secret=body.signing_secret,
+        )
+        return serialize_endpoint(ep, include_secret=True)
+
+    @app.get("/v1/orgs/{org_id}/webhooks")
+    async def list_org_webhook_endpoints(
+        org_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        endpoints = await container.webhooks.list_endpoints(org_id=org_id)
+        return {"org_id": org_id, "endpoints": [serialize_endpoint(ep) for ep in endpoints]}
+
+    @app.post("/v1/orgs/{org_id}/webhooks/{endpoint_id}/toggle")
+    async def toggle_org_webhook_endpoint(
+        org_id: str,
+        endpoint_id: str,
+        body: ToggleWebhookEndpointRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        ep = await container.webhooks.set_endpoint_active(
+            endpoint_id=endpoint_id,
+            is_active=body.is_active,
+            expected_org_id=org_id,
+        )
+        return serialize_endpoint(ep)
+
+    @app.delete("/v1/orgs/{org_id}/webhooks/{endpoint_id}")
+    async def delete_org_webhook_endpoint(
+        org_id: str,
+        endpoint_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        await container.webhooks.delete_endpoint(
+            endpoint_id=endpoint_id,
+            expected_org_id=org_id,
+        )
+        return {"deleted": True, "endpoint_id": endpoint_id, "org_id": org_id}
+
+    @app.get("/v1/orgs/{org_id}/webhooks/deliveries")
+    async def list_org_webhook_deliveries(
+        org_id: str,
+        request: Request,
+        endpoint_id: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.webhooks.list_deliveries(
+            org_id=org_id,
+            endpoint_id=endpoint_id,
+            event_type=event_type,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "org_id": org_id,
+            "deliveries": [serialize_delivery(d) for d in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.post("/v1/webhooks/endpoints", status_code=201)
+    async def create_webhook_endpoint(
+        body: CreateWebhookEndpointRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        ep = await container.webhooks.create_endpoint(
+            url=body.url,
+            org_id=body.org_id,
+            events=body.events,
+            description=body.description,
+            signing_secret=body.signing_secret,
+        )
+        return serialize_endpoint(ep, include_secret=True)
+
+    @app.get("/v1/webhooks/endpoints")
+    async def list_all_webhook_endpoints(
+        request: Request,
+        org_id: str | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        endpoints = await container.webhooks.list_endpoints(org_id=org_id)
+        return {"endpoints": [serialize_endpoint(ep) for ep in endpoints]}
+
+    @app.get("/v1/webhooks/deliveries")
+    async def list_webhook_deliveries(
+        request: Request,
+        org_id: str | None = None,
+        endpoint_id: str | None = None,
+        event_type: str | None = None,
+        status: str | None = None,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
+        rows = await container.webhooks.list_deliveries(
+            org_id=effective_org,
+            endpoint_id=endpoint_id,
+            event_type=event_type,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "deliveries": [serialize_delivery(d) for d in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.post("/v1/webhooks/dispatch-due")
+    async def dispatch_due_webhooks(
+        request: Request,
+        body: DispatchDueWebhooksRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        dispatched = await container.webhooks.dispatch_due_deliveries(
+            as_of=body.as_of if body else None,
+            limit=body.limit if body else 100,
+        )
+        return {"dispatched_count": len(dispatched), "deliveries": dispatched}
 
     @app.post("/v1/credits/sweep-expired")
     async def sweep_expired_grants(request: Request) -> dict[str, object]:

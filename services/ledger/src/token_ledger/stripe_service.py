@@ -44,7 +44,8 @@ from token_ledger.models import (
     StripeEvent,
     UsageEvent,
 )
-from token_ledger.money import cents_to_nanos
+from token_ledger.money import cents_to_nanos, nanos_to_usd_str
+from token_ledger.webhook_dispatcher import EVENT_ORG_FROZEN, WebhookDispatcher
 
 
 def sign_stripe_payload(payload: bytes, secret: str, timestamp: int | None = None) -> str:
@@ -106,11 +107,13 @@ class StripeService:
         webhook_secret: str,
         *,
         require_custom_secret: bool = False,
+        webhooks: WebhookDispatcher | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.webhook_secret = webhook_secret
         self.require_custom_secret = require_custom_secret
+        self.webhooks = webhooks
 
     async def _lock_prepaid_grants(self, session: AsyncSession, org_id: str) -> list[CreditGrant]:
         stmt = (
@@ -216,6 +219,8 @@ class StripeService:
             org_disputed_ar_account(org_id),
         ]
 
+        pending_wh_ids: list[str] = []
+        now = datetime.now(UTC)
         async with self.db.transaction(lock_keys=lock_keys) as session:
             existing = (
                 await session.execute(
@@ -229,7 +234,6 @@ class StripeService:
             if org is None:
                 raise EntityNotFoundError(f"Organization not found for Stripe event: {org_id}")
 
-            now = datetime.now(UTC)
             journal_id: str | None = None
 
             if event_type in ("invoice.paid", "payment_intent.succeeded"):
@@ -344,7 +348,26 @@ class StripeService:
                 )
                 journal_id = entry.id
                 if metadata.get("auto_freeze", "true").lower() == "true":
+                    was_frozen = org.is_frozen
                     org.is_frozen = True
+                    if not was_frozen and self.webhooks is not None:
+                        pending_wh_ids.extend(
+                            await self.webhooks.enqueue_event_in_tx(
+                                session,
+                                event_type=EVENT_ORG_FROZEN,
+                                org_id=org_id,
+                                dedupe_key=f"org_frozen:{org_id}:stripe:{stripe_event_id}",
+                                occurred_at=now,
+                                data={
+                                    "org_id": org_id,
+                                    "reason": "stripe_dispute_created",
+                                    "stripe_event_id": stripe_event_id,
+                                    "stripe_object_id": stripe_object_id,
+                                    "disputed_amount_nanos": amount_nanos,
+                                    "disputed_amount_usd": nanos_to_usd_str(amount_nanos),
+                                },
+                            )
+                        )
 
             elif event_type == "charge.dispute.won":
                 entry = await self.ledger.post_entry_in_tx(
@@ -417,4 +440,7 @@ class StripeService:
             )
             session.add(rec)
             await session.flush()
-            return StripeWebhookResult(event=rec, idempotent_replay=False)
+
+        if pending_wh_ids and self.webhooks is not None:
+            await self.webhooks.deliver_by_ids(pending_wh_ids, now=now)
+        return StripeWebhookResult(event=rec, idempotent_replay=False)

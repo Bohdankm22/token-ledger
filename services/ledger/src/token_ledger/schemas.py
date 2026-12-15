@@ -11,6 +11,7 @@ class CreateOrgRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=250)
     spend_limit_usd: str = "0"
     postpaid_credit_limit_usd: str = "0"
+    low_balance_threshold_usd: str = "0"
     soft_alert_threshold_bps: int = Field(8000, ge=0, le=10000)
 
 
@@ -175,3 +176,32 @@ class CreateBudgetPolicyRequest(BaseModel):
 class ToggleBudgetPolicyRequest(BaseModel):
     is_enabled: bool = True
     as_of: datetime | None = None
+
+
+class FreezeOrgRequest(BaseModel):
+    is_frozen: bool = True
+    reason: str = "admin_action"
+    idempotency_key: str | None = None
+
+
+class UpdateOrgAlertsRequest(BaseModel):
+    spend_limit_usd: str | None = None
+    low_balance_threshold_usd: str | None = None
+    soft_alert_threshold_bps: int | None = Field(default=None, ge=0, le=10000)
+
+
+class CreateWebhookEndpointRequest(BaseModel):
+    url: str = Field(..., min_length=8, max_length=1024)
+    org_id: str | None = None
+    events: list[str] | None = None
+    description: str = Field(default="", max_length=250)
+    signing_secret: str | None = Field(default=None, min_length=12, max_length=250)
+
+
+class ToggleWebhookEndpointRequest(BaseModel):
+    is_active: bool = True
+
+
+class DispatchDueWebhooksRequest(BaseModel):
+    as_of: datetime | None = None
+    limit: int = Field(default=100, ge=1, le=500)

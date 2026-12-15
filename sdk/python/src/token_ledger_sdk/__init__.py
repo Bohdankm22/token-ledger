@@ -7,6 +7,7 @@ from token_ledger_sdk.client import (
     MeteredOpenAIClient,
     MeteredOpenAIStream,
     TokenLedgerClient,
+    verify_webhook_signature,
 )
 from token_ledger_sdk.dlq import DeadLetterEntry, RetryDeadLetterQueue
 from token_ledger_sdk.usage import NormalizedUsage, extract_usage
@@ -24,4 +25,5 @@ __all__ = [
     "RetryDeadLetterQueue",
     "TokenLedgerClient",
     "extract_usage",
+    "verify_webhook_signature",
 ]

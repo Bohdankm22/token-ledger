@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **46 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
+All **49 automated tests** — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against both **PostgreSQL 16** and **embedded SQLite WAL**:
 
 ```text
-46 passed in ~5.4s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
+49 passed in ~5.8s (0 warnings, 0 ruff lint/format errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end

@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS organizations (
     spend_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (spend_limit_nanos >= 0),
     cumulative_spend_nanos BIGINT NOT NULL DEFAULT 0 CHECK (cumulative_spend_nanos >= 0),
     postpaid_credit_limit_nanos BIGINT NOT NULL DEFAULT 0 CHECK (postpaid_credit_limit_nanos >= 0),
+    low_balance_threshold_nanos BIGINT NOT NULL DEFAULT 0 CHECK (low_balance_threshold_nanos >= 0),
     soft_alert_threshold_bps INTEGER NOT NULL DEFAULT 8000 CHECK (soft_alert_threshold_bps BETWEEN 0 AND 10000),
     is_frozen BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -230,6 +231,43 @@ CREATE TABLE IF NOT EXISTS budget_policies (
 
 CREATE INDEX IF NOT EXISTS idx_budget_policies_org_enabled ON budget_policies(org_id, is_enabled);
 CREATE INDEX IF NOT EXISTS idx_budget_policies_org_project ON budget_policies(org_id, project_id);
+
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    id TEXT PRIMARY KEY,
+    org_id TEXT REFERENCES organizations(id),
+    url TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    signing_secret TEXT NOT NULL,
+    events_csv TEXT NOT NULL DEFAULT '*',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_org_active ON webhook_endpoints(org_id, is_active);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL REFERENCES webhook_endpoints(id),
+    org_id TEXT REFERENCES organizations(id),
+    event_type TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'DELIVERED', 'RETRYING', 'DEAD_LETTER')),
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+    last_status_code INTEGER,
+    last_error TEXT,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_webhook_delivery_endpoint_dedupe UNIQUE (endpoint_id, dedupe_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event_id ON webhook_deliveries(event_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint_id ON webhook_deliveries(endpoint_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_org_id ON webhook_deliveries(org_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
 
 -- =============================================================================
 -- Database-Level Financial Invariant Triggers (Append-Only + Balanced Journals)
