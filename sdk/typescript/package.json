@@ -1,0 +1,49 @@
+{
+  "name": "@token-ledger/sdk",
+  "version": "0.2.0",
+  "description": "Zero-dependency BigInt-safe TypeScript / Node.js / Edge SDK for TokenLedger with Vercel AI SDK middleware, cross-provider token normalization, pre-flight credit holds, and durable DLQ retries.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./vercel": {
+      "types": "./dist/vercel.d.ts",
+      "default": "./dist/vercel.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  },
+  "keywords": [
+    "ai-billing",
+    "llm-metering",
+    "double-entry-ledger",
+    "vercel-ai-sdk",
+    "openai",
+    "anthropic",
+    "gemini",
+    "vllm",
+    "ollama",
+    "finops"
+  ],
+  "license": "MIT"
+}

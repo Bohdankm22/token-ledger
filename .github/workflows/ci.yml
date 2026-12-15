@@ -82,3 +82,30 @@ jobs:
 
       - name: TypeScript & production build check
         run: npm run build
+
+  typescript-sdk-ci:
+    name: TypeScript SDK (@token-ledger/sdk — Typecheck, Build & Vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install devDependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Strict TypeScript check & ESM declaration build
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Run Vitest unit & middleware test suite
+        run: npm test

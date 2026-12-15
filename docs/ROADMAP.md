@@ -61,7 +61,7 @@ flowchart LR
 
 ## Phase 2: Universal AI Gateway Proxy, TypeScript SDK, Multimodal & Margin FinOps (Days 6–10)
 
-- [ ] **Day 6 — Official TypeScript / Node.js SDK (`sdk/typescript` — `@token-ledger/sdk`)**
+- [x] **Day 6 — Official TypeScript / Node.js SDK (`sdk/typescript` — `@token-ledger/sdk`)** ([#39](https://github.com/Bohdankm22/token-ledger/issues/39))
   - **Scope:** `sdk/typescript/`, `.github/workflows/ci.yml`.
   - **Deliverables:** Zero-dependency `BigInt`-safe TypeScript SDK supporting pre-flight holds, cross-provider token normalization (OpenAI/vLLM, Anthropic, Gemini, Ollama), **Vercel AI SDK middleware** wrapper, exponential retry + dead-letter queue, and a dedicated Vitest CI job.
 
