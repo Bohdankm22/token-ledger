@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **57 automated tests** (**49 Python `pytest` + 8 TypeScript `Vitest`**) — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **zero-dependency `BigInt` TypeScript SDK & Vercel AI SDK streaming middleware**, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against **PostgreSQL 16**, **embedded SQLite WAL**, and **Node.js 22**:
+All **59 automated tests** (**51 Python `pytest` + 8 TypeScript `Vitest`**) — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **drop-in OpenAI-compatible HTTP/SSE billing reverse proxy (`/gateway/v1/*`)**, **zero-dependency `BigInt` TypeScript SDK & Vercel AI SDK streaming middleware**, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against **PostgreSQL 16**, **embedded SQLite WAL**, and **Node.js 22**:
 
 ```text
-49 pytest passed + 8 Vitest passed (0 warnings, 0 ruff/tsc errors, clean Next.js 15 standalone build)
+51 pytest passed + 8 Vitest passed (0 warnings, 0 ruff/tsc errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end
@@ -201,6 +201,24 @@ const result = streamText({
     tokenLedger: { endUserId: "usr_42", agentRunId: "run_99" },
   },
 });
+```
+
+---
+
+## Drop-In OpenAI-Compatible Billing Gateway (`/gateway/v1/*`)
+
+Point **any** language or tool (Go, Rust, `curl`, Cursor, Continue, LangChain, LlamaIndex, or unmodified OpenAI SDKs) directly at TokenLedger (`OPENAI_BASE_URL=http://localhost:8000/gateway/v1`) with zero SDK integration code:
+
+```bash
+curl -N http://localhost:8000/gateway/v1/chat/completions \
+  -H "Authorization: Bearer tl_live_a1b2c3d4_..." \
+  -H "X-TokenLedger-Project-Id: proj_cursor" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Stream SSE with pre-flight hold & exact settlement."}]
+  }'
 ```
 
 ---

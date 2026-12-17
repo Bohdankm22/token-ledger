@@ -23,6 +23,26 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("api_key", "LEDGER_API_KEY", "API_KEY"),
     )
+    gateway_upstream_base_url: str = Field(
+        default="https://api.openai.com/v1",
+        validation_alias=AliasChoices(
+            "gateway_upstream_base_url",
+            "GATEWAY_UPSTREAM_BASE_URL",
+            "UPSTREAM_OPENAI_BASE_URL",
+        ),
+    )
+    gateway_upstream_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "gateway_upstream_api_key",
+            "GATEWAY_UPSTREAM_API_KEY",
+            "OPENAI_API_KEY",
+        ),
+    )
+    gateway_timeout_seconds: float = 120.0
+    gateway_allow_upstream_override: bool = True
+    gateway_default_max_output_tokens: int = 1024
+    gateway_default_hold_compute_ms: int = 30_000
 
 
 settings = Settings()
