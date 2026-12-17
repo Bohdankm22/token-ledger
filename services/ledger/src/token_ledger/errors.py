@@ -105,3 +105,8 @@ class WebhookSignatureError(TokenLedgerError):
 class PricingNotFoundError(TokenLedgerError):
     status_code = 404
     error_code = "pricing_not_found"
+
+
+class UpstreamGatewayError(TokenLedgerError):
+    status_code = 502
+    error_code = "upstream_gateway_error"

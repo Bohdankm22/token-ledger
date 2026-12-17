@@ -13,7 +13,7 @@ from decimal import InvalidOperation
 
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, select
 
 from token_ledger.attribution_service import AttributionService, parse_metadata
@@ -37,6 +37,7 @@ from token_ledger.errors import (
     PricingNotFoundError,
     TokenLedgerError,
 )
+from token_ledger.gateway_service import GatewayService
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import LedgerService
 from token_ledger.metering_service import MeteringService
@@ -98,6 +99,7 @@ class LedgerContainer:
     holds: HoldsService
     pricing: PricingService
     metering: MeteringService
+    gateway: GatewayService
     stripe: StripeService
     reconciliation: ReconciliationService
 
@@ -133,6 +135,18 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     )
     pricing = PricingService(db)
     metering = MeteringService(db, ledger, credits, holds, pricing, webhooks=webhooks)
+    gateway = GatewayService(
+        db,
+        pricing,
+        holds,
+        metering,
+        upstream_base_url=c.gateway_upstream_base_url,
+        upstream_api_key=c.gateway_upstream_api_key,
+        timeout_seconds=c.gateway_timeout_seconds,
+        allow_upstream_override=c.gateway_allow_upstream_override,
+        default_max_output_tokens=c.gateway_default_max_output_tokens,
+        default_hold_compute_ms=c.gateway_default_hold_compute_ms,
+    )
     stripe = StripeService(
         db,
         ledger,
@@ -152,6 +166,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         holds=holds,
         pricing=pricing,
         metering=metering,
+        gateway=gateway,
         stripe=stripe,
         reconciliation=reconciliation,
     )
@@ -1198,6 +1213,42 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "limit": limit,
             "offset": offset,
         }
+
+    # --- Drop-In OpenAI-Compatible Billing Gateway (/gateway/v1/*) ---
+    @app.get("/gateway/v1/models")
+    async def gateway_list_models(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
+        return await container.gateway.list_models_openai_format()
+
+    @app.post("/gateway/v1/chat/completions", response_model=None)
+    async def gateway_chat_completions(request: Request) -> Response:
+        raw = await request.body()
+        return await container.gateway.proxy_openai_endpoint(
+            endpoint="chat/completions",
+            principal=_principal(request),
+            raw_body=raw,
+            headers=request.headers,
+        )
+
+    @app.post("/gateway/v1/responses", response_model=None)
+    async def gateway_responses(request: Request) -> Response:
+        raw = await request.body()
+        return await container.gateway.proxy_openai_endpoint(
+            endpoint="responses",
+            principal=_principal(request),
+            raw_body=raw,
+            headers=request.headers,
+        )
+
+    @app.post("/gateway/v1/embeddings", response_model=None)
+    async def gateway_embeddings(request: Request) -> Response:
+        raw = await request.body()
+        return await container.gateway.proxy_openai_endpoint(
+            endpoint="embeddings",
+            principal=_principal(request),
+            raw_body=raw,
+            headers=request.headers,
+        )
 
     # --- Stripe Webhooks & 3-Way Reconciliation ---
     @app.post("/v1/webhooks/stripe")

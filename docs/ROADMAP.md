@@ -65,7 +65,7 @@ flowchart LR
   - **Scope:** `sdk/typescript/`, `.github/workflows/ci.yml`.
   - **Deliverables:** Zero-dependency `BigInt`-safe TypeScript SDK supporting pre-flight holds, cross-provider token normalization (OpenAI/vLLM, Anthropic, Gemini, Ollama), **Vercel AI SDK middleware** wrapper, exponential retry + dead-letter queue, and a dedicated Vitest CI job.
 
-- [ ] **Day 7 — Drop-In OpenAI-Compatible Billing Proxy (`/gateway/v1/chat/completions`, `/responses`, `/embeddings`)**
+- [x] **Day 7 — Drop-In OpenAI-Compatible Billing Proxy (`/gateway/v1/chat/completions`, `/responses`, `/embeddings`)** ([#41](https://github.com/Bohdankm22/token-ledger/issues/41))
   - **Scope:** `gateway_service.py`, `api.py`, `config.py`, `tests/test_gateway_proxy.py`.
   - **Deliverables:** Language-agnostic HTTP/SSE reverse proxy allowing any app (Go, Rust, curl, Cursor, LangChain) to point `OPENAI_BASE_URL` at TokenLedger. Automatically authenticates the tenant key, places an auto-estimated pre-flight hold, streams SSE tokens without full-response buffering, releases holds on upstream `429`/`5xx`, and settles exact token + wall-clock `compute_ms` cost on stream completion.
 
