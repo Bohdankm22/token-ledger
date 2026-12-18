@@ -50,7 +50,12 @@ from token_ledger.ledger_service import (
     org_prepaid_account,
 )
 from token_ledger.models import Organization, UsageEvent
-from token_ledger.money import UsageCostBreakdown, compute_usage_cost, nanos_to_usd_str
+from token_ledger.money import (
+    UsageCostBreakdown,
+    compute_usage_cost,
+    megapixels_to_kilopixels,
+    nanos_to_usd_str,
+)
 from token_ledger.pricing_service import PricingService
 from token_ledger.webhook_dispatcher import (
     EVENT_BUDGET_CAP_EXCEEDED,
@@ -81,6 +86,12 @@ def compute_payload_hash(
     cache_read_input_tokens: int = 0,
     compute_ms: int = 0,
     tool_calls: int = 0,
+    image_count: int = 0,
+    image_kilopixels: int = 0,
+    audio_input_ms: int = 0,
+    audio_output_ms: int = 0,
+    video_ms: int = 0,
+    embedding_tokens: int = 0,
     is_batch: bool = False,
     hold_id: str | None = None,
     event_timestamp: datetime | None = None,
@@ -109,6 +120,12 @@ def compute_payload_hash(
             "cache_read_input_tokens": cache_read_input_tokens,
             "compute_ms": compute_ms,
             "tool_calls": tool_calls,
+            "image_count": image_count,
+            "image_kilopixels": image_kilopixels,
+            "audio_input_ms": audio_input_ms,
+            "audio_output_ms": audio_output_ms,
+            "video_ms": video_ms,
+            "embedding_tokens": embedding_tokens,
             "is_batch": is_batch,
             "hold_id": hold_id,
             "event_timestamp": _norm(event_timestamp).isoformat()
@@ -159,6 +176,13 @@ class MeteringService:
         cache_read_input_tokens: int = 0,
         compute_ms: int = 0,
         tool_calls: int = 0,
+        image_count: int = 0,
+        image_kilopixels: int = 0,
+        image_megapixels: str | None = None,
+        audio_input_ms: int = 0,
+        audio_output_ms: int = 0,
+        video_ms: int = 0,
+        embedding_tokens: int = 0,
         is_batch: bool = False,
         hold_id: str | None = None,
         event_timestamp: datetime | None = None,
@@ -172,6 +196,13 @@ class MeteringService:
     ) -> MeteringResult:
         eff_ts = _norm(event_timestamp)
         meta_json = canonicalize_metadata(metadata)
+        try:
+            resolved_kpx = image_kilopixels + (
+                megapixels_to_kilopixels(image_megapixels) if image_megapixels is not None else 0
+            )
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            raise InvalidRequestError(f"Invalid image_megapixels: {exc}") from exc
+
         payload_hash = compute_payload_hash(
             org_id=org_id,
             request_id=request_id,
@@ -183,6 +214,12 @@ class MeteringService:
             cache_read_input_tokens=cache_read_input_tokens,
             compute_ms=compute_ms,
             tool_calls=tool_calls,
+            image_count=image_count,
+            image_kilopixels=resolved_kpx,
+            audio_input_ms=audio_input_ms,
+            audio_output_ms=audio_output_ms,
+            video_ms=video_ms,
+            embedding_tokens=embedding_tokens,
             is_batch=is_batch,
             hold_id=hold_id,
             event_timestamp=event_timestamp,
@@ -207,6 +244,12 @@ class MeteringService:
                 cache_read_input_tokens=cache_read_input_tokens,
                 compute_ms=compute_ms,
                 tool_calls=tool_calls,
+                image_count=image_count,
+                image_kilopixels=resolved_kpx,
+                audio_input_ms=audio_input_ms,
+                audio_output_ms=audio_output_ms,
+                video_ms=video_ms,
+                embedding_tokens=embedding_tokens,
                 is_batch=is_batch,
             )
         except ValueError as exc:
@@ -233,6 +276,7 @@ class MeteringService:
             + reasoning_tokens
             + cache_creation_input_tokens
             + cache_read_input_tokens
+            + embedding_tokens
         )
         pending_wh_ids: list[str] = []
         try:
@@ -384,6 +428,12 @@ class MeteringService:
                     cache_read_input_tokens=cache_read_input_tokens,
                     compute_ms=compute_ms,
                     tool_calls=tool_calls,
+                    image_count=image_count,
+                    image_kilopixels=resolved_kpx,
+                    audio_input_ms=audio_input_ms,
+                    audio_output_ms=audio_output_ms,
+                    video_ms=video_ms,
+                    embedding_tokens=embedding_tokens,
                     is_batch=is_batch,
                     computed_cost_nanos=breakdown.total_nanos,
                     hold_id=hold_id,
@@ -468,6 +518,12 @@ class MeteringService:
             func.coalesce(func.sum(UsageEvent.compute_ms), 0),
             func.coalesce(func.sum(UsageEvent.tool_calls), 0),
             cost_sum,
+            func.coalesce(func.sum(UsageEvent.image_count), 0),
+            func.coalesce(func.sum(UsageEvent.image_kilopixels), 0),
+            func.coalesce(func.sum(UsageEvent.audio_input_ms), 0),
+            func.coalesce(func.sum(UsageEvent.audio_output_ms), 0),
+            func.coalesce(func.sum(UsageEvent.video_ms), 0),
+            func.coalesce(func.sum(UsageEvent.embedding_tokens), 0),
         )
 
         stmt = (
@@ -496,6 +552,12 @@ class MeteringService:
         tot_cached = 0
         tot_comp_ms = 0
         tot_tools = 0
+        tot_img_cnt = 0
+        tot_img_kpx = 0
+        tot_aud_in_ms = 0
+        tot_aud_out_ms = 0
+        tot_vid_ms = 0
+        tot_emb_tok = 0
         tot_cost = 0
 
         for row in rows:
@@ -509,6 +571,12 @@ class MeteringService:
             comp_ms = int(row[offset + 6] or 0)
             tools = int(row[offset + 7] or 0)
             cost_nanos = int(row[offset + 8] or 0)
+            img_cnt = int(row[offset + 9] or 0)
+            img_kpx = int(row[offset + 10] or 0)
+            aud_in_ms = int(row[offset + 11] or 0)
+            aud_out_ms = int(row[offset + 12] or 0)
+            vid_ms = int(row[offset + 13] or 0)
+            emb_tok = int(row[offset + 14] or 0)
 
             tot_events += ev_count
             tot_in += in_tok
@@ -517,6 +585,12 @@ class MeteringService:
             tot_cached += cached_tok
             tot_comp_ms += comp_ms
             tot_tools += tools
+            tot_img_cnt += img_cnt
+            tot_img_kpx += img_kpx
+            tot_aud_in_ms += aud_in_ms
+            tot_aud_out_ms += aud_out_ms
+            tot_vid_ms += vid_ms
+            tot_emb_tok += emb_tok
             tot_cost += cost_nanos
 
             if group_by == "model":
@@ -544,6 +618,12 @@ class MeteringService:
                     "cached_tokens": cached_tok,
                     "compute_ms": comp_ms,
                     "tool_calls": tools,
+                    "image_count": img_cnt,
+                    "image_kilopixels": img_kpx,
+                    "audio_input_ms": aud_in_ms,
+                    "audio_output_ms": aud_out_ms,
+                    "video_ms": vid_ms,
+                    "embedding_tokens": emb_tok,
                     "total_cost_nanos": cost_nanos,
                     "total_cost_nanos_str": str(cost_nanos),
                     "total_cost_usd": nanos_to_usd_str(cost_nanos),
@@ -562,6 +642,12 @@ class MeteringService:
                 "cached_tokens": tot_cached,
                 "compute_ms": tot_comp_ms,
                 "tool_calls": tot_tools,
+                "image_count": tot_img_cnt,
+                "image_kilopixels": tot_img_kpx,
+                "audio_input_ms": tot_aud_in_ms,
+                "audio_output_ms": tot_aud_out_ms,
+                "video_ms": tot_vid_ms,
+                "embedding_tokens": tot_emb_tok,
                 "total_cost_nanos": tot_cost,
                 "total_cost_nanos_str": str(tot_cost),
                 "total_cost_usd": nanos_to_usd_str(tot_cost),

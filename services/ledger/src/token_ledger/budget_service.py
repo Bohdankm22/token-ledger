@@ -153,6 +153,7 @@ async def measure_window_usage_in_tx(
         + UsageEvent.reasoning_tokens
         + UsageEvent.cache_creation_input_tokens
         + UsageEvent.cache_read_input_tokens
+        + UsageEvent.embedding_tokens
     )
     usage_stmt = select(
         func.count(UsageEvent.id),

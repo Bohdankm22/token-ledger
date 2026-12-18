@@ -252,6 +252,12 @@ class PricingVersion(Base):
     compute_nanos_per_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     request_base_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     tool_call_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    image_nanos_per_unit: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    image_nanos_per_kilopixel: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_input_nanos_per_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_output_nanos_per_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    video_nanos_per_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    embedding_nanos_per_token: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     batch_discount_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=5000)
     long_context_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=200_000)
     long_context_multiplier_bps: Mapped[int] = mapped_column(
@@ -265,7 +271,7 @@ class PricingVersion(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "billing_mode IN ('PER_TOKEN', 'PER_SECOND', 'HYBRID')",
+            "billing_mode IN ('PER_TOKEN', 'PER_SECOND', 'HYBRID', 'MULTIMODAL')",
             name="ck_pv_billing_mode",
         ),
         CheckConstraint("input_nanos_per_token >= 0", name="ck_pv_input_nonneg"),
@@ -276,6 +282,12 @@ class PricingVersion(Base):
         CheckConstraint("compute_nanos_per_ms >= 0", name="ck_pv_compute_nonneg"),
         CheckConstraint("request_base_nanos >= 0", name="ck_pv_req_base_nonneg"),
         CheckConstraint("tool_call_nanos >= 0", name="ck_pv_tool_nonneg"),
+        CheckConstraint("image_nanos_per_unit >= 0", name="ck_pv_img_unit_nonneg"),
+        CheckConstraint("image_nanos_per_kilopixel >= 0", name="ck_pv_img_kpx_nonneg"),
+        CheckConstraint("audio_input_nanos_per_ms >= 0", name="ck_pv_aud_in_nonneg"),
+        CheckConstraint("audio_output_nanos_per_ms >= 0", name="ck_pv_aud_out_nonneg"),
+        CheckConstraint("video_nanos_per_ms >= 0", name="ck_pv_video_nonneg"),
+        CheckConstraint("embedding_nanos_per_token >= 0", name="ck_pv_emb_nonneg"),
         CheckConstraint("batch_discount_bps BETWEEN 0 AND 10000", name="ck_pv_batch_bps"),
         Index("idx_pricing_versions_lookup", "model", "effective_from", "effective_to"),
     )
@@ -308,6 +320,12 @@ class UsageEvent(Base):
     cache_read_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     compute_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     tool_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    image_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    image_kilopixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_input_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_output_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    video_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    embedding_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     is_batch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     computed_cost_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     hold_id: Mapped[str | None] = mapped_column(ForeignKey("credit_holds.id"), nullable=True)
@@ -327,6 +345,12 @@ class UsageEvent(Base):
         CheckConstraint("cache_read_input_tokens >= 0", name="ck_usage_cr_nonneg"),
         CheckConstraint("compute_ms >= 0", name="ck_usage_compute_nonneg"),
         CheckConstraint("tool_calls >= 0", name="ck_usage_tools_nonneg"),
+        CheckConstraint("image_count >= 0", name="ck_usage_img_cnt_nonneg"),
+        CheckConstraint("image_kilopixels >= 0", name="ck_usage_img_kpx_nonneg"),
+        CheckConstraint("audio_input_ms >= 0", name="ck_usage_aud_in_nonneg"),
+        CheckConstraint("audio_output_ms >= 0", name="ck_usage_aud_out_nonneg"),
+        CheckConstraint("video_ms >= 0", name="ck_usage_video_nonneg"),
+        CheckConstraint("embedding_tokens >= 0", name="ck_usage_emb_nonneg"),
         CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
         Index("idx_usage_org_time", "org_id", "event_timestamp"),
         Index("idx_usage_provider_model", "provider", "model", "deployment"),

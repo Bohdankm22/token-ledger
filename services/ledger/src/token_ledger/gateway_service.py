@@ -68,6 +68,7 @@ class DisjointGatewayUsage:
     reasoning_tokens: int = 0
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
+    embedding_tokens: int = 0
     request_id: str | None = None
 
 
@@ -129,8 +130,9 @@ def extract_disjoint_gateway_usage(
     if endpoint == "embeddings":
         prompt_tok = int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
         return DisjointGatewayUsage(
-            input_tokens=max(0, prompt_tok),
+            input_tokens=0,
             output_tokens=0,
+            embedding_tokens=max(0, prompt_tok),
             request_id=req_id,
         )
 
@@ -599,6 +601,7 @@ class GatewayService:
             reasoning_tokens=usage.reasoning_tokens,
             cache_creation_input_tokens=usage.cache_creation_input_tokens,
             cache_read_input_tokens=usage.cache_read_input_tokens,
+            embedding_tokens=usage.embedding_tokens,
             compute_ms=elapsed_ms,
             hold_id=hold.id if hold is not None else None,
         )
