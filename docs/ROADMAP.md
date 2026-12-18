@@ -69,7 +69,7 @@ flowchart LR
   - **Scope:** `gateway_service.py`, `api.py`, `config.py`, `tests/test_gateway_proxy.py`.
   - **Deliverables:** Language-agnostic HTTP/SSE reverse proxy allowing any app (Go, Rust, curl, Cursor, LangChain) to point `OPENAI_BASE_URL` at TokenLedger. Automatically authenticates the tenant key, places an auto-estimated pre-flight hold, streams SSE tokens without full-response buffering, releases holds on upstream `429`/`5xx`, and settles exact token + wall-clock `compute_ms` cost on stream completion.
 
-- [ ] **Day 8 — Multimodal AI Metering (Images, Audio/Voice Milliseconds, Video & Embeddings)**
+- [x] **Day 8 — Multimodal AI Metering (Images, Audio/Voice Milliseconds, Video & Embeddings)** ([#43](https://github.com/Bohdankm22/token-ledger/issues/43))
   - **Scope:** `money.py`, `models.py`, `pricing_service.py`, `metering_service.py`, `sdk/python`.
   - **Deliverables:** Extend nanodollar pricing and usage ingestion to first-class multimodal units (`image_count` / `image_megapixels`, `audio_input_ms`, `audio_output_ms`, `video_ms`, `embedding_tokens`) with built-in catalog entries for Whisper/Realtime voice, Flux / GPT-Image generation, and `text-embedding-3-large` / `bge-m3`.
 

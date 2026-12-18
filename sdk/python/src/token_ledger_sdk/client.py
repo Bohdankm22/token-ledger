@@ -148,6 +148,13 @@ class TokenLedgerClient:
         max_output_tokens: int = 0,
         estimated_reasoning_tokens: int = 0,
         estimated_compute_ms: int = 0,
+        estimated_image_count: int = 0,
+        estimated_image_kilopixels: int = 0,
+        estimated_image_megapixels: str | None = None,
+        estimated_audio_input_ms: int = 0,
+        estimated_audio_output_ms: int = 0,
+        estimated_video_ms: int = 0,
+        estimated_embedding_tokens: int = 0,
         tool_calls: int = 0,
         is_batch: bool = False,
         provider: str | None = None,
@@ -176,6 +183,20 @@ class TokenLedgerClient:
             body["estimated_reasoning_tokens"] = estimated_reasoning_tokens
         if estimated_compute_ms > 0:
             body["estimated_compute_ms"] = estimated_compute_ms
+        if estimated_image_count > 0:
+            body["estimated_image_count"] = estimated_image_count
+        if estimated_image_kilopixels > 0:
+            body["estimated_image_kilopixels"] = estimated_image_kilopixels
+        if estimated_image_megapixels is not None:
+            body["estimated_image_megapixels"] = estimated_image_megapixels
+        if estimated_audio_input_ms > 0:
+            body["estimated_audio_input_ms"] = estimated_audio_input_ms
+        if estimated_audio_output_ms > 0:
+            body["estimated_audio_output_ms"] = estimated_audio_output_ms
+        if estimated_video_ms > 0:
+            body["estimated_video_ms"] = estimated_video_ms
+        if estimated_embedding_tokens > 0:
+            body["estimated_embedding_tokens"] = estimated_embedding_tokens
         if tool_calls > 0:
             body["tool_calls"] = tool_calls
         if is_batch:
@@ -226,21 +247,37 @@ class TokenLedgerClient:
         cache_read_input_tokens: int = 0,
         compute_ms: int = 0,
         tool_calls: int = 0,
+        image_count: int = 0,
+        image_kilopixels: int = 0,
+        image_megapixels: str | None = None,
+        audio_input_ms: int = 0,
+        audio_output_ms: int = 0,
+        video_ms: int = 0,
+        embedding_tokens: int = 0,
         is_batch: bool = False,
     ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "cache_creation_input_tokens": cache_creation_input_tokens,
+            "cache_read_input_tokens": cache_read_input_tokens,
+            "compute_ms": compute_ms,
+            "tool_calls": tool_calls,
+            "image_count": image_count,
+            "image_kilopixels": image_kilopixels,
+            "audio_input_ms": audio_input_ms,
+            "audio_output_ms": audio_output_ms,
+            "video_ms": video_ms,
+            "embedding_tokens": embedding_tokens,
+            "is_batch": is_batch,
+        }
+        if image_megapixels is not None:
+            body["image_megapixels"] = image_megapixels
         resp = await self._client.post(
             "/v1/pricing/estimate",
-            json={
-                "model": model,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "reasoning_tokens": reasoning_tokens,
-                "cache_creation_input_tokens": cache_creation_input_tokens,
-                "cache_read_input_tokens": cache_read_input_tokens,
-                "compute_ms": compute_ms,
-                "tool_calls": tool_calls,
-                "is_batch": is_batch,
-            },
+            json=body,
             headers=self._req_headers(),
         )
         resp.raise_for_status()
@@ -612,13 +649,20 @@ class TokenLedgerClient:
         max_output_tokens: int = 0,
         estimated_reasoning_tokens: int = 0,
         estimated_compute_ms: int = 0,
+        estimated_image_count: int = 0,
+        estimated_image_kilopixels: int = 0,
+        estimated_image_megapixels: str | None = None,
+        estimated_audio_input_ms: int = 0,
+        estimated_audio_output_ms: int = 0,
+        estimated_video_ms: int = 0,
+        estimated_embedding_tokens: int = 0,
         use_hold: bool | None = None,
         request_id: str | None = None,
         tool_calls: int = 0,
         is_batch: bool = False,
         dlq: RetryDeadLetterQueue | None = None,
     ) -> MeteredInferenceSession:
-        """Universal async context manager for custom OSS / GPU / HuggingFace / Ollama inference."""
+        """Universal async context manager for custom OSS / multimodal / GPU / Ollama inference."""
         return MeteredInferenceSession(
             ledger=self,
             org_id=org_id,
@@ -635,6 +679,13 @@ class TokenLedgerClient:
             max_output_tokens=max_output_tokens,
             estimated_reasoning_tokens=estimated_reasoning_tokens,
             estimated_compute_ms=estimated_compute_ms,
+            estimated_image_count=estimated_image_count,
+            estimated_image_kilopixels=estimated_image_kilopixels,
+            estimated_image_megapixels=estimated_image_megapixels,
+            estimated_audio_input_ms=estimated_audio_input_ms,
+            estimated_audio_output_ms=estimated_audio_output_ms,
+            estimated_video_ms=estimated_video_ms,
+            estimated_embedding_tokens=estimated_embedding_tokens,
             use_hold=use_hold,
             request_id=request_id,
             tool_calls=tool_calls,
@@ -644,7 +695,7 @@ class TokenLedgerClient:
 
 
 class MeteredInferenceSession:
-    """Generic async context manager metering any custom AI or self-hosted OSS model execution."""
+    """Generic async context manager metering any custom AI, multimodal, or OSS model execution."""
 
     def __init__(
         self,
@@ -664,6 +715,13 @@ class MeteredInferenceSession:
         max_output_tokens: int = 0,
         estimated_reasoning_tokens: int = 0,
         estimated_compute_ms: int = 0,
+        estimated_image_count: int = 0,
+        estimated_image_kilopixels: int = 0,
+        estimated_image_megapixels: str | None = None,
+        estimated_audio_input_ms: int = 0,
+        estimated_audio_output_ms: int = 0,
+        estimated_video_ms: int = 0,
+        estimated_embedding_tokens: int = 0,
         use_hold: bool | None = None,
         request_id: str | None = None,
         tool_calls: int = 0,
@@ -685,12 +743,26 @@ class MeteredInferenceSession:
         self._max_output_tokens = max_output_tokens
         self._estimated_reasoning_tokens = estimated_reasoning_tokens
         self._estimated_compute_ms = estimated_compute_ms
+        self._estimated_image_count = estimated_image_count
+        self._estimated_image_kilopixels = estimated_image_kilopixels
+        self._estimated_image_megapixels = estimated_image_megapixels
+        self._estimated_audio_input_ms = estimated_audio_input_ms
+        self._estimated_audio_output_ms = estimated_audio_output_ms
+        self._estimated_video_ms = estimated_video_ms
+        self._estimated_embedding_tokens = estimated_embedding_tokens
         has_hold_budget = (
             estimated_max_usd is not None
             or estimated_input_tokens > 0
             or max_output_tokens > 0
             or estimated_reasoning_tokens > 0
             or estimated_compute_ms > 0
+            or estimated_image_count > 0
+            or estimated_image_kilopixels > 0
+            or estimated_image_megapixels is not None
+            or estimated_audio_input_ms > 0
+            or estimated_audio_output_ms > 0
+            or estimated_video_ms > 0
+            or estimated_embedding_tokens > 0
         )
         self._use_hold = has_hold_budget if use_hold is None else use_hold
         self.request_id = request_id or f"req_{uuid.uuid4().hex[:16]}"
@@ -703,6 +775,7 @@ class MeteredInferenceSession:
         self.settlement: dict[str, Any] | None = None
         self._start_ns: int = 0
         self._recorded: NormalizedUsage | None = None
+        self._recorded_image_megapixels: str | None = None
         self._explicit_compute_ms: int | None = None
 
     async def __aenter__(self) -> MeteredInferenceSession:
@@ -715,6 +788,13 @@ class MeteredInferenceSession:
                 max_output_tokens=self._max_output_tokens,
                 estimated_reasoning_tokens=self._estimated_reasoning_tokens,
                 estimated_compute_ms=self._estimated_compute_ms,
+                estimated_image_count=self._estimated_image_count,
+                estimated_image_kilopixels=self._estimated_image_kilopixels,
+                estimated_image_megapixels=self._estimated_image_megapixels,
+                estimated_audio_input_ms=self._estimated_audio_input_ms,
+                estimated_audio_output_ms=self._estimated_audio_output_ms,
+                estimated_video_ms=self._estimated_video_ms,
+                estimated_embedding_tokens=self._estimated_embedding_tokens,
                 tool_calls=self.tool_calls,
                 is_batch=self.is_batch,
                 provider=self.provider,
@@ -739,6 +819,13 @@ class MeteredInferenceSession:
         cache_creation_input_tokens: int = 0,
         cache_read_input_tokens: int = 0,
         compute_ms: int | None = None,
+        image_count: int = 0,
+        image_kilopixels: int = 0,
+        image_megapixels: str | None = None,
+        audio_input_ms: int = 0,
+        audio_output_ms: int = 0,
+        video_ms: int = 0,
+        embedding_tokens: int = 0,
         tool_calls: int | None = None,
         request_id: str | None = None,
     ) -> None:
@@ -747,6 +834,7 @@ class MeteredInferenceSession:
         if tool_calls is not None:
             self.tool_calls = tool_calls
         self._explicit_compute_ms = compute_ms
+        self._recorded_image_megapixels = image_megapixels
         self._recorded = NormalizedUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -754,6 +842,12 @@ class MeteredInferenceSession:
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
             compute_ms=compute_ms or 0,
+            image_count=image_count,
+            image_kilopixels=image_kilopixels,
+            audio_input_ms=audio_input_ms,
+            audio_output_ms=audio_output_ms,
+            video_ms=video_ms,
+            embedding_tokens=embedding_tokens,
             request_id=self.request_id,
             provider=self.provider or "custom",
         )
@@ -813,10 +907,18 @@ class MeteredInferenceSession:
             "cache_read_input_tokens": rec.cache_read_input_tokens,
             "compute_ms": final_compute_ms,
             "tool_calls": self.tool_calls,
+            "image_count": rec.image_count,
+            "image_kilopixels": rec.image_kilopixels,
+            "audio_input_ms": rec.audio_input_ms,
+            "audio_output_ms": rec.audio_output_ms,
+            "video_ms": rec.video_ms,
+            "embedding_tokens": rec.embedding_tokens,
             "is_batch": self.is_batch,
             "hold_id": self.hold_id,
             "event_timestamp": datetime.now(UTC).isoformat(),
         }
+        if self._recorded_image_megapixels is not None:
+            payload["image_megapixels"] = self._recorded_image_megapixels
         if self.provider is not None:
             payload["provider"] = self.provider
         if self.project_id is not None:
@@ -880,6 +982,13 @@ class _BaseMeteredProviderClient:
         max_output_tokens: int = 0,
         estimated_reasoning_tokens: int = 0,
         estimated_compute_ms: int = 0,
+        estimated_image_count: int = 0,
+        estimated_image_kilopixels: int = 0,
+        estimated_image_megapixels: str | None = None,
+        estimated_audio_input_ms: int = 0,
+        estimated_audio_output_ms: int = 0,
+        estimated_video_ms: int = 0,
+        estimated_embedding_tokens: int = 0,
         tool_calls: int = 0,
         is_batch: bool = False,
         deployment: str | None = None,

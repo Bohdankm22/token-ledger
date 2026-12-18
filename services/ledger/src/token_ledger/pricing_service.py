@@ -25,12 +25,16 @@ from token_ledger.money import (
     TokenPricingRate,
     UsageCostBreakdown,
     compute_usage_cost,
+    megapixels_to_kilopixels,
     usd_per_hour_to_nanos_per_ms,
+    usd_per_megapixel_to_nanos_per_kilopixel,
+    usd_per_minute_to_nanos_per_ms,
     usd_per_mtok_to_nanos_per_token,
+    usd_per_sec_to_nanos_per_ms,
     usd_to_nanos,
 )
 
-VALID_BILLING_MODES = ("PER_TOKEN", "PER_SECOND", "HYBRID")
+VALID_BILLING_MODES = ("PER_TOKEN", "PER_SECOND", "HYBRID", "MULTIMODAL")
 
 
 def _norm(dt: datetime | None) -> datetime | None:
@@ -225,6 +229,7 @@ DEFAULT_MODEL_RATES: list[dict[str, object]] = [
         "provider": "openai",
         "billing_mode": "PER_TOKEN",
         "input_usd_mtok": "0.02",
+        "embedding_usd_mtok": "0.02",
         "output_usd_mtok": "0",
         "cache_write_usd_mtok": "0",
         "cache_read_usd_mtok": "0",
@@ -242,6 +247,7 @@ DEFAULT_MODEL_RATES: list[dict[str, object]] = [
         "provider": "openai",
         "billing_mode": "PER_TOKEN",
         "input_usd_mtok": "0.13",
+        "embedding_usd_mtok": "0.13",
         "output_usd_mtok": "0",
         "cache_write_usd_mtok": "0",
         "cache_read_usd_mtok": "0",
@@ -259,6 +265,7 @@ DEFAULT_MODEL_RATES: list[dict[str, object]] = [
         "provider": "oss-embeddings",
         "billing_mode": "PER_TOKEN",
         "input_usd_mtok": "0.01",
+        "embedding_usd_mtok": "0.01",
         "output_usd_mtok": "0",
         "cache_write_usd_mtok": "0",
         "cache_read_usd_mtok": "0",
@@ -267,6 +274,83 @@ DEFAULT_MODEL_RATES: list[dict[str, object]] = [
         "request_base_usd": "0",
         "tool_call_usd": "0",
         "batch_discount_bps": 5000,
+        "long_context_threshold": 0,
+        "long_context_multiplier_bps": 10_000,
+    },
+    # --- Multimodal Audio / Realtime Voice / Image / Video Models ---
+    {
+        "id": "pv_openai_whisper_1_v1",
+        "model": "whisper-1",
+        "provider": "openai",
+        "billing_mode": "MULTIMODAL",
+        "input_usd_mtok": "0",
+        "output_usd_mtok": "0",
+        "cache_write_usd_mtok": "0",
+        "cache_read_usd_mtok": "0",
+        "audio_input_usd_per_minute": "0.006",
+        "tool_call_usd": "0",
+        "batch_discount_bps": 5000,
+        "long_context_threshold": 0,
+        "long_context_multiplier_bps": 10_000,
+    },
+    {
+        "id": "pv_openai_gpt_4o_realtime_v1",
+        "model": "gpt-4o-realtime-preview",
+        "provider": "openai",
+        "billing_mode": "MULTIMODAL",
+        "input_usd_mtok": "5.00",
+        "output_usd_mtok": "20.00",
+        "cache_write_usd_mtok": "0",
+        "cache_read_usd_mtok": "2.50",
+        "audio_input_usd_per_minute": "0.06",
+        "audio_output_usd_per_minute": "0.24",
+        "tool_call_usd": "0.01",
+        "batch_discount_bps": 0,
+        "long_context_threshold": 0,
+        "long_context_multiplier_bps": 10_000,
+    },
+    {
+        "id": "pv_openai_gpt_image_1_v1",
+        "model": "gpt-image-1",
+        "provider": "openai",
+        "billing_mode": "MULTIMODAL",
+        "input_usd_mtok": "5.00",
+        "output_usd_mtok": "0",
+        "cache_write_usd_mtok": "0",
+        "cache_read_usd_mtok": "1.25",
+        "image_usd_per_unit": "0.04",
+        "tool_call_usd": "0",
+        "batch_discount_bps": 5000,
+        "long_context_threshold": 0,
+        "long_context_multiplier_bps": 10_000,
+    },
+    {
+        "id": "pv_bfl_flux_1_1_pro_v1",
+        "model": "black-forest-labs/flux-1.1-pro",
+        "provider": "bfl-oss",
+        "billing_mode": "MULTIMODAL",
+        "input_usd_mtok": "0",
+        "output_usd_mtok": "0",
+        "cache_write_usd_mtok": "0",
+        "cache_read_usd_mtok": "0",
+        "image_usd_per_megapixel": "0.05",
+        "tool_call_usd": "0",
+        "batch_discount_bps": 5000,
+        "long_context_threshold": 0,
+        "long_context_multiplier_bps": 10_000,
+    },
+    {
+        "id": "pv_google_veo_2_v1",
+        "model": "veo-2",
+        "provider": "google",
+        "billing_mode": "MULTIMODAL",
+        "input_usd_mtok": "0",
+        "output_usd_mtok": "0",
+        "cache_write_usd_mtok": "0",
+        "cache_read_usd_mtok": "0",
+        "video_usd_per_second": "0.50",
+        "tool_call_usd": "0",
+        "batch_discount_bps": 0,
         "long_context_threshold": 0,
         "long_context_multiplier_bps": 10_000,
     },
@@ -289,6 +373,12 @@ def _to_token_rate(pv: PricingVersion) -> TokenPricingRate:
         compute_nanos_per_ms=pv.compute_nanos_per_ms,
         request_base_nanos=pv.request_base_nanos,
         tool_call_nanos=pv.tool_call_nanos,
+        image_nanos_per_unit=pv.image_nanos_per_unit,
+        image_nanos_per_kilopixel=pv.image_nanos_per_kilopixel,
+        audio_input_nanos_per_ms=pv.audio_input_nanos_per_ms,
+        audio_output_nanos_per_ms=pv.audio_output_nanos_per_ms,
+        video_nanos_per_ms=pv.video_nanos_per_ms,
+        embedding_nanos_per_token=pv.embedding_nanos_per_token,
         batch_discount_bps=pv.batch_discount_bps,
         long_context_threshold=pv.long_context_threshold,
         long_context_multiplier_bps=pv.long_context_multiplier_bps,
@@ -337,6 +427,24 @@ class PricingService:
                             ),
                             request_base_nanos=usd_to_nanos(str(item.get("request_base_usd", "0"))),
                             tool_call_nanos=usd_to_nanos(str(item["tool_call_usd"])),
+                            image_nanos_per_unit=usd_to_nanos(
+                                str(item.get("image_usd_per_unit", "0"))
+                            ),
+                            image_nanos_per_kilopixel=usd_per_megapixel_to_nanos_per_kilopixel(
+                                str(item.get("image_usd_per_megapixel", "0"))
+                            ),
+                            audio_input_nanos_per_ms=usd_per_minute_to_nanos_per_ms(
+                                str(item.get("audio_input_usd_per_minute", "0"))
+                            ),
+                            audio_output_nanos_per_ms=usd_per_minute_to_nanos_per_ms(
+                                str(item.get("audio_output_usd_per_minute", "0"))
+                            ),
+                            video_nanos_per_ms=usd_per_sec_to_nanos_per_ms(
+                                str(item.get("video_usd_per_second", "0"))
+                            ),
+                            embedding_nanos_per_token=usd_per_mtok_to_nanos_per_token(
+                                str(item.get("embedding_usd_mtok", "0"))
+                            ),
                             batch_discount_bps=int(item["batch_discount_bps"]),  # type: ignore[arg-type]
                             long_context_threshold=int(item["long_context_threshold"]),  # type: ignore[arg-type]
                             long_context_multiplier_bps=int(item["long_context_multiplier_bps"]),  # type: ignore[arg-type]
@@ -361,6 +469,12 @@ class PricingService:
         compute_usd_per_hour: str = "0",
         request_base_usd: str = "0",
         tool_call_usd: str = "0.01",
+        image_usd_per_unit: str = "0",
+        image_usd_per_megapixel: str = "0",
+        audio_input_usd_per_minute: str = "0",
+        audio_output_usd_per_minute: str = "0",
+        video_usd_per_second: str = "0",
+        embedding_usd_per_mtok: str = "0",
         batch_discount_bps: int = 5000,
         long_context_threshold: int = 0,
         long_context_multiplier_bps: int = 20_000,
@@ -383,6 +497,12 @@ class PricingService:
         comp_nanos = usd_per_hour_to_nanos_per_ms(compute_usd_per_hour)
         base_nanos = usd_to_nanos(request_base_usd)
         tool_nanos = usd_to_nanos(tool_call_usd)
+        img_unit_nanos = usd_to_nanos(image_usd_per_unit)
+        img_kpx_nanos = usd_per_megapixel_to_nanos_per_kilopixel(image_usd_per_megapixel)
+        aud_in_nanos = usd_per_minute_to_nanos_per_ms(audio_input_usd_per_minute)
+        aud_out_nanos = usd_per_minute_to_nanos_per_ms(audio_output_usd_per_minute)
+        vid_nanos = usd_per_sec_to_nanos_per_ms(video_usd_per_second)
+        emb_nanos = usd_per_mtok_to_nanos_per_token(embedding_usd_per_mtok)
 
         for label, rate_val in (
             ("input_usd_per_mtok", in_nanos),
@@ -393,6 +513,12 @@ class PricingService:
             ("compute_usd_per_hour", comp_nanos),
             ("request_base_usd", base_nanos),
             ("tool_call_usd", tool_nanos),
+            ("image_usd_per_unit", img_unit_nanos),
+            ("image_usd_per_megapixel", img_kpx_nanos),
+            ("audio_input_usd_per_minute", aud_in_nanos),
+            ("audio_output_usd_per_minute", aud_out_nanos),
+            ("video_usd_per_second", vid_nanos),
+            ("embedding_usd_per_mtok", emb_nanos),
         ):
             if rate_val < 0:
                 raise InvalidRequestError(f"{label} cannot be negative.")
@@ -444,6 +570,12 @@ class PricingService:
                 compute_nanos_per_ms=comp_nanos,
                 request_base_nanos=base_nanos,
                 tool_call_nanos=tool_nanos,
+                image_nanos_per_unit=img_unit_nanos,
+                image_nanos_per_kilopixel=img_kpx_nanos,
+                audio_input_nanos_per_ms=aud_in_nanos,
+                audio_output_nanos_per_ms=aud_out_nanos,
+                video_nanos_per_ms=vid_nanos,
+                embedding_nanos_per_token=emb_nanos,
                 batch_discount_bps=batch_discount_bps,
                 long_context_threshold=long_context_threshold,
                 long_context_multiplier_bps=long_context_multiplier_bps,
@@ -498,11 +630,21 @@ class PricingService:
         cache_read_input_tokens: int = 0,
         compute_ms: int = 0,
         tool_calls: int = 0,
+        image_count: int = 0,
+        image_kilopixels: int = 0,
+        image_megapixels: str | None = None,
+        audio_input_ms: int = 0,
+        audio_output_ms: int = 0,
+        video_ms: int = 0,
+        embedding_tokens: int = 0,
         is_batch: bool = False,
         as_of: datetime | None = None,
     ) -> tuple[PricingVersion, UsageCostBreakdown]:
-        """Compute an exact pre-flight cost estimate for any registered commercial or OSS model."""
+        """Compute an exact pre-flight cost estimate for any LLM, multimodal, or OSS GPU model."""
         ts = _norm(as_of) or datetime.now(UTC)
+        resolved_kpx = image_kilopixels + (
+            megapixels_to_kilopixels(image_megapixels) if image_megapixels is not None else 0
+        )
         pv, rate = await self.resolve_rate(model, ts)
         try:
             breakdown = compute_usage_cost(
@@ -514,6 +656,12 @@ class PricingService:
                 cache_read_input_tokens=cache_read_input_tokens,
                 compute_ms=compute_ms,
                 tool_calls=tool_calls,
+                image_count=image_count,
+                image_kilopixels=resolved_kpx,
+                audio_input_ms=audio_input_ms,
+                audio_output_ms=audio_output_ms,
+                video_ms=video_ms,
+                embedding_tokens=embedding_tokens,
                 is_batch=is_batch,
             )
         except ValueError as exc:

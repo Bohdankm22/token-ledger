@@ -31,6 +31,13 @@ class PlaceHoldRequest(BaseModel):
     max_output_tokens: int = Field(default=0, ge=0)
     estimated_reasoning_tokens: int = Field(default=0, ge=0)
     estimated_compute_ms: int = Field(default=0, ge=0)
+    estimated_image_count: int = Field(default=0, ge=0)
+    estimated_image_kilopixels: int = Field(default=0, ge=0)
+    estimated_image_megapixels: str | None = None
+    estimated_audio_input_ms: int = Field(default=0, ge=0)
+    estimated_audio_output_ms: int = Field(default=0, ge=0)
+    estimated_video_ms: int = Field(default=0, ge=0)
+    estimated_embedding_tokens: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
     is_batch: bool = False
     provider: str | None = None
@@ -58,6 +65,13 @@ class EstimateCostRequest(BaseModel):
     cache_read_input_tokens: int = Field(default=0, ge=0)
     compute_ms: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
+    image_count: int = Field(default=0, ge=0)
+    image_kilopixels: int = Field(default=0, ge=0)
+    image_megapixels: str | None = None
+    audio_input_ms: int = Field(default=0, ge=0)
+    audio_output_ms: int = Field(default=0, ge=0)
+    video_ms: int = Field(default=0, ge=0)
+    embedding_tokens: int = Field(default=0, ge=0)
     is_batch: bool = False
     as_of: datetime | None = None
 
@@ -81,6 +95,13 @@ class IngestUsageRequest(BaseModel):
     cache_read_input_tokens: int = Field(default=0, ge=0)
     compute_ms: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
+    image_count: int = Field(default=0, ge=0)
+    image_kilopixels: int = Field(default=0, ge=0)
+    image_megapixels: str | None = None
+    audio_input_ms: int = Field(default=0, ge=0)
+    audio_output_ms: int = Field(default=0, ge=0)
+    video_ms: int = Field(default=0, ge=0)
+    embedding_tokens: int = Field(default=0, ge=0)
     is_batch: bool = False
     hold_id: str | None = None
     event_timestamp: datetime | None = None
@@ -89,7 +110,9 @@ class IngestUsageRequest(BaseModel):
 class PublishPricingRequest(BaseModel):
     model: str
     provider: str | None = None
-    billing_mode: str = Field(default="PER_TOKEN", pattern="^(PER_TOKEN|PER_SECOND|HYBRID)$")
+    billing_mode: str = Field(
+        default="PER_TOKEN", pattern="^(PER_TOKEN|PER_SECOND|HYBRID|MULTIMODAL)$"
+    )
     input_usd_per_mtok: str = "0"
     output_usd_per_mtok: str = "0"
     cache_write_usd_per_mtok: str = "0"
@@ -98,6 +121,12 @@ class PublishPricingRequest(BaseModel):
     compute_usd_per_hour: str = "0"
     request_base_usd: str = "0"
     tool_call_usd: str = "0.01"
+    image_usd_per_unit: str = "0"
+    image_usd_per_megapixel: str = "0"
+    audio_input_usd_per_minute: str = "0"
+    audio_output_usd_per_minute: str = "0"
+    video_usd_per_second: str = "0"
+    embedding_usd_per_mtok: str = "0"
     batch_discount_bps: int = Field(5000, ge=0, le=10000)
     long_context_threshold: int = Field(0, ge=0)
     long_context_multiplier_bps: int = Field(20_000, ge=0)

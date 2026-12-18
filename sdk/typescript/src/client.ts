@@ -82,6 +82,13 @@ export interface PlaceHoldParams {
   maxOutputTokens?: number;
   estimatedReasoningTokens?: number;
   estimatedComputeMs?: number;
+  estimatedImageCount?: number;
+  estimatedImageKilopixels?: number;
+  estimatedImageMegapixels?: string;
+  estimatedAudioInputMs?: number;
+  estimatedAudioOutputMs?: number;
+  estimatedVideoMs?: number;
+  estimatedEmbeddingTokens?: number;
   toolCalls?: number;
   isBatch?: boolean;
   provider?: string;
@@ -136,6 +143,13 @@ export interface IngestUsagePayload {
   cache_read_input_tokens?: number;
   compute_ms?: number;
   tool_calls?: number;
+  image_count?: number;
+  image_kilopixels?: number;
+  image_megapixels?: string;
+  audio_input_ms?: number;
+  audio_output_ms?: number;
+  video_ms?: number;
+  embedding_tokens?: number;
   is_batch?: boolean;
   hold_id?: string | null;
   event_timestamp?: string;
@@ -170,6 +184,13 @@ export interface EstimateCostParams {
   cacheReadInputTokens?: number;
   computeMs?: number;
   toolCalls?: number;
+  imageCount?: number;
+  imageKilopixels?: number;
+  imageMegapixels?: string;
+  audioInputMs?: number;
+  audioOutputMs?: number;
+  videoMs?: number;
+  embeddingTokens?: number;
   isBatch?: boolean;
   asOf?: string;
 }
@@ -404,10 +425,18 @@ export class TokenLedgerClient {
       max_output_tokens: params.maxOutputTokens ?? 0,
       estimated_reasoning_tokens: params.estimatedReasoningTokens ?? 0,
       estimated_compute_ms: params.estimatedComputeMs ?? 0,
+      estimated_image_count: params.estimatedImageCount ?? 0,
+      estimated_image_kilopixels: params.estimatedImageKilopixels ?? 0,
+      estimated_audio_input_ms: params.estimatedAudioInputMs ?? 0,
+      estimated_audio_output_ms: params.estimatedAudioOutputMs ?? 0,
+      estimated_video_ms: params.estimatedVideoMs ?? 0,
+      estimated_embedding_tokens: params.estimatedEmbeddingTokens ?? 0,
       tool_calls: params.toolCalls ?? 0,
       is_batch: params.isBatch ?? false,
       idempotency_key: params.idempotencyKey,
     };
+    if (params.estimatedImageMegapixels !== undefined)
+      body["estimated_image_megapixels"] = params.estimatedImageMegapixels;
     if (params.estimatedMaxUsd !== undefined) body["estimated_max_usd"] = params.estimatedMaxUsd;
     if (params.provider !== undefined) body["provider"] = params.provider;
     if (params.deployment !== undefined) body["deployment"] = params.deployment;
@@ -452,6 +481,13 @@ export class TokenLedgerClient {
         cache_read_input_tokens: params.cacheReadInputTokens ?? 0,
         compute_ms: params.computeMs ?? 0,
         tool_calls: params.toolCalls ?? 0,
+        image_count: params.imageCount ?? 0,
+        image_kilopixels: params.imageKilopixels ?? 0,
+        image_megapixels: params.imageMegapixels,
+        audio_input_ms: params.audioInputMs ?? 0,
+        audio_output_ms: params.audioOutputMs ?? 0,
+        video_ms: params.videoMs ?? 0,
+        embedding_tokens: params.embeddingTokens ?? 0,
         is_batch: params.isBatch ?? false,
         as_of: params.asOf,
       },

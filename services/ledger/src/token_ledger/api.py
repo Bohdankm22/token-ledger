@@ -827,13 +827,20 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 reasoning_tokens=body.estimated_reasoning_tokens,
                 compute_ms=body.estimated_compute_ms,
                 tool_calls=body.tool_calls,
+                image_count=body.estimated_image_count,
+                image_kilopixels=body.estimated_image_kilopixels,
+                image_megapixels=body.estimated_image_megapixels,
+                audio_input_ms=body.estimated_audio_input_ms,
+                audio_output_ms=body.estimated_audio_output_ms,
+                video_ms=body.estimated_video_ms,
+                embedding_tokens=body.estimated_embedding_tokens,
                 is_batch=body.is_batch,
             )
             estimated_nanos = est.total_nanos
             if estimated_nanos <= 0:
                 raise InvalidRequestError(
                     "Auto-estimated hold cost is $0.00; supply estimated_max_usd or non-zero "
-                    "token/compute bounds for a billable model."
+                    "token/multimodal/compute bounds for a billable model."
                 )
             if resolved_provider is None:
                 resolved_provider = pv.provider
@@ -844,7 +851,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             else 0
         )
         estimated_tokens = (
-            body.estimated_input_tokens + body.max_output_tokens + body.estimated_reasoning_tokens
+            body.estimated_input_tokens
+            + body.max_output_tokens
+            + body.estimated_reasoning_tokens
+            + body.estimated_embedding_tokens
         )
         hold = await container.holds.place_hold(
             org_id=body.org_id,
@@ -995,6 +1005,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "compute_nanos_per_ms": v.compute_nanos_per_ms,
                     "request_base_nanos": v.request_base_nanos,
                     "tool_call_nanos": v.tool_call_nanos,
+                    "image_nanos_per_unit": v.image_nanos_per_unit,
+                    "image_nanos_per_kilopixel": v.image_nanos_per_kilopixel,
+                    "audio_input_nanos_per_ms": v.audio_input_nanos_per_ms,
+                    "audio_output_nanos_per_ms": v.audio_output_nanos_per_ms,
+                    "video_nanos_per_ms": v.video_nanos_per_ms,
+                    "embedding_nanos_per_token": v.embedding_nanos_per_token,
                     "batch_discount_bps": v.batch_discount_bps,
                     "long_context_threshold": v.long_context_threshold,
                     "long_context_multiplier_bps": v.long_context_multiplier_bps,
@@ -1020,6 +1036,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             compute_usd_per_hour=body.compute_usd_per_hour,
             request_base_usd=body.request_base_usd,
             tool_call_usd=body.tool_call_usd,
+            image_usd_per_unit=body.image_usd_per_unit,
+            image_usd_per_megapixel=body.image_usd_per_megapixel,
+            audio_input_usd_per_minute=body.audio_input_usd_per_minute,
+            audio_output_usd_per_minute=body.audio_output_usd_per_minute,
+            video_usd_per_second=body.video_usd_per_second,
+            embedding_usd_per_mtok=body.embedding_usd_per_mtok,
             batch_discount_bps=body.batch_discount_bps,
             long_context_threshold=body.long_context_threshold,
             long_context_multiplier_bps=body.long_context_multiplier_bps,
@@ -1045,6 +1067,13 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             cache_read_input_tokens=body.cache_read_input_tokens,
             compute_ms=body.compute_ms,
             tool_calls=body.tool_calls,
+            image_count=body.image_count,
+            image_kilopixels=body.image_kilopixels,
+            image_megapixels=body.image_megapixels,
+            audio_input_ms=body.audio_input_ms,
+            audio_output_ms=body.audio_output_ms,
+            video_ms=body.video_ms,
+            embedding_tokens=body.embedding_tokens,
             is_batch=body.is_batch,
             as_of=body.as_of,
         )
@@ -1065,6 +1094,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "compute_nanos": bd.compute_nanos,
                 "request_base_nanos": bd.request_base_nanos,
                 "tool_call_nanos": bd.tool_call_nanos,
+                "image_nanos": bd.image_nanos,
+                "audio_input_nanos": bd.audio_input_nanos,
+                "audio_output_nanos": bd.audio_output_nanos,
+                "video_nanos": bd.video_nanos,
+                "embedding_nanos": bd.embedding_nanos,
                 "long_context_applied": bd.long_context_applied,
                 "batch_discount_applied": bd.batch_discount_applied,
             },
@@ -1099,6 +1133,13 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             cache_read_input_tokens=body.cache_read_input_tokens,
             compute_ms=body.compute_ms,
             tool_calls=body.tool_calls,
+            image_count=body.image_count,
+            image_kilopixels=body.image_kilopixels,
+            image_megapixels=body.image_megapixels,
+            audio_input_ms=body.audio_input_ms,
+            audio_output_ms=body.audio_output_ms,
+            video_ms=body.video_ms,
+            embedding_tokens=body.embedding_tokens,
             is_batch=body.is_batch,
             hold_id=body.hold_id,
             event_timestamp=body.event_timestamp,
@@ -1115,6 +1156,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "provider": res.event.provider,
             "deployment": res.event.deployment,
             "pricing_version_id": res.event.pricing_version_id,
+            "image_count": res.event.image_count,
+            "image_kilopixels": res.event.image_kilopixels,
+            "audio_input_ms": res.event.audio_input_ms,
+            "audio_output_ms": res.event.audio_output_ms,
+            "video_ms": res.event.video_ms,
+            "embedding_tokens": res.event.embedding_tokens,
             "computed_cost_nanos": res.event.computed_cost_nanos,
             "computed_cost_nanos_str": str(res.event.computed_cost_nanos),
             "computed_cost_usd": nanos_to_usd_str(res.event.computed_cost_nanos),
@@ -1199,6 +1246,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "cache_read_input_tokens": ev.cache_read_input_tokens,
                     "compute_ms": ev.compute_ms,
                     "tool_calls": ev.tool_calls,
+                    "image_count": ev.image_count,
+                    "image_kilopixels": ev.image_kilopixels,
+                    "audio_input_ms": ev.audio_input_ms,
+                    "audio_output_ms": ev.audio_output_ms,
+                    "video_ms": ev.video_ms,
+                    "embedding_tokens": ev.embedding_tokens,
                     "is_batch": ev.is_batch,
                     "computed_cost_nanos": ev.computed_cost_nanos,
                     "computed_cost_nanos_str": str(ev.computed_cost_nanos),

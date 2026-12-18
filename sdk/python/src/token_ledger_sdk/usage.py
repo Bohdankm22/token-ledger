@@ -48,6 +48,12 @@ class NormalizedUsage:
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
     compute_ms: int = 0
+    image_count: int = 0
+    image_kilopixels: int = 0
+    audio_input_ms: int = 0
+    audio_output_ms: int = 0
+    video_ms: int = 0
+    embedding_tokens: int = 0
     request_id: str | None = None
     provider: str = "custom"
 
@@ -115,6 +121,38 @@ def extract_usage(
         )
 
     usage = _get(response, "usage")
+    # OpenAI Images API (`data: [{b64_json/url}]` without `choices` or `embedding`)
+    data_list = _get(response, "data")
+    is_embedding_list = (
+        isinstance(data_list, list)
+        and len(data_list) > 0
+        and _get(data_list[0], "object") == "embedding"
+    )
+    if is_embedding_list and usage is not None:
+        emb_tok = int(_get(usage, "prompt_tokens", 0) or _get(usage, "total_tokens", 0) or 0)
+        return NormalizedUsage(
+            embedding_tokens=max(0, emb_tok),
+            compute_ms=safe_elapsed,
+            request_id=req_id,
+            provider="openai" if provider == "auto" else provider,
+        )
+
+    is_image_gen_response = (
+        isinstance(data_list, list)
+        and len(data_list) > 0
+        and (_has(data_list[0], "b64_json") or _has(data_list[0], "url"))
+        and not _has(response, "choices")
+    )
+    if is_image_gen_response:
+        in_tok = int(_get(usage, "input_tokens", 0) or 0) if usage is not None else 0
+        return NormalizedUsage(
+            input_tokens=max(0, in_tok),
+            image_count=len(data_list),
+            compute_ms=safe_elapsed,
+            request_id=req_id,
+            provider="openai" if provider == "auto" else provider,
+        )
+
     if usage is None:
         return NormalizedUsage(
             compute_ms=safe_elapsed,
