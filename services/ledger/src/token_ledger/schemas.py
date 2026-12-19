@@ -58,6 +58,7 @@ class ReleaseHoldRequest(BaseModel):
 
 class EstimateCostRequest(BaseModel):
     model: str
+    org_id: str | None = None
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
@@ -130,6 +131,39 @@ class PublishPricingRequest(BaseModel):
     batch_discount_bps: int = Field(5000, ge=0, le=10000)
     long_context_threshold: int = Field(0, ge=0)
     long_context_multiplier_bps: int = Field(20_000, ge=0)
+    effective_from: datetime
+
+
+class PublishPricingOverrideRequest(BaseModel):
+    model: str = Field(default="*", min_length=1, max_length=120)
+    description: str = Field(default="", max_length=256)
+    contract_discount_bps: int = Field(default=0, ge=0, le=10000)
+    input_usd_per_mtok: str | None = None
+    output_usd_per_mtok: str | None = None
+    cache_write_usd_per_mtok: str | None = None
+    cache_read_usd_per_mtok: str | None = None
+    reasoning_usd_per_mtok: str | None = None
+    compute_usd_per_hour: str | None = None
+    request_base_usd: str | None = None
+    tool_call_usd: str | None = None
+    image_usd_per_unit: str | None = None
+    image_usd_per_megapixel: str | None = None
+    audio_input_usd_per_minute: str | None = None
+    audio_output_usd_per_minute: str | None = None
+    video_usd_per_second: str | None = None
+    embedding_usd_per_mtok: str | None = None
+    batch_discount_bps: int | None = Field(default=None, ge=0, le=10000)
+    effective_from: datetime
+
+
+class VolumeTierItem(BaseModel):
+    min_spend_usd: str
+    discount_bps: int = Field(..., ge=0, le=10000)
+
+
+class PublishVolumeTiersRequest(BaseModel):
+    period_type: str = Field(default="MONTHLY", pattern="^(DAILY|MONTHLY)$")
+    tiers: list[VolumeTierItem] = Field(..., min_length=1, max_length=50)
     effective_from: datetime
 
 

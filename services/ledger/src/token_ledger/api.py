@@ -48,8 +48,10 @@ from token_ledger.models import (
     LedgerAccount,
     LedgerLine,
     Organization,
+    PricingOverride,
     StripeEvent,
     UsageEvent,
+    VolumeDiscountTier,
 )
 from token_ledger.money import NANO_PER_CENT, nanos_to_usd_str, usd_to_nanos
 from token_ledger.pricing_service import PricingService
@@ -69,7 +71,9 @@ from token_ledger.schemas import (
     GrantCreditsRequest,
     IngestUsageRequest,
     PlaceHoldRequest,
+    PublishPricingOverrideRequest,
     PublishPricingRequest,
+    PublishVolumeTiersRequest,
     ReleaseHoldRequest,
     RotateApiKeyRequest,
     RunReconciliationRequest,
@@ -111,6 +115,49 @@ def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
         raise InvalidRequestError(
             f"Invalid USD decimal string for '{field_name}': {value!r}"
         ) from exc
+
+
+def _serialize_pricing_override(po: PricingOverride) -> dict[str, object]:
+    return {
+        "id": po.id,
+        "org_id": po.org_id,
+        "model": po.model,
+        "description": po.description,
+        "contract_discount_bps": po.contract_discount_bps,
+        "input_nanos_per_token": po.input_nanos_per_token,
+        "output_nanos_per_token": po.output_nanos_per_token,
+        "cache_write_nanos_per_token": po.cache_write_nanos_per_token,
+        "cache_read_nanos_per_token": po.cache_read_nanos_per_token,
+        "reasoning_nanos_per_token": po.reasoning_nanos_per_token,
+        "compute_nanos_per_ms": po.compute_nanos_per_ms,
+        "request_base_nanos": po.request_base_nanos,
+        "tool_call_nanos": po.tool_call_nanos,
+        "image_nanos_per_unit": po.image_nanos_per_unit,
+        "image_nanos_per_kilopixel": po.image_nanos_per_kilopixel,
+        "audio_input_nanos_per_ms": po.audio_input_nanos_per_ms,
+        "audio_output_nanos_per_ms": po.audio_output_nanos_per_ms,
+        "video_nanos_per_ms": po.video_nanos_per_ms,
+        "embedding_nanos_per_token": po.embedding_nanos_per_token,
+        "batch_discount_bps": po.batch_discount_bps,
+        "effective_from": po.effective_from.isoformat(),
+        "effective_to": po.effective_to.isoformat() if po.effective_to else None,
+        "created_at": po.created_at.isoformat(),
+    }
+
+
+def _serialize_volume_tier(vdt: VolumeDiscountTier) -> dict[str, object]:
+    return {
+        "id": vdt.id,
+        "org_id": vdt.org_id,
+        "period_type": vdt.period_type,
+        "min_spend_nanos": vdt.min_spend_nanos,
+        "min_spend_nanos_str": str(vdt.min_spend_nanos),
+        "min_spend_usd": nanos_to_usd_str(vdt.min_spend_nanos),
+        "discount_bps": vdt.discount_bps,
+        "effective_from": vdt.effective_from.isoformat(),
+        "effective_to": vdt.effective_to.isoformat() if vdt.effective_to else None,
+        "created_at": vdt.created_at.isoformat(),
+    }
 
 
 def build_container(cfg: Settings | None = None) -> LedgerContainer:
@@ -835,6 +882,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 video_ms=body.estimated_video_ms,
                 embedding_tokens=body.estimated_embedding_tokens,
                 is_batch=body.is_batch,
+                org_id=body.org_id,
             )
             estimated_nanos = est.total_nanos
             if estimated_nanos <= 0:
@@ -1055,9 +1103,120 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "effective_from": pv.effective_from.isoformat(),
         }
 
+    @app.post("/v1/orgs/{org_id}/pricing-overrides", status_code=201)
+    async def publish_org_pricing_override(
+        org_id: str,
+        body: PublishPricingOverrideRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        po = await container.pricing.publish_pricing_override(
+            org_id=org_id,
+            model=body.model,
+            description=body.description,
+            contract_discount_bps=body.contract_discount_bps,
+            input_usd_per_mtok=body.input_usd_per_mtok,
+            output_usd_per_mtok=body.output_usd_per_mtok,
+            cache_write_usd_per_mtok=body.cache_write_usd_per_mtok,
+            cache_read_usd_per_mtok=body.cache_read_usd_per_mtok,
+            reasoning_usd_per_mtok=body.reasoning_usd_per_mtok,
+            compute_usd_per_hour=body.compute_usd_per_hour,
+            request_base_usd=body.request_base_usd,
+            tool_call_usd=body.tool_call_usd,
+            image_usd_per_unit=body.image_usd_per_unit,
+            image_usd_per_megapixel=body.image_usd_per_megapixel,
+            audio_input_usd_per_minute=body.audio_input_usd_per_minute,
+            audio_output_usd_per_minute=body.audio_output_usd_per_minute,
+            video_usd_per_second=body.video_usd_per_second,
+            embedding_usd_per_mtok=body.embedding_usd_per_mtok,
+            batch_discount_bps=body.batch_discount_bps,
+            effective_from=body.effective_from,
+        )
+        return _serialize_pricing_override(po)
+
+    @app.get("/v1/orgs/{org_id}/pricing-overrides")
+    async def list_org_pricing_overrides(org_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.pricing.list_pricing_overrides(org_id=org_id)
+        return {
+            "org_id": org_id,
+            "pricing_overrides": [_serialize_pricing_override(r) for r in rows],
+        }
+
+    @app.post("/v1/orgs/{org_id}/volume-tiers", status_code=201)
+    async def publish_org_volume_tiers(
+        org_id: str,
+        body: PublishVolumeTiersRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        parsed_tiers = [
+            (_parse_usd_nanos(t.min_spend_usd, "min_spend_usd"), t.discount_bps) for t in body.tiers
+        ]
+        created = await container.pricing.publish_volume_discount_tiers(
+            org_id=org_id,
+            period_type=body.period_type,
+            tiers=parsed_tiers,
+            effective_from=body.effective_from,
+        )
+        return {
+            "org_id": org_id,
+            "period_type": body.period_type,
+            "volume_tiers": [_serialize_volume_tier(r) for r in created],
+        }
+
+    @app.get("/v1/orgs/{org_id}/volume-tiers")
+    async def list_org_volume_tiers(org_id: str, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.pricing.list_volume_discount_tiers(org_id=org_id)
+        return {
+            "org_id": org_id,
+            "volume_tiers": [_serialize_volume_tier(r) for r in rows],
+        }
+
+    @app.post("/v1/pricing/volume-tiers", status_code=201)
+    async def publish_global_volume_tiers(
+        body: PublishVolumeTiersRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        parsed_tiers = [
+            (_parse_usd_nanos(t.min_spend_usd, "min_spend_usd"), t.discount_bps) for t in body.tiers
+        ]
+        created = await container.pricing.publish_volume_discount_tiers(
+            org_id=None,
+            period_type=body.period_type,
+            tiers=parsed_tiers,
+            effective_from=body.effective_from,
+        )
+        return {
+            "org_id": None,
+            "period_type": body.period_type,
+            "volume_tiers": [_serialize_volume_tier(r) for r in created],
+        }
+
+    @app.get("/v1/pricing/volume-tiers")
+    async def list_global_volume_tiers(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
+        rows = await container.pricing.list_volume_discount_tiers(org_id=None)
+        return {
+            "org_id": None,
+            "volume_tiers": [_serialize_volume_tier(r) for r in rows],
+        }
+
     @app.post("/v1/pricing/estimate")
     async def estimate_pricing(body: EstimateCostRequest, request: Request) -> dict[str, object]:
-        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
+        effective_org = body.org_id
+        if effective_org is not None:
+            p.enforce_org(effective_org)
+        elif p.org_id is not None:
+            effective_org = p.org_id
         pv, bd = await container.pricing.estimate_cost(
             body.model,
             input_tokens=body.input_tokens,
@@ -1076,12 +1235,15 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             embedding_tokens=body.embedding_tokens,
             is_batch=body.is_batch,
             as_of=body.as_of,
+            org_id=effective_org,
         )
         return {
             "model": pv.model,
             "provider": pv.provider,
             "billing_mode": pv.billing_mode,
             "pricing_version_id": pv.id,
+            "pricing_override_id": bd.pricing_override_id,
+            "org_id": effective_org,
             "estimated_cost_nanos": bd.total_nanos,
             "estimated_cost_nanos_str": str(bd.total_nanos),
             "estimated_cost_usd": nanos_to_usd_str(bd.total_nanos),
@@ -1099,6 +1261,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "audio_output_nanos": bd.audio_output_nanos,
                 "video_nanos": bd.video_nanos,
                 "embedding_nanos": bd.embedding_nanos,
+                "contract_discount_nanos": bd.contract_discount_nanos,
+                "applied_discount_bps": bd.applied_discount_bps,
                 "long_context_applied": bd.long_context_applied,
                 "batch_discount_applied": bd.batch_discount_applied,
             },
@@ -1156,6 +1320,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "provider": res.event.provider,
             "deployment": res.event.deployment,
             "pricing_version_id": res.event.pricing_version_id,
+            "pricing_override_id": res.event.pricing_override_id,
+            "applied_discount_bps": res.event.applied_discount_bps,
+            "volume_discount_nanos": res.event.volume_discount_nanos,
+            "volume_discount_usd": nanos_to_usd_str(res.event.volume_discount_nanos),
             "image_count": res.event.image_count,
             "image_kilopixels": res.event.image_kilopixels,
             "audio_input_ms": res.event.audio_input_ms,
@@ -1239,6 +1407,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "provider": ev.provider,
                     "deployment": ev.deployment,
                     "pricing_version_id": ev.pricing_version_id,
+                    "pricing_override_id": ev.pricing_override_id,
+                    "applied_discount_bps": ev.applied_discount_bps,
+                    "volume_discount_nanos": ev.volume_discount_nanos,
+                    "volume_discount_usd": nanos_to_usd_str(ev.volume_discount_nanos),
                     "input_tokens": ev.input_tokens,
                     "output_tokens": ev.output_tokens,
                     "reasoning_tokens": ev.reasoning_tokens,

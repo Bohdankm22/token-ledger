@@ -240,6 +240,7 @@ class TokenLedgerClient:
         self,
         *,
         model: str,
+        org_id: str | None = None,
         input_tokens: int = 0,
         output_tokens: int = 0,
         reasoning_tokens: int = 0,
@@ -255,6 +256,7 @@ class TokenLedgerClient:
         video_ms: int = 0,
         embedding_tokens: int = 0,
         is_batch: bool = False,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
@@ -273,13 +275,110 @@ class TokenLedgerClient:
             "embedding_tokens": embedding_tokens,
             "is_batch": is_batch,
         }
+        if org_id is not None:
+            body["org_id"] = org_id
         if image_megapixels is not None:
             body["image_megapixels"] = image_megapixels
+        if as_of is not None:
+            body["as_of"] = as_of
         resp = await self._client.post(
             "/v1/pricing/estimate",
             json=body,
             headers=self._req_headers(),
         )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_pricing_override(
+        self,
+        *,
+        org_id: str,
+        effective_from: str,
+        model: str = "*",
+        description: str = "",
+        contract_discount_bps: int = 0,
+        input_usd_per_mtok: str | None = None,
+        output_usd_per_mtok: str | None = None,
+        cache_write_usd_per_mtok: str | None = None,
+        cache_read_usd_per_mtok: str | None = None,
+        reasoning_usd_per_mtok: str | None = None,
+        compute_usd_per_hour: str | None = None,
+        request_base_usd: str | None = None,
+        tool_call_usd: str | None = None,
+        image_usd_per_unit: str | None = None,
+        image_usd_per_megapixel: str | None = None,
+        audio_input_usd_per_minute: str | None = None,
+        audio_output_usd_per_minute: str | None = None,
+        video_usd_per_second: str | None = None,
+        embedding_usd_per_mtok: str | None = None,
+        batch_discount_bps: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "description": description,
+            "contract_discount_bps": contract_discount_bps,
+            "effective_from": effective_from,
+        }
+        for key, val in (
+            ("input_usd_per_mtok", input_usd_per_mtok),
+            ("output_usd_per_mtok", output_usd_per_mtok),
+            ("cache_write_usd_per_mtok", cache_write_usd_per_mtok),
+            ("cache_read_usd_per_mtok", cache_read_usd_per_mtok),
+            ("reasoning_usd_per_mtok", reasoning_usd_per_mtok),
+            ("compute_usd_per_hour", compute_usd_per_hour),
+            ("request_base_usd", request_base_usd),
+            ("tool_call_usd", tool_call_usd),
+            ("image_usd_per_unit", image_usd_per_unit),
+            ("image_usd_per_megapixel", image_usd_per_megapixel),
+            ("audio_input_usd_per_minute", audio_input_usd_per_minute),
+            ("audio_output_usd_per_minute", audio_output_usd_per_minute),
+            ("video_usd_per_second", video_usd_per_second),
+            ("embedding_usd_per_mtok", embedding_usd_per_mtok),
+            ("batch_discount_bps", batch_discount_bps),
+        ):
+            if val is not None:
+                body[key] = val
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/pricing-overrides",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_pricing_overrides(self, *, org_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/v1/orgs/{org_id}/pricing-overrides",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_volume_tiers(
+        self,
+        *,
+        tiers: list[dict[str, Any]],
+        effective_from: str,
+        period_type: str = "MONTHLY",
+        org_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "period_type": period_type,
+            "tiers": tiers,
+            "effective_from": effective_from,
+        }
+        path = (
+            f"/v1/orgs/{org_id}/volume-tiers" if org_id is not None else "/v1/pricing/volume-tiers"
+        )
+        resp = await self._client.post(path, json=body, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_volume_tiers(self, *, org_id: str | None = None) -> dict[str, Any]:
+        path = (
+            f"/v1/orgs/{org_id}/volume-tiers" if org_id is not None else "/v1/pricing/volume-tiers"
+        )
+        resp = await self._client.get(path, headers=self._req_headers())
         resp.raise_for_status()
         return resp.json()
 

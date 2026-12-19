@@ -393,7 +393,7 @@ class GatewayService:
             metadata = loaded_meta
 
         now = datetime.now(UTC)
-        pv, _ = await self.pricing.resolve_rate(model, now)
+        pv, _ = await self.pricing.resolve_rate(model, now, org_id=org_id)
 
         est_in = estimate_request_input_tokens(endpoint, payload)
         if endpoint == "embeddings":
@@ -428,6 +428,7 @@ class GatewayService:
                 output_tokens=max_out,
                 compute_ms=est_compute_ms,
                 as_of=now,
+                org_id=org_id,
             )
             estimated_nanos = est_bd.total_nanos
 

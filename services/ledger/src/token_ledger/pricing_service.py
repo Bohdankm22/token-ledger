@@ -17,11 +17,23 @@ import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
-from token_ledger.errors import InvalidRequestError, PricingConflictError, PricingNotFoundError
-from token_ledger.models import PricingVersion
+from token_ledger.errors import (
+    EntityNotFoundError,
+    InvalidRequestError,
+    PricingConflictError,
+    PricingNotFoundError,
+)
+from token_ledger.models import (
+    Organization,
+    PricingOverride,
+    PricingVersion,
+    VolumeDiscountTier,
+)
 from token_ledger.money import (
+    GraduatedBracket,
     TokenPricingRate,
     UsageCostBreakdown,
     compute_usage_cost,
@@ -35,6 +47,7 @@ from token_ledger.money import (
 )
 
 VALID_BILLING_MODES = ("PER_TOKEN", "PER_SECOND", "HYBRID", "MULTIMODAL")
+VALID_VOLUME_TIER_PERIODS = ("DAILY", "MONTHLY")
 
 
 def _norm(dt: datetime | None) -> datetime | None:
@@ -360,28 +373,71 @@ DEFAULT_MODEL_RATES: list[dict[str, object]] = [
 DEFAULT_CLAUDE_RATES = DEFAULT_MODEL_RATES
 
 
-def _to_token_rate(pv: PricingVersion) -> TokenPricingRate:
+def _to_token_rate(pv: PricingVersion, override: PricingOverride | None = None) -> TokenPricingRate:
+    if override is None:
+        return TokenPricingRate(
+            model=pv.model,
+            provider=pv.provider,
+            billing_mode=pv.billing_mode,
+            input_nanos_per_token=pv.input_nanos_per_token,
+            output_nanos_per_token=pv.output_nanos_per_token,
+            cache_write_nanos_per_token=pv.cache_write_nanos_per_token,
+            cache_read_nanos_per_token=pv.cache_read_nanos_per_token,
+            reasoning_nanos_per_token=pv.reasoning_nanos_per_token,
+            compute_nanos_per_ms=pv.compute_nanos_per_ms,
+            request_base_nanos=pv.request_base_nanos,
+            tool_call_nanos=pv.tool_call_nanos,
+            image_nanos_per_unit=pv.image_nanos_per_unit,
+            image_nanos_per_kilopixel=pv.image_nanos_per_kilopixel,
+            audio_input_nanos_per_ms=pv.audio_input_nanos_per_ms,
+            audio_output_nanos_per_ms=pv.audio_output_nanos_per_ms,
+            video_nanos_per_ms=pv.video_nanos_per_ms,
+            embedding_nanos_per_token=pv.embedding_nanos_per_token,
+            batch_discount_bps=pv.batch_discount_bps,
+            long_context_threshold=pv.long_context_threshold,
+            long_context_multiplier_bps=pv.long_context_multiplier_bps,
+        )
+
+    def _pick(ov_val: int | None, base_val: int) -> int:
+        return ov_val if ov_val is not None else base_val
+
     return TokenPricingRate(
         model=pv.model,
         provider=pv.provider,
         billing_mode=pv.billing_mode,
-        input_nanos_per_token=pv.input_nanos_per_token,
-        output_nanos_per_token=pv.output_nanos_per_token,
-        cache_write_nanos_per_token=pv.cache_write_nanos_per_token,
-        cache_read_nanos_per_token=pv.cache_read_nanos_per_token,
-        reasoning_nanos_per_token=pv.reasoning_nanos_per_token,
-        compute_nanos_per_ms=pv.compute_nanos_per_ms,
-        request_base_nanos=pv.request_base_nanos,
-        tool_call_nanos=pv.tool_call_nanos,
-        image_nanos_per_unit=pv.image_nanos_per_unit,
-        image_nanos_per_kilopixel=pv.image_nanos_per_kilopixel,
-        audio_input_nanos_per_ms=pv.audio_input_nanos_per_ms,
-        audio_output_nanos_per_ms=pv.audio_output_nanos_per_ms,
-        video_nanos_per_ms=pv.video_nanos_per_ms,
-        embedding_nanos_per_token=pv.embedding_nanos_per_token,
-        batch_discount_bps=pv.batch_discount_bps,
+        input_nanos_per_token=_pick(override.input_nanos_per_token, pv.input_nanos_per_token),
+        output_nanos_per_token=_pick(override.output_nanos_per_token, pv.output_nanos_per_token),
+        cache_write_nanos_per_token=_pick(
+            override.cache_write_nanos_per_token, pv.cache_write_nanos_per_token
+        ),
+        cache_read_nanos_per_token=_pick(
+            override.cache_read_nanos_per_token, pv.cache_read_nanos_per_token
+        ),
+        reasoning_nanos_per_token=_pick(
+            override.reasoning_nanos_per_token, pv.reasoning_nanos_per_token
+        ),
+        compute_nanos_per_ms=_pick(override.compute_nanos_per_ms, pv.compute_nanos_per_ms),
+        request_base_nanos=_pick(override.request_base_nanos, pv.request_base_nanos),
+        tool_call_nanos=_pick(override.tool_call_nanos, pv.tool_call_nanos),
+        image_nanos_per_unit=_pick(override.image_nanos_per_unit, pv.image_nanos_per_unit),
+        image_nanos_per_kilopixel=_pick(
+            override.image_nanos_per_kilopixel, pv.image_nanos_per_kilopixel
+        ),
+        audio_input_nanos_per_ms=_pick(
+            override.audio_input_nanos_per_ms, pv.audio_input_nanos_per_ms
+        ),
+        audio_output_nanos_per_ms=_pick(
+            override.audio_output_nanos_per_ms, pv.audio_output_nanos_per_ms
+        ),
+        video_nanos_per_ms=_pick(override.video_nanos_per_ms, pv.video_nanos_per_ms),
+        embedding_nanos_per_token=_pick(
+            override.embedding_nanos_per_token, pv.embedding_nanos_per_token
+        ),
+        batch_discount_bps=_pick(override.batch_discount_bps, pv.batch_discount_bps),
         long_context_threshold=pv.long_context_threshold,
         long_context_multiplier_bps=pv.long_context_multiplier_bps,
+        contract_discount_bps=override.contract_discount_bps,
+        pricing_override_id=override.id,
     )
 
 
@@ -389,10 +445,19 @@ class PricingService:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._cache: dict[str, list[PricingVersion]] = {}
+        self._override_cache: dict[tuple[str, str], list[PricingOverride]] = {}
 
-    def clear_cache(self, model: str | None = None) -> None:
+    def clear_cache(self, model: str | None = None, *, org_id: str | None = None) -> None:
+        if org_id is not None:
+            if model is not None:
+                self._override_cache.pop((org_id, model), None)
+            else:
+                for k in [key for key in self._override_cache if key[0] == org_id]:
+                    self._override_cache.pop(k, None)
+            return
         if model is None:
             self._cache.clear()
+            self._override_cache.clear()
         else:
             self._cache.pop(model, None)
 
@@ -587,9 +652,48 @@ class PricingService:
             self.clear_cache(model)
             return new_pv
 
-    async def resolve_rate(
-        self, model: str, event_timestamp: datetime
-    ) -> tuple[PricingVersion, TokenPricingRate]:
+    async def _resolve_active_override(
+        self,
+        *,
+        org_id: str,
+        model: str,
+        ts: datetime,
+    ) -> PricingOverride | None:
+        for candidate_model in (model, "*"):
+            cache_key = (org_id, candidate_model)
+            overrides = self._override_cache.get(cache_key)
+            if overrides is None:
+                async with self.db.session_factory() as session:
+                    overrides = list(
+                        (
+                            await session.execute(
+                                select(PricingOverride)
+                                .where(
+                                    PricingOverride.org_id == org_id,
+                                    PricingOverride.model == candidate_model,
+                                )
+                                .order_by(PricingOverride.effective_from.desc())
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                self._override_cache[cache_key] = overrides
+
+            for po in overrides:
+                start = _norm(po.effective_from)
+                end = _norm(po.effective_to)
+                if start is not None and start <= ts and (end is None or ts < end):
+                    return po
+        return None
+
+    async def resolve_rate_with_override(
+        self,
+        model: str,
+        event_timestamp: datetime,
+        *,
+        org_id: str | None = None,
+    ) -> tuple[PricingVersion, PricingOverride | None, TokenPricingRate]:
         ts = _norm(event_timestamp)
         assert ts is not None
 
@@ -610,14 +714,386 @@ class PricingService:
             if versions:
                 self._cache[model] = versions
 
+        matched_pv: PricingVersion | None = None
         for pv in versions:
             start = _norm(pv.effective_from)
             end = _norm(pv.effective_to)
             if start is not None and start <= ts and (end is None or ts < end):
-                return pv, _to_token_rate(pv)
-        raise PricingNotFoundError(
-            f"No active pricing version for model '{model}' at {ts.isoformat()}"
+                matched_pv = pv
+                break
+
+        if matched_pv is None:
+            raise PricingNotFoundError(
+                f"No active pricing version for model '{model}' at {ts.isoformat()}"
+            )
+
+        override: PricingOverride | None = None
+        if org_id is not None:
+            override = await self._resolve_active_override(org_id=org_id, model=model, ts=ts)
+        return matched_pv, override, _to_token_rate(matched_pv, override)
+
+    async def resolve_rate(
+        self,
+        model: str,
+        event_timestamp: datetime,
+        *,
+        org_id: str | None = None,
+    ) -> tuple[PricingVersion, TokenPricingRate]:
+        pv, _, rate = await self.resolve_rate_with_override(model, event_timestamp, org_id=org_id)
+        return pv, rate
+
+    async def publish_pricing_override(
+        self,
+        *,
+        org_id: str,
+        model: str = "*",
+        description: str = "",
+        contract_discount_bps: int = 0,
+        input_usd_per_mtok: str | None = None,
+        output_usd_per_mtok: str | None = None,
+        cache_write_usd_per_mtok: str | None = None,
+        cache_read_usd_per_mtok: str | None = None,
+        reasoning_usd_per_mtok: str | None = None,
+        compute_usd_per_hour: str | None = None,
+        request_base_usd: str | None = None,
+        tool_call_usd: str | None = None,
+        image_usd_per_unit: str | None = None,
+        image_usd_per_megapixel: str | None = None,
+        audio_input_usd_per_minute: str | None = None,
+        audio_output_usd_per_minute: str | None = None,
+        video_usd_per_second: str | None = None,
+        embedding_usd_per_mtok: str | None = None,
+        batch_discount_bps: int | None = None,
+        effective_from: datetime,
+    ) -> PricingOverride:
+        clean_model = model.strip() or "*"
+        if not (0 <= contract_discount_bps <= 10_000):
+            raise InvalidRequestError("contract_discount_bps must be between 0 and 10000.")
+        if batch_discount_bps is not None and not (0 <= batch_discount_bps <= 10_000):
+            raise InvalidRequestError("batch_discount_bps must be between 0 and 10000.")
+
+        def _opt_mtok(v: str | None, label: str) -> int | None:
+            if v is None:
+                return None
+            n = usd_per_mtok_to_nanos_per_token(v)
+            if n < 0:
+                raise InvalidRequestError(f"{label} cannot be negative.")
+            return n
+
+        def _opt_usd(v: str | None, label: str) -> int | None:
+            if v is None:
+                return None
+            n = usd_to_nanos(v)
+            if n < 0:
+                raise InvalidRequestError(f"{label} cannot be negative.")
+            return n
+
+        in_n = _opt_mtok(input_usd_per_mtok, "input_usd_per_mtok")
+        out_n = _opt_mtok(output_usd_per_mtok, "output_usd_per_mtok")
+        cw_n = _opt_mtok(cache_write_usd_per_mtok, "cache_write_usd_per_mtok")
+        cr_n = _opt_mtok(cache_read_usd_per_mtok, "cache_read_usd_per_mtok")
+        reas_n = _opt_mtok(reasoning_usd_per_mtok, "reasoning_usd_per_mtok")
+        emb_n = _opt_mtok(embedding_usd_per_mtok, "embedding_usd_per_mtok")
+        base_n = _opt_usd(request_base_usd, "request_base_usd")
+        tool_n = _opt_usd(tool_call_usd, "tool_call_usd")
+        img_unit_n = _opt_usd(image_usd_per_unit, "image_usd_per_unit")
+
+        comp_n = (
+            usd_per_hour_to_nanos_per_ms(compute_usd_per_hour)
+            if compute_usd_per_hour is not None
+            else None
         )
+        img_kpx_n = (
+            usd_per_megapixel_to_nanos_per_kilopixel(image_usd_per_megapixel)
+            if image_usd_per_megapixel is not None
+            else None
+        )
+        aud_in_n = (
+            usd_per_minute_to_nanos_per_ms(audio_input_usd_per_minute)
+            if audio_input_usd_per_minute is not None
+            else None
+        )
+        aud_out_n = (
+            usd_per_minute_to_nanos_per_ms(audio_output_usd_per_minute)
+            if audio_output_usd_per_minute is not None
+            else None
+        )
+        vid_n = (
+            usd_per_sec_to_nanos_per_ms(video_usd_per_second)
+            if video_usd_per_second is not None
+            else None
+        )
+        for label, opt_val in (
+            ("compute_usd_per_hour", comp_n),
+            ("image_usd_per_megapixel", img_kpx_n),
+            ("audio_input_usd_per_minute", aud_in_n),
+            ("audio_output_usd_per_minute", aud_out_n),
+            ("video_usd_per_second", vid_n),
+        ):
+            if opt_val is not None and opt_val < 0:
+                raise InvalidRequestError(f"{label} cannot be negative.")
+
+        has_any_rate = any(
+            x is not None
+            for x in (
+                in_n,
+                out_n,
+                cw_n,
+                cr_n,
+                reas_n,
+                comp_n,
+                base_n,
+                tool_n,
+                img_unit_n,
+                img_kpx_n,
+                aud_in_n,
+                aud_out_n,
+                vid_n,
+                emb_n,
+                batch_discount_bps,
+            )
+        )
+        if contract_discount_bps == 0 and not has_any_rate:
+            raise InvalidRequestError(
+                "PricingOverride must specify contract_discount_bps > 0 or at least one custom rate."
+            )
+
+        eff = _norm(effective_from)
+        assert eff is not None
+
+        async with self.db.transaction(
+            lock_keys=[org_id, f"pricing_override:{org_id}:{clean_model}"]
+        ) as session:
+            if await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            existing = list(
+                (
+                    await session.execute(
+                        select(PricingOverride)
+                        .where(
+                            PricingOverride.org_id == org_id,
+                            PricingOverride.model == clean_model,
+                        )
+                        .order_by(PricingOverride.effective_from.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if existing:
+                latest = existing[-1]
+                latest_start = _norm(latest.effective_from)
+                latest_end = _norm(latest.effective_to)
+                if latest_start is not None and eff <= latest_start:
+                    raise PricingConflictError(
+                        f"New pricing override effective_from ({eff.isoformat()}) must be strictly "
+                        f"after latest override's effective_from ({latest_start.isoformat()}) "
+                        f"for org '{org_id}' model '{clean_model}'."
+                    )
+                if latest_end is not None and eff < latest_end:
+                    raise PricingConflictError(
+                        f"New pricing override effective_from ({eff.isoformat()}) overlaps closed "
+                        f"interval ending at {latest_end.isoformat()}."
+                    )
+
+            for po in existing:
+                if po.effective_to is None and _norm(po.effective_from) < eff:  # type: ignore[operator]
+                    po.effective_to = eff
+
+            new_po = PricingOverride(
+                id=f"po_{uuid.uuid4().hex[:16]}",
+                org_id=org_id,
+                model=clean_model,
+                description=description.strip()[:256],
+                contract_discount_bps=contract_discount_bps,
+                input_nanos_per_token=in_n,
+                output_nanos_per_token=out_n,
+                cache_write_nanos_per_token=cw_n,
+                cache_read_nanos_per_token=cr_n,
+                reasoning_nanos_per_token=reas_n,
+                compute_nanos_per_ms=comp_n,
+                request_base_nanos=base_n,
+                tool_call_nanos=tool_n,
+                image_nanos_per_unit=img_unit_n,
+                image_nanos_per_kilopixel=img_kpx_n,
+                audio_input_nanos_per_ms=aud_in_n,
+                audio_output_nanos_per_ms=aud_out_n,
+                video_nanos_per_ms=vid_n,
+                embedding_nanos_per_token=emb_n,
+                batch_discount_bps=batch_discount_bps,
+                effective_from=eff,
+                effective_to=None,
+            )
+            session.add(new_po)
+            await session.flush()
+            self.clear_cache(clean_model, org_id=org_id)
+            return new_po
+
+    async def list_pricing_overrides(self, *, org_id: str) -> list[PricingOverride]:
+        async with self.db.session_factory() as session:
+            if await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            rows = (
+                (
+                    await session.execute(
+                        select(PricingOverride)
+                        .where(PricingOverride.org_id == org_id)
+                        .order_by(
+                            PricingOverride.model.asc(),
+                            PricingOverride.effective_from.desc(),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return list(rows)
+
+    async def publish_volume_discount_tiers(
+        self,
+        *,
+        org_id: str | None = None,
+        period_type: str = "MONTHLY",
+        tiers: list[tuple[int, int]],
+        effective_from: datetime,
+    ) -> list[VolumeDiscountTier]:
+        clean_period = period_type.strip().upper()
+        if clean_period not in VALID_VOLUME_TIER_PERIODS:
+            raise InvalidRequestError(
+                f"Unsupported volume tier period_type '{period_type}'; expected {VALID_VOLUME_TIER_PERIODS}."
+            )
+        if not tiers:
+            raise InvalidRequestError("At least one volume discount tier must be provided.")
+
+        ordered = sorted(tiers, key=lambda pair: pair[0])
+        seen_mins: set[int] = set()
+        for min_nanos, disc_bps in ordered:
+            if min_nanos < 0:
+                raise InvalidRequestError("Volume tier min_spend_usd must be >= 0.")
+            if not (0 <= disc_bps <= 10_000):
+                raise InvalidRequestError("Volume tier discount_bps must be between 0 and 10000.")
+            if min_nanos in seen_mins:
+                raise InvalidRequestError(
+                    f"Duplicate volume tier threshold min_spend_nanos={min_nanos}."
+                )
+            seen_mins.add(min_nanos)
+
+        eff = _norm(effective_from)
+        assert eff is not None
+        lock_key = f"vol_tiers:{org_id or 'global'}:{clean_period}"
+        lock_keys = [org_id, lock_key] if org_id is not None else [lock_key]
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
+            if org_id is not None and await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            stmt = select(VolumeDiscountTier).where(
+                VolumeDiscountTier.period_type == clean_period,
+                VolumeDiscountTier.org_id == org_id
+                if org_id is not None
+                else VolumeDiscountTier.org_id.is_(None),
+            )
+            existing = list(
+                (await session.execute(stmt.order_by(VolumeDiscountTier.effective_from.asc())))
+                .scalars()
+                .all()
+            )
+            if existing:
+                latest_start = _norm(existing[-1].effective_from)
+                if latest_start is not None and eff <= latest_start:
+                    raise PricingConflictError(
+                        f"New volume tier schedule effective_from ({eff.isoformat()}) must be "
+                        f"strictly after latest schedule ({latest_start.isoformat()})."
+                    )
+                for row in existing:
+                    if row.effective_to is None and _norm(row.effective_from) < eff:  # type: ignore[operator]
+                        row.effective_to = eff
+
+            created: list[VolumeDiscountTier] = []
+            for min_nanos, disc_bps in ordered:
+                vdt = VolumeDiscountTier(
+                    id=f"vdt_{uuid.uuid4().hex[:16]}",
+                    org_id=org_id,
+                    period_type=clean_period,
+                    min_spend_nanos=min_nanos,
+                    discount_bps=disc_bps,
+                    effective_from=eff,
+                    effective_to=None,
+                )
+                session.add(vdt)
+                created.append(vdt)
+            await session.flush()
+            return created
+
+    async def list_volume_discount_tiers(
+        self,
+        *,
+        org_id: str | None = None,
+    ) -> list[VolumeDiscountTier]:
+        async with self.db.session_factory() as session:
+            if org_id is not None and await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            stmt = select(VolumeDiscountTier).where(
+                VolumeDiscountTier.org_id == org_id
+                if org_id is not None
+                else VolumeDiscountTier.org_id.is_(None)
+            )
+            rows = (
+                (
+                    await session.execute(
+                        stmt.order_by(
+                            VolumeDiscountTier.period_type.asc(),
+                            VolumeDiscountTier.effective_from.desc(),
+                            VolumeDiscountTier.min_spend_nanos.asc(),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return list(rows)
+
+    async def get_active_volume_brackets_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        org_id: str,
+        as_of: datetime,
+    ) -> tuple[str | None, list[GraduatedBracket]]:
+        ts = _norm(as_of)
+        assert ts is not None
+
+        for scope_org in (org_id, None):
+            stmt = (
+                select(VolumeDiscountTier)
+                .where(
+                    VolumeDiscountTier.org_id == scope_org
+                    if scope_org is not None
+                    else VolumeDiscountTier.org_id.is_(None),
+                    VolumeDiscountTier.effective_from <= ts,
+                )
+                .order_by(VolumeDiscountTier.min_spend_nanos.asc())
+            )
+            rows = [
+                r
+                for r in (await session.execute(stmt)).scalars().all()
+                if r.effective_to is None or (_norm(r.effective_to) or ts) > ts
+            ]
+            if not rows:
+                continue
+            # Prefer DAILY schedule if configured for this scope, otherwise MONTHLY
+            daily = [r for r in rows if r.period_type == "DAILY"]
+            chosen = daily if daily else [r for r in rows if r.period_type == "MONTHLY"]
+            if chosen:
+                return chosen[0].period_type, [
+                    GraduatedBracket(
+                        min_spend_nanos=r.min_spend_nanos,
+                        discount_bps=r.discount_bps,
+                    )
+                    for r in chosen
+                ]
+        return None, []
 
     async def estimate_cost(
         self,
@@ -639,13 +1115,14 @@ class PricingService:
         embedding_tokens: int = 0,
         is_batch: bool = False,
         as_of: datetime | None = None,
+        org_id: str | None = None,
     ) -> tuple[PricingVersion, UsageCostBreakdown]:
-        """Compute an exact pre-flight cost estimate for any LLM, multimodal, or OSS GPU model."""
+        """Compute an exact pre-flight cost estimate (honoring org PricingOverride if `org_id` set)."""
         ts = _norm(as_of) or datetime.now(UTC)
         resolved_kpx = image_kilopixels + (
             megapixels_to_kilopixels(image_megapixels) if image_megapixels is not None else 0
         )
-        pv, rate = await self.resolve_rate(model, ts)
+        pv, rate = await self.resolve_rate(model, ts, org_id=org_id)
         try:
             breakdown = compute_usage_cost(
                 rate,

@@ -31,7 +31,9 @@ export {
   TokenLedgerClient,
   type CreateBudgetPolicyParams,
   type CreateOrgParams,
+  type CreatePricingOverrideParams,
   type CreateProjectParams,
+  type CreateVolumeTiersParams,
   type CreateWebhookEndpointParams,
   type EstimateCostParams,
   type GrantCreditsParams,
@@ -40,6 +42,7 @@ export {
   type IngestUsageResponse,
   type PlaceHoldParams,
   type TokenLedgerClientOptions,
+  type VolumeTierSpec,
 } from "./client.js";
 
 export {

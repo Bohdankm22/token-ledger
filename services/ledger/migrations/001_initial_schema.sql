@@ -143,6 +143,47 @@ CREATE TABLE IF NOT EXISTS pricing_versions (
 CREATE INDEX IF NOT EXISTS idx_pricing_versions_lookup ON pricing_versions(model, effective_from, effective_to);
 CREATE INDEX IF NOT EXISTS idx_pricing_versions_provider ON pricing_versions(provider);
 
+CREATE TABLE IF NOT EXISTS pricing_overrides (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    model TEXT NOT NULL DEFAULT '*',
+    description TEXT NOT NULL DEFAULT '',
+    contract_discount_bps INTEGER NOT NULL DEFAULT 0 CHECK (contract_discount_bps BETWEEN 0 AND 10000),
+    input_nanos_per_token BIGINT CHECK (input_nanos_per_token IS NULL OR input_nanos_per_token >= 0),
+    output_nanos_per_token BIGINT CHECK (output_nanos_per_token IS NULL OR output_nanos_per_token >= 0),
+    cache_write_nanos_per_token BIGINT CHECK (cache_write_nanos_per_token IS NULL OR cache_write_nanos_per_token >= 0),
+    cache_read_nanos_per_token BIGINT CHECK (cache_read_nanos_per_token IS NULL OR cache_read_nanos_per_token >= 0),
+    reasoning_nanos_per_token BIGINT CHECK (reasoning_nanos_per_token IS NULL OR reasoning_nanos_per_token >= 0),
+    compute_nanos_per_ms BIGINT CHECK (compute_nanos_per_ms IS NULL OR compute_nanos_per_ms >= 0),
+    request_base_nanos BIGINT CHECK (request_base_nanos IS NULL OR request_base_nanos >= 0),
+    tool_call_nanos BIGINT CHECK (tool_call_nanos IS NULL OR tool_call_nanos >= 0),
+    image_nanos_per_unit BIGINT CHECK (image_nanos_per_unit IS NULL OR image_nanos_per_unit >= 0),
+    image_nanos_per_kilopixel BIGINT CHECK (image_nanos_per_kilopixel IS NULL OR image_nanos_per_kilopixel >= 0),
+    audio_input_nanos_per_ms BIGINT CHECK (audio_input_nanos_per_ms IS NULL OR audio_input_nanos_per_ms >= 0),
+    audio_output_nanos_per_ms BIGINT CHECK (audio_output_nanos_per_ms IS NULL OR audio_output_nanos_per_ms >= 0),
+    video_nanos_per_ms BIGINT CHECK (video_nanos_per_ms IS NULL OR video_nanos_per_ms >= 0),
+    embedding_nanos_per_token BIGINT CHECK (embedding_nanos_per_token IS NULL OR embedding_nanos_per_token >= 0),
+    batch_discount_bps INTEGER CHECK (batch_discount_bps IS NULL OR batch_discount_bps BETWEEN 0 AND 10000),
+    effective_from TIMESTAMPTZ NOT NULL,
+    effective_to TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pricing_overrides_lookup ON pricing_overrides(org_id, model, effective_from, effective_to);
+
+CREATE TABLE IF NOT EXISTS volume_discount_tiers (
+    id TEXT PRIMARY KEY,
+    org_id TEXT REFERENCES organizations(id),
+    period_type TEXT NOT NULL DEFAULT 'MONTHLY' CHECK (period_type IN ('DAILY', 'MONTHLY')),
+    min_spend_nanos BIGINT NOT NULL CHECK (min_spend_nanos >= 0),
+    discount_bps INTEGER NOT NULL CHECK (discount_bps BETWEEN 0 AND 10000),
+    effective_from TIMESTAMPTZ NOT NULL,
+    effective_to TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_volume_tiers_lookup ON volume_discount_tiers(org_id, period_type, min_spend_nanos);
+
 CREATE TABLE IF NOT EXISTS usage_events (
     id TEXT PRIMARY KEY,
     idempotency_key TEXT NOT NULL UNIQUE,
@@ -157,6 +198,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
     provider TEXT NOT NULL DEFAULT 'custom',
     deployment TEXT NOT NULL DEFAULT 'cloud-api',
     pricing_version_id TEXT NOT NULL REFERENCES pricing_versions(id),
+    pricing_override_id TEXT REFERENCES pricing_overrides(id),
+    applied_discount_bps INTEGER NOT NULL DEFAULT 0 CHECK (applied_discount_bps BETWEEN 0 AND 10000),
+    volume_discount_nanos BIGINT NOT NULL DEFAULT 0 CHECK (volume_discount_nanos >= 0),
     input_tokens BIGINT NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
     output_tokens BIGINT NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
     reasoning_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
