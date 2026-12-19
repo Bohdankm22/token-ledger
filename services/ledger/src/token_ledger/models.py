@@ -313,6 +313,11 @@ class UsageEvent(Base):
     pricing_version_id: Mapped[str] = mapped_column(
         ForeignKey("pricing_versions.id"), nullable=False
     )
+    pricing_override_id: Mapped[str | None] = mapped_column(
+        ForeignKey("pricing_overrides.id"), nullable=True
+    )
+    applied_discount_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    volume_discount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     reasoning_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -351,6 +356,8 @@ class UsageEvent(Base):
         CheckConstraint("audio_output_ms >= 0", name="ck_usage_aud_out_nonneg"),
         CheckConstraint("video_ms >= 0", name="ck_usage_video_nonneg"),
         CheckConstraint("embedding_tokens >= 0", name="ck_usage_emb_nonneg"),
+        CheckConstraint("applied_discount_bps BETWEEN 0 AND 10000", name="ck_usage_disc_bps"),
+        CheckConstraint("volume_discount_nanos >= 0", name="ck_usage_vol_disc_nonneg"),
         CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
         Index("idx_usage_org_time", "org_id", "event_timestamp"),
         Index("idx_usage_provider_model", "provider", "model", "deployment"),
@@ -516,4 +523,96 @@ class WebhookDelivery(Base):
         CheckConstraint("max_attempts >= 1", name="ck_wh_max_attempts_pos"),
         UniqueConstraint("endpoint_id", "dedupe_key", name="uq_webhook_delivery_endpoint_dedupe"),
         Index("idx_webhook_deliveries_due", "status", "next_attempt_at"),
+    )
+
+
+class PricingOverride(Base):
+    __tablename__ = "pricing_overrides"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="*")
+    description: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    contract_discount_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    input_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    output_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_write_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_read_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reasoning_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    compute_nanos_per_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    request_base_nanos: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tool_call_nanos: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    image_nanos_per_unit: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    image_nanos_per_kilopixel: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    audio_input_nanos_per_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    audio_output_nanos_per_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    video_nanos_per_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    embedding_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    batch_discount_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "contract_discount_bps BETWEEN 0 AND 10000",
+            name="ck_po_contract_disc_bps",
+        ),
+        CheckConstraint(
+            "batch_discount_bps IS NULL OR batch_discount_bps BETWEEN 0 AND 10000",
+            name="ck_po_batch_bps",
+        ),
+        CheckConstraint(
+            "input_nanos_per_token IS NULL OR input_nanos_per_token >= 0",
+            name="ck_po_input_nonneg",
+        ),
+        CheckConstraint(
+            "output_nanos_per_token IS NULL OR output_nanos_per_token >= 0",
+            name="ck_po_output_nonneg",
+        ),
+        CheckConstraint(
+            "compute_nanos_per_ms IS NULL OR compute_nanos_per_ms >= 0",
+            name="ck_po_compute_nonneg",
+        ),
+        Index(
+            "idx_pricing_overrides_lookup",
+            "org_id",
+            "model",
+            "effective_from",
+            "effective_to",
+        ),
+    )
+
+
+class VolumeDiscountTier(Base):
+    __tablename__ = "volume_discount_tiers"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    org_id: Mapped[str | None] = mapped_column(
+        ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    period_type: Mapped[str] = mapped_column(String(32), nullable=False, default="MONTHLY")
+    min_spend_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    discount_bps: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "period_type IN ('DAILY', 'MONTHLY')",
+            name="ck_vdt_period_type",
+        ),
+        CheckConstraint("min_spend_nanos >= 0", name="ck_vdt_min_spend_nonneg"),
+        CheckConstraint("discount_bps BETWEEN 0 AND 10000", name="ck_vdt_discount_bps"),
+        Index(
+            "idx_volume_tiers_lookup",
+            "org_id",
+            "period_type",
+            "min_spend_nanos",
+        ),
     )

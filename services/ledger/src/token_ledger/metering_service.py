@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -29,7 +29,7 @@ from token_ledger.attribution_service import (
     canonicalize_metadata,
     lock_and_check_attribution_in_tx,
 )
-from token_ledger.budget_service import check_budget_policies_in_tx
+from token_ledger.budget_service import check_budget_policies_in_tx, compute_period_window
 from token_ledger.credits_service import CreditsService
 from token_ledger.db import Database
 from token_ledger.errors import (
@@ -51,7 +51,9 @@ from token_ledger.ledger_service import (
 )
 from token_ledger.models import Organization, UsageEvent
 from token_ledger.money import (
+    BPS_DENOMINATOR,
     UsageCostBreakdown,
+    apply_graduated_volume_discount,
     compute_usage_cost,
     megapixels_to_kilopixels,
     nanos_to_usd_str,
@@ -231,11 +233,13 @@ class MeteringService:
             metadata_json=meta_json,
         )
 
-        # Resolve effective-dated rate before entering write lock
-        pv, rate = await self.pricing.resolve_rate(model, eff_ts)
+        # Resolve effective-dated rate + tenant enterprise PricingOverride before entering write lock
+        pv, override, rate = await self.pricing.resolve_rate_with_override(
+            model, eff_ts, org_id=org_id
+        )
         resolved_provider = provider or pv.provider
         try:
-            breakdown = compute_usage_cost(
+            pre_tier_breakdown = compute_usage_cost(
                 rate,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
@@ -254,6 +258,7 @@ class MeteringService:
             )
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc
+        breakdown = pre_tier_breakdown
 
         lock_keys = [
             org_id,
@@ -291,13 +296,76 @@ class MeteringService:
                         raise IdempotencyConflictError(
                             f"Idempotency key '{idempotency_key}' already used with a different payload."
                         )
+                    replay_bd = replace(
+                        pre_tier_breakdown,
+                        total_nanos=existing.computed_cost_nanos,
+                        volume_discount_nanos=existing.volume_discount_nanos,
+                        applied_discount_bps=existing.applied_discount_bps,
+                    )
                     return MeteringResult(
-                        event=existing, idempotent_replay=True, breakdown=breakdown
+                        event=existing, idempotent_replay=True, breakdown=replay_bd
                     )
 
                 org = await session.get(Organization, org_id)
                 if org is None:
                     raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+                vol_period, brackets = await self.pricing.get_active_volume_brackets_in_tx(
+                    session, org_id=org_id, as_of=eff_ts
+                )
+                vol_disc_nanos = 0
+                if brackets and pre_tier_breakdown.total_nanos > 0 and vol_period is not None:
+                    win = compute_period_window(vol_period, "CALENDAR_UTC", as_of=eff_ts)
+                    prior_gross = int(
+                        (
+                            await session.execute(
+                                select(
+                                    func.coalesce(
+                                        func.sum(
+                                            UsageEvent.computed_cost_nanos
+                                            + UsageEvent.volume_discount_nanos
+                                        ),
+                                        0,
+                                    )
+                                ).where(
+                                    UsageEvent.org_id == org_id,
+                                    UsageEvent.event_timestamp >= win.window_start,
+                                    UsageEvent.event_timestamp < win.window_end,
+                                    UsageEvent.event_timestamp <= eff_ts,
+                                )
+                            )
+                        ).scalar_one()
+                        or 0
+                    )
+                    final_total, vol_disc_nanos, vol_eff_bps = apply_graduated_volume_discount(
+                        pre_tier_breakdown.total_nanos,
+                        prior_window_gross_nanos=prior_gross,
+                        brackets=brackets,
+                    )
+                    if vol_disc_nanos == 0:
+                        combined_bps = rate.contract_discount_bps
+                    elif rate.contract_discount_bps == 0:
+                        combined_bps = vol_eff_bps
+                    else:
+                        pre_contract_gross = (
+                            pre_tier_breakdown.total_nanos
+                            + pre_tier_breakdown.contract_discount_nanos
+                        )
+                        total_disc = pre_tier_breakdown.contract_discount_nanos + vol_disc_nanos
+                        combined_bps = (
+                            min(
+                                BPS_DENOMINATOR,
+                                (total_disc * BPS_DENOMINATOR) // pre_contract_gross,
+                            )
+                            if pre_contract_gross > 0
+                            else 0
+                        )
+                    breakdown = replace(
+                        pre_tier_breakdown,
+                        total_nanos=final_total,
+                        volume_discount_nanos=vol_disc_nanos,
+                        applied_discount_bps=combined_bps,
+                    )
 
                 journal_id: str | None = None
                 if hold_id is not None:
@@ -421,6 +489,7 @@ class MeteringService:
                     provider=resolved_provider,
                     deployment=deployment,
                     pricing_version_id=pv.id,
+                    pricing_override_id=override.id if override is not None else None,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     reasoning_tokens=reasoning_tokens,
@@ -435,6 +504,8 @@ class MeteringService:
                     video_ms=video_ms,
                     embedding_tokens=embedding_tokens,
                     is_batch=is_batch,
+                    applied_discount_bps=breakdown.applied_discount_bps,
+                    volume_discount_nanos=vol_disc_nanos,
                     computed_cost_nanos=breakdown.total_nanos,
                     hold_id=hold_id,
                     journal_entry_id=journal_id,
@@ -524,6 +595,7 @@ class MeteringService:
             func.coalesce(func.sum(UsageEvent.audio_output_ms), 0),
             func.coalesce(func.sum(UsageEvent.video_ms), 0),
             func.coalesce(func.sum(UsageEvent.embedding_tokens), 0),
+            func.coalesce(func.sum(UsageEvent.volume_discount_nanos), 0),
         )
 
         stmt = (
@@ -558,6 +630,7 @@ class MeteringService:
         tot_aud_out_ms = 0
         tot_vid_ms = 0
         tot_emb_tok = 0
+        tot_vol_disc = 0
         tot_cost = 0
 
         for row in rows:
@@ -577,6 +650,7 @@ class MeteringService:
             aud_out_ms = int(row[offset + 12] or 0)
             vid_ms = int(row[offset + 13] or 0)
             emb_tok = int(row[offset + 14] or 0)
+            vol_disc = int(row[offset + 15] or 0)
 
             tot_events += ev_count
             tot_in += in_tok
@@ -591,6 +665,7 @@ class MeteringService:
             tot_aud_out_ms += aud_out_ms
             tot_vid_ms += vid_ms
             tot_emb_tok += emb_tok
+            tot_vol_disc += vol_disc
             tot_cost += cost_nanos
 
             if group_by == "model":
@@ -624,6 +699,8 @@ class MeteringService:
                     "audio_output_ms": aud_out_ms,
                     "video_ms": vid_ms,
                     "embedding_tokens": emb_tok,
+                    "volume_discount_nanos": vol_disc,
+                    "volume_discount_usd": nanos_to_usd_str(vol_disc),
                     "total_cost_nanos": cost_nanos,
                     "total_cost_nanos_str": str(cost_nanos),
                     "total_cost_usd": nanos_to_usd_str(cost_nanos),
@@ -648,6 +725,8 @@ class MeteringService:
                 "audio_output_ms": tot_aud_out_ms,
                 "video_ms": tot_vid_ms,
                 "embedding_tokens": tot_emb_tok,
+                "volume_discount_nanos": tot_vol_disc,
+                "volume_discount_usd": nanos_to_usd_str(tot_vol_disc),
                 "total_cost_nanos": tot_cost,
                 "total_cost_nanos_str": str(tot_cost),
                 "total_cost_usd": nanos_to_usd_str(tot_cost),

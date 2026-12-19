@@ -164,6 +164,73 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "POST" && url.pathname === "/v1/orgs/org_ent_ts/pricing-overrides") {
+      return new Response(
+        JSON.stringify({
+          id: "po_ts_mock_1",
+          org_id: "org_ent_ts",
+          model: body?.["model"] ?? "*",
+          contract_discount_bps: body?.["contract_discount_bps"] ?? 0,
+          effective_from: body?.["effective_from"],
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/orgs/org_ent_ts/pricing-overrides") {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          pricing_overrides: [{ id: "po_ts_mock_1", model: "gpt-4.1" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "POST" &&
+      (url.pathname === "/v1/orgs/org_ent_ts/volume-tiers" ||
+        url.pathname === "/v1/pricing/volume-tiers")
+    ) {
+      return new Response(
+        JSON.stringify({
+          org_id: url.pathname.includes("org_ent_ts") ? "org_ent_ts" : null,
+          period_type: body?.["period_type"] ?? "MONTHLY",
+          volume_tiers: body?.["tiers"] ?? [],
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "GET" &&
+      (url.pathname === "/v1/orgs/org_ent_ts/volume-tiers" ||
+        url.pathname === "/v1/pricing/volume-tiers")
+    ) {
+      return new Response(
+        JSON.stringify({
+          org_id: url.pathname.includes("org_ent_ts") ? "org_ent_ts" : null,
+          volume_tiers: [{ id: "vdt_ts_1", min_spend_usd: "0.000000", discount_bps: 0 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/pricing/estimate") {
+      return new Response(
+        JSON.stringify({
+          model: body?.["model"],
+          org_id: body?.["org_id"] ?? null,
+          pricing_version_id: "pv_mock_1",
+          pricing_override_id: body?.["org_id"] ? "po_ts_mock_1" : null,
+          estimated_cost_nanos: 300_000_000,
+          estimated_cost_nanos_str: "300000000",
+          estimated_cost_usd: "0.300000",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -560,6 +627,48 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
           c.body?.["reason"] === "upstream_inference_error",
       ),
     ).toBe(true);
+  });
+
+  it("manages enterprise custom rate cards, graduated volume discount tiers, and tenant-scoped cost estimates", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const override = await ledger.createPricingOverride({
+      orgId: "org_ent_ts",
+      model: "gpt-4.1",
+      description: "Enterprise GPT-4.1 rate card",
+      inputUsdPerMtok: "1.00",
+      outputUsdPerMtok: "4.00",
+      contractDiscountBps: 1000,
+      effectiveFrom: "2026-01-01T00:00:00Z",
+    });
+    expect(override["id"]).toBe("po_ts_mock_1");
+
+    const listedOv = await ledger.listPricingOverrides("org_ent_ts");
+    expect((listedOv["pricing_overrides"] as unknown[]).length).toBe(1);
+
+    const tiers = await ledger.createVolumeTiers({
+      orgId: "org_ent_ts",
+      periodType: "MONTHLY",
+      tiers: [
+        { min_spend_usd: "0.00", discount_bps: 0 },
+        { min_spend_usd: "100.00", discount_bps: 2000 },
+      ],
+      effectiveFrom: "2026-01-01T00:00:00Z",
+    });
+    expect((tiers["volume_tiers"] as unknown[]).length).toBe(2);
+
+    const globalTiers = await ledger.listVolumeTiers();
+    expect(globalTiers["org_id"]).toBeNull();
+
+    const est = await ledger.estimateCost({
+      model: "gpt-4.1",
+      orgId: "org_ent_ts",
+      inputTokens: 100_000,
+      outputTokens: 50_000,
+    });
+    expect(est.estimated_cost_nanos_bigint).toBe(300_000_000n);
+    expect(est["pricing_override_id"]).toBe("po_ts_mock_1");
   });
 });
 

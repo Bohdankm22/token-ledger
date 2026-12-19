@@ -167,6 +167,10 @@ export interface IngestUsageResponse {
   provider: string;
   deployment: string;
   pricing_version_id: string;
+  pricing_override_id?: string | null;
+  applied_discount_bps?: number;
+  volume_discount_nanos?: number;
+  volume_discount_usd?: string;
   computed_cost_nanos: number;
   computed_cost_nanos_str: string;
   computed_cost_nanos_bigint: bigint;
@@ -177,6 +181,7 @@ export interface IngestUsageResponse {
 
 export interface EstimateCostParams {
   model: string;
+  orgId?: string;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -193,6 +198,41 @@ export interface EstimateCostParams {
   embeddingTokens?: number;
   isBatch?: boolean;
   asOf?: string;
+}
+
+export interface CreatePricingOverrideParams {
+  orgId: string;
+  effectiveFrom: string;
+  model?: string;
+  description?: string;
+  contractDiscountBps?: number;
+  inputUsdPerMtok?: string;
+  outputUsdPerMtok?: string;
+  cacheWriteUsdPerMtok?: string;
+  cacheReadUsdPerMtok?: string;
+  reasoningUsdPerMtok?: string;
+  computeUsdPerHour?: string;
+  requestBaseUsd?: string;
+  toolCallUsd?: string;
+  imageUsdPerUnit?: string;
+  imageUsdPerMegapixel?: string;
+  audioInputUsdPerMinute?: string;
+  audioOutputUsdPerMinute?: string;
+  videoUsdPerSecond?: string;
+  embeddingUsdPerMtok?: string;
+  batchDiscountBps?: number;
+}
+
+export interface VolumeTierSpec {
+  min_spend_usd: string;
+  discount_bps: number;
+}
+
+export interface CreateVolumeTiersParams {
+  tiers: VolumeTierSpec[];
+  effectiveFrom: string;
+  periodType?: "DAILY" | "MONTHLY";
+  orgId?: string;
 }
 
 export class TokenLedgerClient {
@@ -474,6 +514,7 @@ export class TokenLedgerClient {
     const raw = await this.request<Record<string, unknown>>("POST", "/v1/pricing/estimate", {
       body: {
         model: params.model,
+        org_id: params.orgId,
         input_tokens: params.inputTokens ?? 0,
         output_tokens: params.outputTokens ?? 0,
         reasoning_tokens: params.reasoningTokens ?? 0,
@@ -499,6 +540,71 @@ export class TokenLedgerClient {
           (raw["estimated_cost_nanos"] as number),
       ),
     };
+  }
+
+  public async createPricingOverride(
+    params: CreatePricingOverrideParams,
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      model: params.model ?? "*",
+      description: params.description ?? "",
+      contract_discount_bps: params.contractDiscountBps ?? 0,
+      effective_from: params.effectiveFrom,
+    };
+    if (params.inputUsdPerMtok !== undefined) body["input_usd_per_mtok"] = params.inputUsdPerMtok;
+    if (params.outputUsdPerMtok !== undefined)
+      body["output_usd_per_mtok"] = params.outputUsdPerMtok;
+    if (params.cacheWriteUsdPerMtok !== undefined)
+      body["cache_write_usd_per_mtok"] = params.cacheWriteUsdPerMtok;
+    if (params.cacheReadUsdPerMtok !== undefined)
+      body["cache_read_usd_per_mtok"] = params.cacheReadUsdPerMtok;
+    if (params.reasoningUsdPerMtok !== undefined)
+      body["reasoning_usd_per_mtok"] = params.reasoningUsdPerMtok;
+    if (params.computeUsdPerHour !== undefined)
+      body["compute_usd_per_hour"] = params.computeUsdPerHour;
+    if (params.requestBaseUsd !== undefined) body["request_base_usd"] = params.requestBaseUsd;
+    if (params.toolCallUsd !== undefined) body["tool_call_usd"] = params.toolCallUsd;
+    if (params.imageUsdPerUnit !== undefined) body["image_usd_per_unit"] = params.imageUsdPerUnit;
+    if (params.imageUsdPerMegapixel !== undefined)
+      body["image_usd_per_megapixel"] = params.imageUsdPerMegapixel;
+    if (params.audioInputUsdPerMinute !== undefined)
+      body["audio_input_usd_per_minute"] = params.audioInputUsdPerMinute;
+    if (params.audioOutputUsdPerMinute !== undefined)
+      body["audio_output_usd_per_minute"] = params.audioOutputUsdPerMinute;
+    if (params.videoUsdPerSecond !== undefined)
+      body["video_usd_per_second"] = params.videoUsdPerSecond;
+    if (params.embeddingUsdPerMtok !== undefined)
+      body["embedding_usd_per_mtok"] = params.embeddingUsdPerMtok;
+    if (params.batchDiscountBps !== undefined) body["batch_discount_bps"] = params.batchDiscountBps;
+    return this.request("POST", `/v1/orgs/${encodeURIComponent(params.orgId)}/pricing-overrides`, {
+      body,
+    });
+  }
+
+  public async listPricingOverrides(orgId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/v1/orgs/${encodeURIComponent(orgId)}/pricing-overrides`);
+  }
+
+  public async createVolumeTiers(
+    params: CreateVolumeTiersParams,
+  ): Promise<Record<string, unknown>> {
+    const path = params.orgId
+      ? `/v1/orgs/${encodeURIComponent(params.orgId)}/volume-tiers`
+      : "/v1/pricing/volume-tiers";
+    return this.request("POST", path, {
+      body: {
+        period_type: params.periodType ?? "MONTHLY",
+        tiers: params.tiers,
+        effective_from: params.effectiveFrom,
+      },
+    });
+  }
+
+  public async listVolumeTiers(orgId?: string): Promise<Record<string, unknown>> {
+    const path = orgId
+      ? `/v1/orgs/${encodeURIComponent(orgId)}/volume-tiers`
+      : "/v1/pricing/volume-tiers";
+    return this.request("GET", path);
   }
 
   public async ingestUsage(payload: IngestUsagePayload): Promise<IngestUsageResponse> {

@@ -144,6 +144,8 @@ class TokenPricingRate:
     batch_discount_bps: int = 5000
     long_context_threshold: int = 200_000
     long_context_multiplier_bps: int = 20_000
+    contract_discount_bps: int = 0
+    pricing_override_id: str | None = None
     provider: str = "custom"
     billing_mode: str = "PER_TOKEN"
 
@@ -166,6 +168,76 @@ class UsageCostBreakdown:
     audio_output_nanos: int = 0
     video_nanos: int = 0
     embedding_nanos: int = 0
+    contract_discount_nanos: int = 0
+    volume_discount_nanos: int = 0
+    applied_discount_bps: int = 0
+    pricing_override_id: str | None = None
+
+
+@dataclass(frozen=True)
+class GraduatedBracket:
+    min_spend_nanos: int
+    discount_bps: int
+
+
+def _cumulative_graduated_net_nanos(
+    cumulative_gross_nanos: int,
+    ordered_brackets: list[GraduatedBracket],
+) -> int:
+    if cumulative_gross_nanos <= 0:
+        return 0
+    if not ordered_brackets:
+        return cumulative_gross_nanos
+
+    net_total = 0
+    first_min = ordered_brackets[0].min_spend_nanos
+    if first_min > 0:
+        net_total += min(cumulative_gross_nanos, first_min)
+
+    for idx, bracket in enumerate(ordered_brackets):
+        if cumulative_gross_nanos <= bracket.min_spend_nanos:
+            break
+        upper = (
+            ordered_brackets[idx + 1].min_spend_nanos
+            if idx + 1 < len(ordered_brackets)
+            else cumulative_gross_nanos
+        )
+        slice_gross = min(cumulative_gross_nanos, upper) - bracket.min_spend_nanos
+        if slice_gross > 0:
+            keep_bps = BPS_DENOMINATOR - bracket.discount_bps
+            net_total += apply_bps(slice_gross, keep_bps)
+    return net_total
+
+
+def apply_graduated_volume_discount(
+    gross_cost_nanos: int,
+    *,
+    prior_window_gross_nanos: int,
+    brackets: list[GraduatedBracket] | tuple[GraduatedBracket, ...],
+) -> tuple[int, int, int]:
+    """Apply progressive marginal volume brackets via telescoping cumulative function `F(b) - F(a)`.
+
+    Returns `(net_cost_nanos, volume_discount_nanos, effective_discount_bps)` and guarantees zero
+    cliff anomalies and exact 1-nanodollar path-independence across split vs. combined requests.
+    """
+    if gross_cost_nanos < 0 or prior_window_gross_nanos < 0:
+        raise ValueError("gross_cost_nanos and prior_window_gross_nanos must be non-negative")
+    if gross_cost_nanos == 0 or not brackets:
+        return gross_cost_nanos, 0, 0
+
+    ordered = sorted(brackets, key=lambda b: b.min_spend_nanos)
+    for b in ordered:
+        if b.min_spend_nanos < 0 or not (0 <= b.discount_bps <= BPS_DENOMINATOR):
+            raise ValueError(f"Invalid graduated bracket: {b}")
+
+    net_before = _cumulative_graduated_net_nanos(prior_window_gross_nanos, ordered)
+    net_after = _cumulative_graduated_net_nanos(
+        prior_window_gross_nanos + gross_cost_nanos, ordered
+    )
+    net_cost = max(0, min(gross_cost_nanos, net_after - net_before))
+    vol_discount = gross_cost_nanos - net_cost
+    eff_bps = (vol_discount * BPS_DENOMINATOR) // gross_cost_nanos if gross_cost_nanos > 0 else 0
+    return net_cost, vol_discount, eff_bps
 
 
 def compute_usage_cost(
@@ -258,7 +330,7 @@ def compute_usage_cost(
         vid_cost = apply_bps(vid_cost, keep_bps)
         emb_cost = apply_bps(emb_cost, keep_bps)
 
-    total = (
+    subtotal = (
         in_cost
         + out_cost
         + reas_cost
@@ -273,6 +345,15 @@ def compute_usage_cost(
         + vid_cost
         + emb_cost
     )
+    if rate.contract_discount_bps < 0 or rate.contract_discount_bps > BPS_DENOMINATOR:
+        raise ValueError(f"contract_discount_bps out of range: {rate.contract_discount_bps}")
+    if rate.contract_discount_bps > 0 and subtotal > 0:
+        total = apply_bps(subtotal, BPS_DENOMINATOR - rate.contract_discount_bps)
+        contract_disc = max(0, subtotal - total)
+    else:
+        total = subtotal
+        contract_disc = 0
+
     return UsageCostBreakdown(
         input_nanos=in_cost,
         output_nanos=out_cost,
@@ -287,6 +368,9 @@ def compute_usage_cost(
         audio_output_nanos=aud_out_cost,
         video_nanos=vid_cost,
         embedding_nanos=emb_cost,
+        contract_discount_nanos=contract_disc,
+        applied_discount_bps=rate.contract_discount_bps,
+        pricing_override_id=rate.pricing_override_id,
         long_context_applied=long_context,
         batch_discount_applied=is_batch,
         total_nanos=total,

@@ -73,7 +73,7 @@ flowchart LR
   - **Scope:** `money.py`, `models.py`, `pricing_service.py`, `metering_service.py`, `sdk/python`.
   - **Deliverables:** Extend nanodollar pricing and usage ingestion to first-class multimodal units (`image_count` / `image_megapixels`, `audio_input_ms`, `audio_output_ms`, `video_ms`, `embedding_tokens`) with built-in catalog entries for Whisper/Realtime voice, Flux / GPT-Image generation, and `text-embedding-3-large` / `bge-m3`.
 
-- [ ] **Day 9 — Enterprise Custom Rate Cards & Volume Discount Tiers**
+- [x] **Day 9 — Enterprise Custom Rate Cards & Volume Discount Tiers** ([#45](https://github.com/Bohdankm22/token-ledger/issues/45))
   - **Scope:** `models.py`, `pricing_service.py`, `metering_service.py`, `api.py`.
   - **Deliverables:** Support effective-dated per-organization `PricingOverride` contracts (negotiated enterprise token/GPU rates or custom discounts) and graduated volume tiers while maintaining deterministic historical pricing for late-arriving events.
 
