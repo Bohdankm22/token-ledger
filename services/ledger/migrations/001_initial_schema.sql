@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS credit_holds (
     model TEXT NOT NULL,
     provider TEXT NOT NULL DEFAULT 'custom',
     deployment TEXT,
+    is_byok BOOLEAN NOT NULL DEFAULT FALSE,
     estimated_tokens BIGINT NOT NULL DEFAULT 0 CHECK (estimated_tokens >= 0),
     held_nanos BIGINT NOT NULL CHECK (held_nanos > 0),
     held_prepaid_nanos BIGINT NOT NULL DEFAULT 0 CHECK (held_prepaid_nanos >= 0),
@@ -135,6 +136,10 @@ CREATE TABLE IF NOT EXISTS pricing_versions (
     batch_discount_bps INTEGER NOT NULL DEFAULT 5000 CHECK (batch_discount_bps BETWEEN 0 AND 10000),
     long_context_threshold INTEGER NOT NULL DEFAULT 200000,
     long_context_multiplier_bps INTEGER NOT NULL DEFAULT 20000,
+    markup_bps INTEGER NOT NULL DEFAULT 0 CHECK (markup_bps >= 0),
+    cogs_ratio_bps INTEGER NOT NULL DEFAULT 10000 CHECK (cogs_ratio_bps >= 0),
+    byok_fee_bps INTEGER NOT NULL DEFAULT 500 CHECK (byok_fee_bps BETWEEN 0 AND 10000),
+    byok_flat_fee_nanos BIGINT NOT NULL DEFAULT 0 CHECK (byok_flat_fee_nanos >= 0),
     effective_from TIMESTAMPTZ NOT NULL,
     effective_to TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -164,6 +169,9 @@ CREATE TABLE IF NOT EXISTS pricing_overrides (
     video_nanos_per_ms BIGINT CHECK (video_nanos_per_ms IS NULL OR video_nanos_per_ms >= 0),
     embedding_nanos_per_token BIGINT CHECK (embedding_nanos_per_token IS NULL OR embedding_nanos_per_token >= 0),
     batch_discount_bps INTEGER CHECK (batch_discount_bps IS NULL OR batch_discount_bps BETWEEN 0 AND 10000),
+    markup_bps INTEGER CHECK (markup_bps IS NULL OR markup_bps >= 0),
+    byok_fee_bps INTEGER CHECK (byok_fee_bps IS NULL OR byok_fee_bps BETWEEN 0 AND 10000),
+    byok_flat_fee_nanos BIGINT CHECK (byok_flat_fee_nanos IS NULL OR byok_flat_fee_nanos >= 0),
     effective_from TIMESTAMPTZ NOT NULL,
     effective_to TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -215,11 +223,15 @@ CREATE TABLE IF NOT EXISTS usage_events (
     video_ms BIGINT NOT NULL DEFAULT 0 CHECK (video_ms >= 0),
     embedding_tokens BIGINT NOT NULL DEFAULT 0 CHECK (embedding_tokens >= 0),
     is_batch BOOLEAN NOT NULL DEFAULT FALSE,
+    is_byok BOOLEAN NOT NULL DEFAULT FALSE,
     computed_cost_nanos BIGINT NOT NULL CHECK (computed_cost_nanos >= 0),
+    upstream_cogs_nanos BIGINT NOT NULL DEFAULT 0 CHECK (upstream_cogs_nanos >= 0),
+    gross_margin_nanos BIGINT NOT NULL DEFAULT 0,
     hold_id TEXT REFERENCES credit_holds(id),
     journal_entry_id TEXT REFERENCES journal_entries(id),
     event_timestamp TIMESTAMPTZ NOT NULL,
-    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT ck_usage_gross_margin_identity CHECK (gross_margin_nanos = computed_cost_nanos - upstream_cogs_nanos)
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_events_org_time ON usage_events(org_id, event_timestamp);
@@ -249,6 +261,7 @@ CREATE TABLE IF NOT EXISTS reconciliation_runs (
     stripe_vs_ledger_diff_nanos BIGINT NOT NULL,
     active_holds_diff_nanos BIGINT NOT NULL,
     grant_backing_diff_nanos BIGINT NOT NULL DEFAULT 0,
+    cogs_vs_ledger_diff_nanos BIGINT NOT NULL DEFAULT 0,
     report_json TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

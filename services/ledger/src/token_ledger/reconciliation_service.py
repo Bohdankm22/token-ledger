@@ -23,6 +23,8 @@ from sqlalchemy import case, func, select
 
 from token_ledger.db import Database
 from token_ledger.ledger_service import (
+    SYS_INFERENCE_COGS,
+    SYS_PROVIDER_PAYABLE,
     SYS_STRIPE_CLEARING,
     SYS_USAGE_REVENUE,
     LedgerService,
@@ -37,6 +39,7 @@ from token_ledger.models import (
     StripeEvent,
     UsageEvent,
 )
+from token_ledger.money import compute_gross_margin_bps
 from token_ledger.webhook_dispatcher import EVENT_RECONCILIATION_DISCREPANCY, WebhookDispatcher
 
 
@@ -65,17 +68,21 @@ class ReconciliationService:
         async with self.db.read_snapshot() as session:
             invariants = await self.ledger.verify_global_invariants_in_session(session)
 
-            # 1. Raw Usage Events vs. Ledger usage revenue (SQL aggregates)
+            # 1. Raw Usage Events vs. Ledger usage revenue & upstream COGS (SQL aggregates)
             usage_stats = (
                 await session.execute(
                     select(
                         func.count(UsageEvent.id),
                         func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0),
+                        func.coalesce(func.sum(UsageEvent.upstream_cogs_nanos), 0),
+                        func.coalesce(func.sum(UsageEvent.gross_margin_nanos), 0),
                     )
                 )
             ).one()
             usage_events_count = int(usage_stats[0] or 0)
             raw_usage_total = int(usage_stats[1] or 0)
+            raw_cogs_total = int(usage_stats[2] or 0)
+            raw_gross_margin_total = int(usage_stats[3] or 0)
 
             rev_credit_expr = func.coalesce(
                 func.sum(
@@ -109,6 +116,60 @@ class ReconciliationService:
             ledger_usage_revenue = int(rev_stats[0] or 0)
             unexpected_rev_debits = int(rev_stats[1] or 0)
             usage_diff = raw_usage_total - (ledger_usage_revenue - unexpected_rev_debits)
+
+            # 1b. Upstream Inference COGS & Provider Payable Conservation
+            cogs_debit_expr = func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (LedgerLine.side == "DEBIT")
+                            & (
+                                JournalEntry.entry_type.in_(
+                                    (
+                                        "USAGE_CHARGE",
+                                        "USAGE_COGS",
+                                        "CREDIT_HOLD_SETTLE",
+                                        "CREDIT_HOLD_SETTLE_ZERO",
+                                    )
+                                )
+                            ),
+                            LedgerLine.amount_nanos,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+            cogs_credit_expr = func.coalesce(
+                func.sum(
+                    case(
+                        (LedgerLine.side == "CREDIT", LedgerLine.amount_nanos),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+            cogs_stats = (
+                await session.execute(
+                    select(cogs_debit_expr, cogs_credit_expr)
+                    .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                    .where(LedgerLine.account_id == SYS_INFERENCE_COGS)
+                )
+            ).one()
+            ledger_inference_cogs = int(cogs_stats[0] or 0)
+            unexpected_cogs_credits = int(cogs_stats[1] or 0)
+
+            payable_acc = await session.get(LedgerAccount, SYS_PROVIDER_PAYABLE)
+            actual_provider_payable = payable_acc.balance_nanos if payable_acc else 0
+
+            cogs_vs_expense = raw_cogs_total - (ledger_inference_cogs - unexpected_cogs_credits)
+            cogs_vs_payable = raw_cogs_total - actual_provider_payable
+            margin_identity_diff = (raw_usage_total - raw_cogs_total) - raw_gross_margin_total
+            cogs_diff = (
+                cogs_vs_expense
+                if cogs_vs_expense != 0
+                else (cogs_vs_payable if cogs_vs_payable != 0 else margin_identity_diff)
+            )
 
             # 2. Stripe Events (+ direct prepaid grants) vs. sys:stripe_clearing
             stripe_net_expr = func.coalesce(
@@ -214,6 +275,7 @@ class ReconciliationService:
         is_clean = (
             bool(invariants["balanced"])
             and usage_diff == 0
+            and cogs_diff == 0
             and stripe_diff == 0
             and holds_diff == 0
             and grant_backing_diff == 0
@@ -226,6 +288,13 @@ class ReconciliationService:
             "ledger_usage_revenue_nanos": ledger_usage_revenue,
             "unexpected_revenue_debits_nanos": unexpected_rev_debits,
             "usage_vs_ledger_diff_nanos": usage_diff,
+            "raw_cogs_total_nanos": raw_cogs_total,
+            "ledger_inference_cogs_nanos": ledger_inference_cogs,
+            "unexpected_cogs_credits_nanos": unexpected_cogs_credits,
+            "actual_provider_payable_nanos": actual_provider_payable,
+            "gross_margin_total_nanos": raw_gross_margin_total,
+            "gross_margin_bps": compute_gross_margin_bps(raw_usage_total, raw_cogs_total),
+            "cogs_vs_ledger_diff_nanos": cogs_diff,
             "stripe_events_count": stripe_events_count,
             "stripe_webhook_net_nanos": stripe_webhook_net,
             "direct_prepaid_grants_nanos": direct_prepaid_grants,
@@ -250,6 +319,7 @@ class ReconciliationService:
                 stripe_vs_ledger_diff_nanos=stripe_diff,
                 active_holds_diff_nanos=holds_diff,
                 grant_backing_diff_nanos=grant_backing_diff,
+                cogs_vs_ledger_diff_nanos=cogs_diff,
                 report_json=json.dumps(details),
             )
             session.add(run)
@@ -268,6 +338,7 @@ class ReconciliationService:
                         "stripe_vs_ledger_diff_nanos": stripe_diff,
                         "active_holds_diff_nanos": holds_diff,
                         "grant_backing_diff_nanos": grant_backing_diff,
+                        "cogs_vs_ledger_diff_nanos": cogs_diff,
                     },
                 )
 

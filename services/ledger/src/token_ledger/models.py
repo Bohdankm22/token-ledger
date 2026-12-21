@@ -198,6 +198,7 @@ class CreditHold(Base):
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="custom")
     deployment: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    is_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     estimated_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     held_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     held_prepaid_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -263,6 +264,10 @@ class PricingVersion(Base):
     long_context_multiplier_bps: Mapped[int] = mapped_column(
         Integer, nullable=False, default=20_000
     )
+    markup_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cogs_ratio_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=10_000)
+    byok_fee_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=500)
+    byok_flat_fee_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -289,6 +294,10 @@ class PricingVersion(Base):
         CheckConstraint("video_nanos_per_ms >= 0", name="ck_pv_video_nonneg"),
         CheckConstraint("embedding_nanos_per_token >= 0", name="ck_pv_emb_nonneg"),
         CheckConstraint("batch_discount_bps BETWEEN 0 AND 10000", name="ck_pv_batch_bps"),
+        CheckConstraint("markup_bps >= 0", name="ck_pv_markup_nonneg"),
+        CheckConstraint("cogs_ratio_bps >= 0", name="ck_pv_cogs_ratio_nonneg"),
+        CheckConstraint("byok_fee_bps BETWEEN 0 AND 10000", name="ck_pv_byok_fee_bps"),
+        CheckConstraint("byok_flat_fee_nanos >= 0", name="ck_pv_byok_flat_nonneg"),
         Index("idx_pricing_versions_lookup", "model", "effective_from", "effective_to"),
     )
 
@@ -332,7 +341,10 @@ class UsageEvent(Base):
     video_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     embedding_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     is_batch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_byok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     computed_cost_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    upstream_cogs_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    gross_margin_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     hold_id: Mapped[str | None] = mapped_column(ForeignKey("credit_holds.id"), nullable=True)
     journal_entry_id: Mapped[str | None] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=True
@@ -359,6 +371,11 @@ class UsageEvent(Base):
         CheckConstraint("applied_discount_bps BETWEEN 0 AND 10000", name="ck_usage_disc_bps"),
         CheckConstraint("volume_discount_nanos >= 0", name="ck_usage_vol_disc_nonneg"),
         CheckConstraint("computed_cost_nanos >= 0", name="ck_usage_cost_nonneg"),
+        CheckConstraint("upstream_cogs_nanos >= 0", name="ck_usage_cogs_nonneg"),
+        CheckConstraint(
+            "gross_margin_nanos = computed_cost_nanos - upstream_cogs_nanos",
+            name="ck_usage_gross_margin_identity",
+        ),
         Index("idx_usage_org_time", "org_id", "event_timestamp"),
         Index("idx_usage_provider_model", "provider", "model", "deployment"),
         Index("idx_usage_org_project", "org_id", "project_id"),
@@ -398,6 +415,7 @@ class ReconciliationRun(Base):
     stripe_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     active_holds_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     grant_backing_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cogs_vs_ledger_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     report_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
@@ -549,6 +567,9 @@ class PricingOverride(Base):
     video_nanos_per_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     embedding_nanos_per_token: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     batch_discount_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    markup_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    byok_fee_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    byok_flat_fee_nanos: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -563,6 +584,18 @@ class PricingOverride(Base):
         CheckConstraint(
             "batch_discount_bps IS NULL OR batch_discount_bps BETWEEN 0 AND 10000",
             name="ck_po_batch_bps",
+        ),
+        CheckConstraint(
+            "markup_bps IS NULL OR markup_bps >= 0",
+            name="ck_po_markup_nonneg",
+        ),
+        CheckConstraint(
+            "byok_fee_bps IS NULL OR byok_fee_bps BETWEEN 0 AND 10000",
+            name="ck_po_byok_fee_bps",
+        ),
+        CheckConstraint(
+            "byok_flat_fee_nanos IS NULL OR byok_flat_fee_nanos >= 0",
+            name="ck_po_byok_flat_nonneg",
         ),
         CheckConstraint(
             "input_nanos_per_token IS NULL OR input_nanos_per_token >= 0",

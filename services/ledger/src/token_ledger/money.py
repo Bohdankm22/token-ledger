@@ -124,6 +124,20 @@ def apply_bps(amount_nanos: int, bps: int) -> int:
     return (amount_nanos * bps + (BPS_DENOMINATOR // 2)) // BPS_DENOMINATOR
 
 
+def compute_gross_margin_bps(revenue_nanos: int, cogs_nanos: int) -> int:
+    """Compute signed GAAP gross margin in basis points (`(revenue - cogs) / revenue * 10_000`)."""
+    if revenue_nanos < 0 or cogs_nanos < 0:
+        raise ValueError("revenue_nanos and cogs_nanos must be non-negative")
+    if revenue_nanos > 0:
+        scaled = (Decimal(revenue_nanos - cogs_nanos) * Decimal(BPS_DENOMINATOR)) / Decimal(
+            revenue_nanos
+        )
+        return int(scaled.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if cogs_nanos > 0:
+        return -BPS_DENOMINATOR
+    return 0
+
+
 @dataclass(frozen=True)
 class TokenPricingRate:
     model: str
@@ -144,6 +158,10 @@ class TokenPricingRate:
     batch_discount_bps: int = 5000
     long_context_threshold: int = 200_000
     long_context_multiplier_bps: int = 20_000
+    markup_bps: int = 0
+    cogs_ratio_bps: int = 10_000
+    byok_fee_bps: int = 500
+    byok_flat_fee_nanos: int = 0
     contract_discount_bps: int = 0
     pricing_override_id: str | None = None
     provider: str = "custom"
@@ -168,10 +186,16 @@ class UsageCostBreakdown:
     audio_output_nanos: int = 0
     video_nanos: int = 0
     embedding_nanos: int = 0
+    markup_nanos: int = 0
+    byok_fee_nanos: int = 0
+    is_byok: bool = False
     contract_discount_nanos: int = 0
     volume_discount_nanos: int = 0
     applied_discount_bps: int = 0
     pricing_override_id: str | None = None
+    upstream_cogs_nanos: int = 0
+    gross_margin_nanos: int = 0
+    gross_margin_bps: int = 0
 
 
 @dataclass(frozen=True)
@@ -240,43 +264,24 @@ def apply_graduated_volume_discount(
     return net_cost, vol_discount, eff_bps
 
 
-def compute_usage_cost(
+def _compute_raw_unit_costs(
     rate: TokenPricingRate,
     *,
-    input_tokens: int = 0,
-    output_tokens: int = 0,
-    reasoning_tokens: int = 0,
-    cache_creation_input_tokens: int = 0,
-    cache_read_input_tokens: int = 0,
-    compute_ms: int = 0,
-    tool_calls: int = 0,
-    image_count: int = 0,
-    image_kilopixels: int = 0,
-    audio_input_ms: int = 0,
-    audio_output_ms: int = 0,
-    video_ms: int = 0,
-    embedding_tokens: int = 0,
-    is_batch: bool = False,
-) -> UsageCostBreakdown:
-    """Compute exact nanodollar cost across any frontier LLM, multimodal, or OSS GPU model."""
-    for name, val in [
-        ("input_tokens", input_tokens),
-        ("output_tokens", output_tokens),
-        ("reasoning_tokens", reasoning_tokens),
-        ("cache_creation_input_tokens", cache_creation_input_tokens),
-        ("cache_read_input_tokens", cache_read_input_tokens),
-        ("compute_ms", compute_ms),
-        ("tool_calls", tool_calls),
-        ("image_count", image_count),
-        ("image_kilopixels", image_kilopixels),
-        ("audio_input_ms", audio_input_ms),
-        ("audio_output_ms", audio_output_ms),
-        ("video_ms", video_ms),
-        ("embedding_tokens", embedding_tokens),
-    ]:
-        if val < 0:
-            raise ValueError(f"{name} cannot be negative: {val}")
-
+    input_tokens: int,
+    output_tokens: int,
+    reasoning_tokens: int,
+    cache_creation_input_tokens: int,
+    cache_read_input_tokens: int,
+    compute_ms: int,
+    tool_calls: int,
+    image_count: int,
+    image_kilopixels: int,
+    audio_input_ms: int,
+    audio_output_ms: int,
+    video_ms: int,
+    embedding_tokens: int,
+    is_batch: bool,
+) -> tuple[bool, int, int, int, int, int, int, int, int, int, int, int, int, int]:
     total_prompt_tokens = input_tokens + cache_creation_input_tokens + cache_read_input_tokens
     long_context = (
         rate.long_context_threshold > 0 and total_prompt_tokens > rate.long_context_threshold
@@ -330,7 +335,104 @@ def compute_usage_cost(
         vid_cost = apply_bps(vid_cost, keep_bps)
         emb_cost = apply_bps(emb_cost, keep_bps)
 
-    subtotal = (
+    return (
+        long_context,
+        in_cost,
+        out_cost,
+        reas_cost,
+        cw_cost,
+        cr_cost,
+        comp_cost,
+        base_cost,
+        tool_cost,
+        img_cost,
+        aud_in_cost,
+        aud_out_cost,
+        vid_cost,
+        emb_cost,
+    )
+
+
+def compute_usage_cost(
+    rate: TokenPricingRate,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
+    compute_ms: int = 0,
+    tool_calls: int = 0,
+    image_count: int = 0,
+    image_kilopixels: int = 0,
+    audio_input_ms: int = 0,
+    audio_output_ms: int = 0,
+    video_ms: int = 0,
+    embedding_tokens: int = 0,
+    is_batch: bool = False,
+    is_byok: bool = False,
+    base_cogs_rate: TokenPricingRate | None = None,
+) -> UsageCostBreakdown:
+    """Compute exact nanodollar customer price, upstream COGS, and gross margin."""
+    for name, val in [
+        ("input_tokens", input_tokens),
+        ("output_tokens", output_tokens),
+        ("reasoning_tokens", reasoning_tokens),
+        ("cache_creation_input_tokens", cache_creation_input_tokens),
+        ("cache_read_input_tokens", cache_read_input_tokens),
+        ("compute_ms", compute_ms),
+        ("tool_calls", tool_calls),
+        ("image_count", image_count),
+        ("image_kilopixels", image_kilopixels),
+        ("audio_input_ms", audio_input_ms),
+        ("audio_output_ms", audio_output_ms),
+        ("video_ms", video_ms),
+        ("embedding_tokens", embedding_tokens),
+    ]:
+        if val < 0:
+            raise ValueError(f"{name} cannot be negative: {val}")
+
+    if rate.markup_bps < 0:
+        raise ValueError(f"markup_bps cannot be negative: {rate.markup_bps}")
+    if rate.byok_fee_bps < 0 or rate.byok_fee_bps > BPS_DENOMINATOR:
+        raise ValueError(f"byok_fee_bps out of range: {rate.byok_fee_bps}")
+    if rate.byok_flat_fee_nanos < 0:
+        raise ValueError(f"byok_flat_fee_nanos cannot be negative: {rate.byok_flat_fee_nanos}")
+
+    (
+        long_context,
+        in_cost,
+        out_cost,
+        reas_cost,
+        cw_cost,
+        cr_cost,
+        comp_cost,
+        base_cost,
+        tool_cost,
+        img_cost,
+        aud_in_cost,
+        aud_out_cost,
+        vid_cost,
+        emb_cost,
+    ) = _compute_raw_unit_costs(
+        rate,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
+        cache_creation_input_tokens=cache_creation_input_tokens,
+        cache_read_input_tokens=cache_read_input_tokens,
+        compute_ms=compute_ms,
+        tool_calls=tool_calls,
+        image_count=image_count,
+        image_kilopixels=image_kilopixels,
+        audio_input_ms=audio_input_ms,
+        audio_output_ms=audio_output_ms,
+        video_ms=video_ms,
+        embedding_tokens=embedding_tokens,
+        is_batch=is_batch,
+    )
+
+    unit_subtotal = (
         in_cost
         + out_cost
         + reas_cost
@@ -345,6 +447,20 @@ def compute_usage_cost(
         + vid_cost
         + emb_cost
     )
+
+    if is_byok:
+        byok_fee = apply_bps(unit_subtotal, rate.byok_fee_bps) + rate.byok_flat_fee_nanos
+        subtotal = byok_fee
+        markup_nanos = 0
+    else:
+        byok_fee = 0
+        if rate.markup_bps > 0 and unit_subtotal > 0:
+            subtotal = apply_bps(unit_subtotal, BPS_DENOMINATOR + rate.markup_bps)
+            markup_nanos = max(0, subtotal - unit_subtotal)
+        else:
+            subtotal = unit_subtotal
+            markup_nanos = 0
+
     if rate.contract_discount_bps < 0 or rate.contract_discount_bps > BPS_DENOMINATOR:
         raise ValueError(f"contract_discount_bps out of range: {rate.contract_discount_bps}")
     if rate.contract_discount_bps > 0 and subtotal > 0:
@@ -353,6 +469,42 @@ def compute_usage_cost(
     else:
         total = subtotal
         contract_disc = 0
+
+    if is_byok:
+        upstream_cogs = 0
+    else:
+        cogs_rate = base_cogs_rate if base_cogs_rate is not None else rate
+        if cogs_rate.cogs_ratio_bps < 0:
+            raise ValueError(f"cogs_ratio_bps cannot be negative: {cogs_rate.cogs_ratio_bps}")
+        if cogs_rate is rate:
+            cogs_raw_subtotal = unit_subtotal
+        else:
+            cogs_parts = _compute_raw_unit_costs(
+                cogs_rate,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                cache_creation_input_tokens=cache_creation_input_tokens,
+                cache_read_input_tokens=cache_read_input_tokens,
+                compute_ms=compute_ms,
+                tool_calls=tool_calls,
+                image_count=image_count,
+                image_kilopixels=image_kilopixels,
+                audio_input_ms=audio_input_ms,
+                audio_output_ms=audio_output_ms,
+                video_ms=video_ms,
+                embedding_tokens=embedding_tokens,
+                is_batch=is_batch,
+            )
+            cogs_raw_subtotal = sum(cogs_parts[1:])
+        upstream_cogs = (
+            apply_bps(cogs_raw_subtotal, cogs_rate.cogs_ratio_bps)
+            if cogs_rate.cogs_ratio_bps != BPS_DENOMINATOR
+            else cogs_raw_subtotal
+        )
+
+    gross_margin = total - upstream_cogs
+    gm_bps = compute_gross_margin_bps(total, upstream_cogs)
 
     return UsageCostBreakdown(
         input_nanos=in_cost,
@@ -368,9 +520,15 @@ def compute_usage_cost(
         audio_output_nanos=aud_out_cost,
         video_nanos=vid_cost,
         embedding_nanos=emb_cost,
+        markup_nanos=markup_nanos,
+        byok_fee_nanos=byok_fee,
+        is_byok=is_byok,
         contract_discount_nanos=contract_disc,
         applied_discount_bps=rate.contract_discount_bps,
         pricing_override_id=rate.pricing_override_id,
+        upstream_cogs_nanos=upstream_cogs,
+        gross_margin_nanos=gross_margin,
+        gross_margin_bps=gm_bps,
         long_context_applied=long_context,
         batch_discount_applied=is_batch,
         total_nanos=total,

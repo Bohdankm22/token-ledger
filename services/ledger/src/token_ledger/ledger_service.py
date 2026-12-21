@@ -16,6 +16,8 @@ from token_ledger.models import CreditHold, JournalEntry, LedgerAccount, LedgerL
 SYS_STRIPE_CLEARING = "sys:stripe_clearing"
 SYS_PROMO_EXPENSE = "sys:promo_marketing_expense"
 SYS_USAGE_REVENUE = "sys:usage_revenue"
+SYS_INFERENCE_COGS = "sys:inference_cogs"
+SYS_PROVIDER_PAYABLE = "sys:provider_payable"
 SYS_CHARGEBACK_LOSS = "sys:chargeback_loss"
 SYS_REFUND_CONTRA_REVENUE = "sys:refund_contra_revenue"
 SYS_EXPIRED_CREDIT_BREAKAGE = "sys:expired_credit_breakage"
@@ -24,6 +26,8 @@ SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
     (SYS_STRIPE_CLEARING, "ASSET", "DEBIT"),
     (SYS_PROMO_EXPENSE, "EXPENSE", "DEBIT"),
     (SYS_USAGE_REVENUE, "REVENUE", "CREDIT"),
+    (SYS_INFERENCE_COGS, "EXPENSE", "DEBIT"),
+    (SYS_PROVIDER_PAYABLE, "LIABILITY", "CREDIT"),
     (SYS_CHARGEBACK_LOSS, "EXPENSE", "DEBIT"),
     (SYS_REFUND_CONTRA_REVENUE, "EXPENSE", "DEBIT"),
     (SYS_EXPIRED_CREDIT_BREAKAGE, "REVENUE", "CREDIT"),
