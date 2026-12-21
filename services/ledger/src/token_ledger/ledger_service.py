@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
@@ -22,6 +23,9 @@ SYS_CHARGEBACK_LOSS = "sys:chargeback_loss"
 SYS_REFUND_CONTRA_REVENUE = "sys:refund_contra_revenue"
 SYS_EXPIRED_CREDIT_BREAKAGE = "sys:expired_credit_breakage"
 
+DEFAULT_USAGE_REVENUE_SHARDS = 64
+DEFAULT_STRIPE_CLEARING_SHARDS = 16
+
 SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
     (SYS_STRIPE_CLEARING, "ASSET", "DEBIT"),
     (SYS_PROMO_EXPENSE, "EXPENSE", "DEBIT"),
@@ -32,6 +36,51 @@ SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
     (SYS_REFUND_CONTRA_REVENUE, "EXPENSE", "DEBIT"),
     (SYS_EXPIRED_CREDIT_BREAKAGE, "REVENUE", "CREDIT"),
 ]
+
+SYSTEM_ACCOUNT_META: dict[str, tuple[str, str]] = {
+    acc_id: (acc_type, normal_side) for acc_id, acc_type, normal_side in SYSTEM_ACCOUNTS
+}
+
+SHARDED_USAGE_ACCOUNTS: tuple[str, ...] = (
+    SYS_USAGE_REVENUE,
+    SYS_INFERENCE_COGS,
+    SYS_PROVIDER_PAYABLE,
+)
+SHARDED_SYSTEM_ACCOUNT_BASES: frozenset[str] = frozenset(
+    (*SHARDED_USAGE_ACCOUNTS, SYS_STRIPE_CLEARING)
+)
+
+
+def deterministic_shard_index(routing_key: str, shard_count: int) -> int:
+    """Compute cross-process deterministic shard index via SHA-256 (`0 <= idx < shard_count`)."""
+    if shard_count <= 1:
+        return 0
+    digest = hashlib.sha256(routing_key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % shard_count
+
+
+def format_sharded_account_id(base_account_id: str, shard_idx: int, shard_count: int) -> str:
+    if shard_count <= 1:
+        return base_account_id
+    width = max(2, len(str(shard_count - 1)))
+    return f"{base_account_id}:{shard_idx:0{width}d}"
+
+
+def logical_system_account_id(account_id: str) -> str:
+    """Map physical shard ID (`sys:usage_revenue:07`) back to its logical parent (`sys:usage_revenue`)."""
+    for base in SHARDED_SYSTEM_ACCOUNT_BASES:
+        if account_id == base or account_id.startswith(f"{base}:"):
+            return base
+    return account_id
+
+
+def is_confidential_cogs_account(account_id: str) -> bool:
+    return logical_system_account_id(account_id) in (SYS_INFERENCE_COGS, SYS_PROVIDER_PAYABLE)
+
+
+def system_account_filter(column, base_account_id: str):  # type: ignore[no-untyped-def]
+    """SQL predicate matching both a logical base system account and all of its `:NN` shards."""
+    return or_(column == base_account_id, column.like(f"{base_account_id}:%"))
 
 
 def org_prepaid_account(org_id: str) -> str:
@@ -70,24 +119,88 @@ def _normalize_dt(dt: datetime | None) -> datetime:
 
 
 class LedgerService:
-    def __init__(self, db: Database) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        usage_revenue_shards: int = DEFAULT_USAGE_REVENUE_SHARDS,
+        stripe_clearing_shards: int = DEFAULT_STRIPE_CLEARING_SHARDS,
+    ) -> None:
+        if usage_revenue_shards < 1 or stripe_clearing_shards < 1:
+            raise ValueError("Shard counts must be >= 1")
         self.db = db
+        self.usage_revenue_shards = usage_revenue_shards
+        self.stripe_clearing_shards = stripe_clearing_shards
 
-    async def bootstrap_system_accounts(self) -> None:
-        async with self.db.transaction(lock_keys=[a[0] for a in SYSTEM_ACCOUNTS]) as session:
-            for acc_id, acc_type, normal_side in SYSTEM_ACCOUNTS:
-                existing = await session.get(LedgerAccount, acc_id)
-                if existing is None:
-                    session.add(
-                        LedgerAccount(
-                            id=acc_id,
-                            org_id=None,
-                            account_type=acc_type,
-                            normal_side=normal_side,
-                            balance_nanos=0,
-                            version=0,
+    def usage_shard_accounts(self, routing_key: str) -> tuple[str, str, str]:
+        """Deterministically route usage revenue, COGS, and provider payable to a co-located shard."""
+        idx = deterministic_shard_index(routing_key, self.usage_revenue_shards)
+        n = self.usage_revenue_shards
+        return (
+            format_sharded_account_id(SYS_USAGE_REVENUE, idx, n),
+            format_sharded_account_id(SYS_INFERENCE_COGS, idx, n),
+            format_sharded_account_id(SYS_PROVIDER_PAYABLE, idx, n),
+        )
+
+    def usage_revenue_shard(self, routing_key: str) -> str:
+        idx = deterministic_shard_index(routing_key, self.usage_revenue_shards)
+        return format_sharded_account_id(SYS_USAGE_REVENUE, idx, self.usage_revenue_shards)
+
+    def stripe_clearing_shard(self, routing_key: str) -> str:
+        idx = deterministic_shard_index(routing_key, self.stripe_clearing_shards)
+        return format_sharded_account_id(SYS_STRIPE_CLEARING, idx, self.stripe_clearing_shards)
+
+    def _expected_system_account_rows(self) -> list[tuple[str, str, str]]:
+        rows: list[tuple[str, str, str]] = []
+        for acc_id, acc_type, normal_side in SYSTEM_ACCOUNTS:
+            # Always materialize the logical root account row as well as physical shard rows
+            rows.append((acc_id, acc_type, normal_side))
+            if acc_id in SHARDED_USAGE_ACCOUNTS and self.usage_revenue_shards > 1:
+                for idx in range(self.usage_revenue_shards):
+                    rows.append(
+                        (
+                            format_sharded_account_id(acc_id, idx, self.usage_revenue_shards),
+                            acc_type,
+                            normal_side,
                         )
                     )
+            elif acc_id == SYS_STRIPE_CLEARING and self.stripe_clearing_shards > 1:
+                for idx in range(self.stripe_clearing_shards):
+                    rows.append(
+                        (
+                            format_sharded_account_id(acc_id, idx, self.stripe_clearing_shards),
+                            acc_type,
+                            normal_side,
+                        )
+                    )
+        return rows
+
+    async def bootstrap_system_accounts(self) -> None:
+        expected = self._expected_system_account_rows()
+        async with self.db.transaction(lock_keys=["bootstrap:system_accounts"]) as session:
+            existing_ids = set(
+                (
+                    await session.execute(
+                        select(LedgerAccount.id).where(LedgerAccount.org_id.is_(None))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            to_create = [
+                LedgerAccount(
+                    id=acc_id,
+                    org_id=None,
+                    account_type=acc_type,
+                    normal_side=normal_side,
+                    balance_nanos=0,
+                    version=0,
+                )
+                for acc_id, acc_type, normal_side in expected
+                if acc_id not in existing_ids
+            ]
+            if to_create:
+                session.add_all(to_create)
 
     async def create_organization(
         self,
@@ -286,33 +399,95 @@ class LedgerService:
 
     async def get_account_balance(self, account_id: str) -> int:
         async with self.db.session_factory() as session:
+            if account_id in SHARDED_SYSTEM_ACCOUNT_BASES:
+                row = (
+                    await session.execute(
+                        select(
+                            func.count(LedgerAccount.id),
+                            func.coalesce(func.sum(LedgerAccount.balance_nanos), 0),
+                        ).where(system_account_filter(LedgerAccount.id, account_id))
+                    )
+                ).one()
+                if int(row[0] or 0) == 0:
+                    raise EntityNotFoundError(f"Account not found: {account_id}")
+                return int(row[1] or 0)
+
             acc = await session.get(LedgerAccount, account_id)
             if acc is None:
                 raise EntityNotFoundError(f"Account not found: {account_id}")
             return acc.balance_nanos
 
     async def get_point_in_time_balance(self, account_id: str, as_of: datetime) -> int:
-        """Reconstruct exact historical balance at `as_of` via SQL aggregation."""
+        """Reconstruct exact historical balance at `as_of` via SQL aggregation (aggregates shards for logical bases)."""
         cutoff = _normalize_dt(as_of)
         async with self.db.session_factory() as session:
-            acc = await session.get(LedgerAccount, account_id)
-            if acc is None:
-                raise EntityNotFoundError(f"Account not found: {account_id}")
+            if account_id in SHARDED_SYSTEM_ACCOUNT_BASES:
+                cnt = int(
+                    (
+                        await session.execute(
+                            select(func.count(LedgerAccount.id)).where(
+                                system_account_filter(LedgerAccount.id, account_id)
+                            )
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                if cnt == 0:
+                    raise EntityNotFoundError(f"Account not found: {account_id}")
+                _, normal_side = SYSTEM_ACCOUNT_META[account_id]
+                acc_predicate = system_account_filter(LedgerLine.account_id, account_id)
+            else:
+                acc = await session.get(LedgerAccount, account_id)
+                if acc is None:
+                    raise EntityNotFoundError(f"Account not found: {account_id}")
+                normal_side = acc.normal_side
+                acc_predicate = LedgerLine.account_id == account_id
 
             signed_amount = case(
-                (LedgerLine.side == acc.normal_side, LedgerLine.amount_nanos),
+                (LedgerLine.side == normal_side, LedgerLine.amount_nanos),
                 else_=-LedgerLine.amount_nanos,
             )
             stmt = (
                 select(func.coalesce(func.sum(signed_amount), 0))
                 .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
                 .where(
-                    LedgerLine.account_id == account_id,
+                    acc_predicate,
                     JournalEntry.effective_at <= cutoff,
                 )
             )
             result = await session.execute(stmt)
             return int(result.scalar_one() or 0)
+
+    async def get_aggregated_system_accounts_in_session(
+        self, session: AsyncSession
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+        """Aggregate sharded system accounts into unified logical balances + per-base shard stats."""
+        sys_rows = (
+            (await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None))))
+            .scalars()
+            .all()
+        )
+        logical_totals: dict[str, int] = {acc_id: 0 for acc_id, _, _ in SYSTEM_ACCOUNTS}
+        shard_stats: dict[str, dict[str, int]] = {
+            base: {"configured_shards": 0, "active_nonzero_shards": 0, "total_balance_nanos": 0}
+            for base in sorted(SHARDED_SYSTEM_ACCOUNT_BASES)
+        }
+        for acc in sys_rows:
+            logical_id = logical_system_account_id(acc.id)
+            logical_totals[logical_id] = logical_totals.get(logical_id, 0) + acc.balance_nanos
+            if logical_id in shard_stats and acc.id != logical_id:
+                st = shard_stats[logical_id]
+                st["configured_shards"] += 1
+                st["total_balance_nanos"] += acc.balance_nanos
+                if acc.balance_nanos != 0:
+                    st["active_nonzero_shards"] += 1
+        for base in shard_stats:
+            if shard_stats[base]["configured_shards"] == 0:
+                shard_stats[base]["configured_shards"] = 1
+                shard_stats[base]["total_balance_nanos"] = logical_totals.get(base, 0)
+                if logical_totals.get(base, 0) != 0:
+                    shard_stats[base]["active_nonzero_shards"] = 1
+        return logical_totals, shard_stats
 
     def _build_org_summary(
         self,

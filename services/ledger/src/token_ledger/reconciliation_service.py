@@ -28,6 +28,7 @@ from token_ledger.ledger_service import (
     SYS_STRIPE_CLEARING,
     SYS_USAGE_REVENUE,
     LedgerService,
+    system_account_filter,
 )
 from token_ledger.models import (
     CreditGrant,
@@ -110,7 +111,7 @@ class ReconciliationService:
                 await session.execute(
                     select(rev_credit_expr, rev_debit_expr)
                     .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
-                    .where(LedgerLine.account_id == SYS_USAGE_REVENUE)
+                    .where(system_account_filter(LedgerLine.account_id, SYS_USAGE_REVENUE))
                 )
             ).one()
             ledger_usage_revenue = int(rev_stats[0] or 0)
@@ -153,14 +154,22 @@ class ReconciliationService:
                 await session.execute(
                     select(cogs_debit_expr, cogs_credit_expr)
                     .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
-                    .where(LedgerLine.account_id == SYS_INFERENCE_COGS)
+                    .where(system_account_filter(LedgerLine.account_id, SYS_INFERENCE_COGS))
                 )
             ).one()
             ledger_inference_cogs = int(cogs_stats[0] or 0)
             unexpected_cogs_credits = int(cogs_stats[1] or 0)
 
-            payable_acc = await session.get(LedgerAccount, SYS_PROVIDER_PAYABLE)
-            actual_provider_payable = payable_acc.balance_nanos if payable_acc else 0
+            actual_provider_payable = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(LedgerAccount.balance_nanos), 0)).where(
+                            system_account_filter(LedgerAccount.id, SYS_PROVIDER_PAYABLE)
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
 
             cogs_vs_expense = raw_cogs_total - (ledger_inference_cogs - unexpected_cogs_credits)
             cogs_vs_payable = raw_cogs_total - actual_provider_payable
@@ -215,8 +224,16 @@ class ReconciliationService:
                 or 0
             )
             expected_clearing = stripe_webhook_net + direct_prepaid_grants
-            clearing_acc = await session.get(LedgerAccount, SYS_STRIPE_CLEARING)
-            actual_clearing = clearing_acc.balance_nanos if clearing_acc else 0
+            actual_clearing = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(LedgerAccount.balance_nanos), 0)).where(
+                            system_account_filter(LedgerAccount.id, SYS_STRIPE_CLEARING)
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
 
             if external_stripe_net_settled_nanos is not None:
                 stripe_diff = (

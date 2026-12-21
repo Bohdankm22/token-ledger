@@ -40,16 +40,14 @@ from token_ledger.errors import (
 from token_ledger.gateway_service import GatewayService
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
-    SYS_INFERENCE_COGS,
-    SYS_PROVIDER_PAYABLE,
     LedgerService,
+    is_confidential_cogs_account,
 )
 from token_ledger.metering_service import MeteringService
 from token_ledger.models import (
     CreditGrant,
     CreditHold,
     JournalEntry,
-    LedgerAccount,
     LedgerLine,
     Organization,
     PricingOverride,
@@ -183,7 +181,11 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     attribution = AttributionService(db)
     budgets = BudgetService(db)
     webhooks = WebhookDispatcher(db)
-    ledger = LedgerService(db)
+    ledger = LedgerService(
+        db,
+        usage_revenue_shards=c.usage_revenue_shards,
+        stripe_clearing_shards=c.stripe_clearing_shards,
+    )
     credits = CreditsService(db, ledger)
     holds = HoldsService(
         db,
@@ -1708,7 +1710,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
         lines_by_je: dict[str, list[dict[str, object]]] = {}
         for ln in lines:
-            if not p.is_admin and ln.account_id in (SYS_INFERENCE_COGS, SYS_PROVIDER_PAYABLE):
+            if not p.is_admin and is_confidential_cogs_account(ln.account_id):
                 continue
             lines_by_je.setdefault(ln.journal_entry_id, []).append(
                 {
@@ -1741,11 +1743,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         _principal(request).require_scope(SCOPE_ADMIN)
         async with container.db.read_snapshot() as session:
             invariants = await container.ledger.verify_global_invariants_in_session(session)
-            sys_accs = (
-                (await session.execute(select(LedgerAccount).where(LedgerAccount.org_id.is_(None))))
-                .scalars()
-                .all()
-            )
+            (
+                logical_sys_balances,
+                shard_stats,
+            ) = await container.ledger.get_aggregated_system_accounts_in_session(session)
             usage_cnt = int(
                 (await session.execute(select(func.count(UsageEvent.id)))).scalar_one() or 0
             )
@@ -1758,12 +1759,17 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         return {
             "invariants": invariants,
             "system_accounts": {
-                a.id: {
-                    "balance_nanos": a.balance_nanos,
-                    "balance_nanos_str": str(a.balance_nanos),
-                    "balance_usd": nanos_to_usd_str(a.balance_nanos),
+                acc_id: {
+                    "balance_nanos": bal,
+                    "balance_nanos_str": str(bal),
+                    "balance_usd": nanos_to_usd_str(bal),
                 }
-                for a in sys_accs
+                for acc_id, bal in logical_sys_balances.items()
+            },
+            "sharding": {
+                "usage_revenue_shards": container.ledger.usage_revenue_shards,
+                "stripe_clearing_shards": container.ledger.stripe_clearing_shards,
+                "accounts": shard_stats,
             },
             "counts": {
                 "usage_events": usage_cnt,

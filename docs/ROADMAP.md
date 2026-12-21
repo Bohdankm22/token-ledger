@@ -85,7 +85,7 @@ flowchart LR
 
 ## Phase 3: High-Throughput PostgreSQL Scaling & Hot/Warm Split (Days 11–15)
 
-- [ ] **Day 11 — Sharded Hot System Accounts (Closes [#8](https://github.com/Bohdankm22/token-ledger/issues/8))**
+- [x] **Day 11 — Sharded Hot System Accounts (Closes [#8](https://github.com/Bohdankm22/token-ledger/issues/8))** ([#49](https://github.com/Bohdankm22/token-ledger/issues/49))
   - **Scope:** `ledger_service.py`, `holds_service.py`, `metering_service.py`, `credits_service.py`, `stripe_service.py`, `reconciliation_service.py`, `benchmarks/bench_ingestion.py`.
   - **Deliverables:** Partition `sys:usage_revenue:00..63` and `sys:stripe_clearing:00..15` routed deterministically by `hash(idempotency_key) % N`; aggregate sharded system accounts transparently in `GET /v1/ledger/overview` and 5-assertion reconciliation; add a 50-org concurrent benchmark mode proving multi-tenant throughput scaling on PostgreSQL 16.
 

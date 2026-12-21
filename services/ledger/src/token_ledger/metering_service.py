@@ -42,9 +42,6 @@ from token_ledger.errors import (
 )
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
-    SYS_INFERENCE_COGS,
-    SYS_PROVIDER_PAYABLE,
-    SYS_USAGE_REVENUE,
     LedgerService,
     PostingLine,
     org_held_account,
@@ -271,15 +268,18 @@ class MeteringService:
             raise InvalidRequestError(str(exc)) from exc
         breakdown = pre_tier_breakdown
 
+        routing_key = idempotency_key or request_id
+        rev_acc_id, cogs_acc_id, payable_acc_id = self.ledger.usage_shard_accounts(routing_key)
+
         lock_keys = [
             org_id,
             f"idem:{idempotency_key}",
             org_prepaid_account(org_id),
             org_held_account(org_id),
             org_postpaid_ar_account(org_id),
-            SYS_USAGE_REVENUE,
-            SYS_INFERENCE_COGS,
-            SYS_PROVIDER_PAYABLE,
+            rev_acc_id,
+            cogs_acc_id,
+            payable_acc_id,
         ]
         if hold_id:
             lock_keys.append(hold_id)
@@ -428,6 +428,7 @@ class MeteringService:
                         actual_cost_nanos=breakdown.total_nanos,
                         upstream_cogs_nanos=breakdown.upstream_cogs_nanos,
                         reference_id=request_id,
+                        routing_key=routing_key,
                         effective_at=eff_ts,
                         expected_org_id=org_id,
                     )
@@ -499,10 +500,10 @@ class MeteringService:
                                 effective_at=eff_ts,
                                 lines=[
                                     PostingLine(
-                                        SYS_INFERENCE_COGS, "DEBIT", breakdown.upstream_cogs_nanos
+                                        cogs_acc_id, "DEBIT", breakdown.upstream_cogs_nanos
                                     ),
                                     PostingLine(
-                                        SYS_PROVIDER_PAYABLE,
+                                        payable_acc_id,
                                         "CREDIT",
                                         breakdown.upstream_cogs_nanos,
                                     ),
@@ -520,7 +521,7 @@ class MeteringService:
                             allow_postpaid=True,
                         )
                         lines: list[PostingLine] = [
-                            PostingLine(SYS_USAGE_REVENUE, "CREDIT", breakdown.total_nanos),
+                            PostingLine(rev_acc_id, "CREDIT", breakdown.total_nanos),
                         ]
                         if alloc.prepaid_nanos > 0:
                             lines.append(
@@ -536,14 +537,10 @@ class MeteringService:
                             )
                         if breakdown.upstream_cogs_nanos > 0:
                             lines.append(
-                                PostingLine(
-                                    SYS_INFERENCE_COGS, "DEBIT", breakdown.upstream_cogs_nanos
-                                )
+                                PostingLine(cogs_acc_id, "DEBIT", breakdown.upstream_cogs_nanos)
                             )
                             lines.append(
-                                PostingLine(
-                                    SYS_PROVIDER_PAYABLE, "CREDIT", breakdown.upstream_cogs_nanos
-                                )
+                                PostingLine(payable_acc_id, "CREDIT", breakdown.upstream_cogs_nanos)
                             )
 
                         entry = await self.ledger.post_entry_in_tx(

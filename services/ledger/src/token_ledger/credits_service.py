@@ -20,7 +20,6 @@ from token_ledger.errors import (
 from token_ledger.ledger_service import (
     SYS_EXPIRED_CREDIT_BREAKAGE,
     SYS_PROMO_EXPENSE,
-    SYS_STRIPE_CLEARING,
     LedgerService,
     PostingLine,
     org_postpaid_ar_account,
@@ -77,7 +76,12 @@ class CreditsService:
         if grant_type not in ("PREPAID", "PROMOTIONAL"):
             raise InvalidRequestError(f"Unsupported grant_type: {grant_type}")
 
-        debit_account = SYS_PROMO_EXPENSE if grant_type == "PROMOTIONAL" else SYS_STRIPE_CLEARING
+        routing_key = idempotency_key or reference_id or f"grant:{org_id}:{uuid.uuid4().hex}"
+        debit_account = (
+            SYS_PROMO_EXPENSE
+            if grant_type == "PROMOTIONAL"
+            else self.ledger.stripe_clearing_shard(routing_key)
+        )
         credit_account = org_prepaid_account(org_id)
         priority = 1 if grant_type == "PROMOTIONAL" else 10
         eff = _norm(effective_at) or _utcnow()

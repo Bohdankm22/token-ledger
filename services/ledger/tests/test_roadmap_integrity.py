@@ -25,8 +25,8 @@ def test_roadmap_has_30_sequential_daily_milestones_and_day_1_checked() -> None:
     assert [m[0] for m in milestones] == list(range(1, 31)), (
         "docs/ROADMAP.md must define all 30 sequential milestones (Day 1 through Day 30)."
     )
-    # Days 1–10 (Phases 1 & 2) are completed; every title must be non-empty
-    for idx in range(10):
+    # Days 1–11 (Phases 1, 2 & Day 11) are completed; every title must be non-empty
+    for idx in range(11):
         assert milestones[idx][1] is True, (
             f"Day {idx + 1} milestone must be marked [x] in docs/ROADMAP.md"
         )
