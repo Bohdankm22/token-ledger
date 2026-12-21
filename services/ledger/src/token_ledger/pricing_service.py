@@ -396,6 +396,10 @@ def _to_token_rate(pv: PricingVersion, override: PricingOverride | None = None) 
             batch_discount_bps=pv.batch_discount_bps,
             long_context_threshold=pv.long_context_threshold,
             long_context_multiplier_bps=pv.long_context_multiplier_bps,
+            markup_bps=pv.markup_bps,
+            cogs_ratio_bps=pv.cogs_ratio_bps,
+            byok_fee_bps=pv.byok_fee_bps,
+            byok_flat_fee_nanos=pv.byok_flat_fee_nanos,
         )
 
     def _pick(ov_val: int | None, base_val: int) -> int:
@@ -436,6 +440,10 @@ def _to_token_rate(pv: PricingVersion, override: PricingOverride | None = None) 
         batch_discount_bps=_pick(override.batch_discount_bps, pv.batch_discount_bps),
         long_context_threshold=pv.long_context_threshold,
         long_context_multiplier_bps=pv.long_context_multiplier_bps,
+        markup_bps=_pick(override.markup_bps, pv.markup_bps),
+        cogs_ratio_bps=pv.cogs_ratio_bps,
+        byok_fee_bps=_pick(override.byok_fee_bps, pv.byok_fee_bps),
+        byok_flat_fee_nanos=_pick(override.byok_flat_fee_nanos, pv.byok_flat_fee_nanos),
         contract_discount_bps=override.contract_discount_bps,
         pricing_override_id=override.id,
     )
@@ -513,6 +521,12 @@ class PricingService:
                             batch_discount_bps=int(item["batch_discount_bps"]),  # type: ignore[arg-type]
                             long_context_threshold=int(item["long_context_threshold"]),  # type: ignore[arg-type]
                             long_context_multiplier_bps=int(item["long_context_multiplier_bps"]),  # type: ignore[arg-type]
+                            markup_bps=int(item.get("markup_bps", 0)),  # type: ignore[call-overload]
+                            cogs_ratio_bps=int(item.get("cogs_ratio_bps", 10_000)),  # type: ignore[call-overload]
+                            byok_fee_bps=int(item.get("byok_fee_bps", 500)),  # type: ignore[call-overload]
+                            byok_flat_fee_nanos=usd_to_nanos(
+                                str(item.get("byok_flat_fee_usd", "0"))
+                            ),
                             effective_from=epoch,
                             effective_to=None,
                         )
@@ -543,6 +557,10 @@ class PricingService:
         batch_discount_bps: int = 5000,
         long_context_threshold: int = 0,
         long_context_multiplier_bps: int = 20_000,
+        markup_bps: int = 0,
+        cogs_ratio_bps: int = 10_000,
+        byok_fee_bps: int = 500,
+        byok_flat_fee_usd: str = "0",
     ) -> PricingVersion:
         """Publish a new effective-dated price version, closing any open predecessor at `effective_from`."""
         if billing_mode not in VALID_BILLING_MODES:
@@ -553,6 +571,12 @@ class PricingService:
             raise InvalidRequestError("batch_discount_bps must be between 0 and 10000.")
         if long_context_threshold < 0 or long_context_multiplier_bps < 0:
             raise InvalidRequestError("long_context parameters must be non-negative.")
+        if markup_bps < 0:
+            raise InvalidRequestError("markup_bps must be non-negative.")
+        if cogs_ratio_bps < 0:
+            raise InvalidRequestError("cogs_ratio_bps must be non-negative.")
+        if not (0 <= byok_fee_bps <= 10_000):
+            raise InvalidRequestError("byok_fee_bps must be between 0 and 10000.")
 
         in_nanos = usd_per_mtok_to_nanos_per_token(input_usd_per_mtok)
         out_nanos = usd_per_mtok_to_nanos_per_token(output_usd_per_mtok)
@@ -568,6 +592,7 @@ class PricingService:
         aud_out_nanos = usd_per_minute_to_nanos_per_ms(audio_output_usd_per_minute)
         vid_nanos = usd_per_sec_to_nanos_per_ms(video_usd_per_second)
         emb_nanos = usd_per_mtok_to_nanos_per_token(embedding_usd_per_mtok)
+        byok_flat_nanos = usd_to_nanos(byok_flat_fee_usd)
 
         for label, rate_val in (
             ("input_usd_per_mtok", in_nanos),
@@ -584,6 +609,7 @@ class PricingService:
             ("audio_output_usd_per_minute", aud_out_nanos),
             ("video_usd_per_second", vid_nanos),
             ("embedding_usd_per_mtok", emb_nanos),
+            ("byok_flat_fee_usd", byok_flat_nanos),
         ):
             if rate_val < 0:
                 raise InvalidRequestError(f"{label} cannot be negative.")
@@ -644,6 +670,10 @@ class PricingService:
                 batch_discount_bps=batch_discount_bps,
                 long_context_threshold=long_context_threshold,
                 long_context_multiplier_bps=long_context_multiplier_bps,
+                markup_bps=markup_bps,
+                cogs_ratio_bps=cogs_ratio_bps,
+                byok_fee_bps=byok_fee_bps,
+                byok_flat_fee_nanos=byok_flat_nanos,
                 effective_from=eff,
                 effective_to=None,
             )
@@ -732,6 +762,19 @@ class PricingService:
             override = await self._resolve_active_override(org_id=org_id, model=model, ts=ts)
         return matched_pv, override, _to_token_rate(matched_pv, override)
 
+    async def resolve_rates_with_base(
+        self,
+        model: str,
+        event_timestamp: datetime,
+        *,
+        org_id: str | None = None,
+    ) -> tuple[PricingVersion, PricingOverride | None, TokenPricingRate, TokenPricingRate]:
+        pv, override, customer_rate = await self.resolve_rate_with_override(
+            model, event_timestamp, org_id=org_id
+        )
+        base_rate = customer_rate if override is None else _to_token_rate(pv, None)
+        return pv, override, customer_rate, base_rate
+
     async def resolve_rate(
         self,
         model: str,
@@ -764,6 +807,9 @@ class PricingService:
         video_usd_per_second: str | None = None,
         embedding_usd_per_mtok: str | None = None,
         batch_discount_bps: int | None = None,
+        markup_bps: int | None = None,
+        byok_fee_bps: int | None = None,
+        byok_flat_fee_usd: str | None = None,
         effective_from: datetime,
     ) -> PricingOverride:
         clean_model = model.strip() or "*"
@@ -771,6 +817,10 @@ class PricingService:
             raise InvalidRequestError("contract_discount_bps must be between 0 and 10000.")
         if batch_discount_bps is not None and not (0 <= batch_discount_bps <= 10_000):
             raise InvalidRequestError("batch_discount_bps must be between 0 and 10000.")
+        if markup_bps is not None and markup_bps < 0:
+            raise InvalidRequestError("markup_bps must be non-negative.")
+        if byok_fee_bps is not None and not (0 <= byok_fee_bps <= 10_000):
+            raise InvalidRequestError("byok_fee_bps must be between 0 and 10000.")
 
         def _opt_mtok(v: str | None, label: str) -> int | None:
             if v is None:
@@ -797,6 +847,7 @@ class PricingService:
         base_n = _opt_usd(request_base_usd, "request_base_usd")
         tool_n = _opt_usd(tool_call_usd, "tool_call_usd")
         img_unit_n = _opt_usd(image_usd_per_unit, "image_usd_per_unit")
+        byok_flat_n = _opt_usd(byok_flat_fee_usd, "byok_flat_fee_usd")
 
         comp_n = (
             usd_per_hour_to_nanos_per_ms(compute_usd_per_hour)
@@ -851,6 +902,9 @@ class PricingService:
                 vid_n,
                 emb_n,
                 batch_discount_bps,
+                markup_bps,
+                byok_fee_bps,
+                byok_flat_n,
             )
         )
         if contract_discount_bps == 0 and not has_any_rate:
@@ -922,6 +976,9 @@ class PricingService:
                 video_nanos_per_ms=vid_n,
                 embedding_nanos_per_token=emb_n,
                 batch_discount_bps=batch_discount_bps,
+                markup_bps=markup_bps,
+                byok_fee_bps=byok_fee_bps,
+                byok_flat_fee_nanos=byok_flat_n,
                 effective_from=eff,
                 effective_to=None,
             )
@@ -1114,15 +1171,16 @@ class PricingService:
         video_ms: int = 0,
         embedding_tokens: int = 0,
         is_batch: bool = False,
+        is_byok: bool = False,
         as_of: datetime | None = None,
         org_id: str | None = None,
     ) -> tuple[PricingVersion, UsageCostBreakdown]:
-        """Compute an exact pre-flight cost estimate (honoring org PricingOverride if `org_id` set)."""
+        """Compute an exact pre-flight cost, COGS & gross-margin estimate."""
         ts = _norm(as_of) or datetime.now(UTC)
         resolved_kpx = image_kilopixels + (
             megapixels_to_kilopixels(image_megapixels) if image_megapixels is not None else 0
         )
-        pv, rate = await self.resolve_rate(model, ts, org_id=org_id)
+        pv, _, rate, base_rate = await self.resolve_rates_with_base(model, ts, org_id=org_id)
         try:
             breakdown = compute_usage_cost(
                 rate,
@@ -1140,6 +1198,8 @@ class PricingService:
                 video_ms=video_ms,
                 embedding_tokens=embedding_tokens,
                 is_batch=is_batch,
+                is_byok=is_byok,
+                base_cogs_rate=base_rate,
             )
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc

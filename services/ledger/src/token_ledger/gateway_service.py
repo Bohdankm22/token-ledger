@@ -393,6 +393,15 @@ class GatewayService:
             metadata = loaded_meta
 
         now = datetime.now(UTC)
+        byok_hdr = (norm_headers.get("x-tokenledger-byok") or "").strip().lower()
+        has_byok_upstream_key = bool((norm_headers.get("x-upstream-api-key") or "").strip())
+        if byok_hdr in ("true", "1", "yes"):
+            is_byok = True
+        elif byok_hdr in ("false", "0", "no"):
+            is_byok = False
+        else:
+            is_byok = has_byok_upstream_key
+
         pv, _ = await self.pricing.resolve_rate(model, now, org_id=org_id)
 
         est_in = estimate_request_input_tokens(endpoint, payload)
@@ -427,6 +436,7 @@ class GatewayService:
                 input_tokens=est_in,
                 output_tokens=max_out,
                 compute_ms=est_compute_ms,
+                is_byok=is_byok,
                 as_of=now,
                 org_id=org_id,
             )
@@ -451,6 +461,7 @@ class GatewayService:
                 end_user_id=end_user_id,
                 agent_run_id=agent_run_id,
                 agent_run_limit_nanos=agent_run_limit_nanos,
+                is_byok=is_byok,
                 metadata=metadata,
                 now=now,
             )
@@ -488,6 +499,7 @@ class GatewayService:
                 end_user_id=end_user_id,
                 agent_run_id=agent_run_id,
                 agent_run_limit_nanos=agent_run_limit_nanos,
+                is_byok=is_byok,
                 metadata=metadata,
                 idem_base=idem_base,
                 est_in=est_in,
@@ -507,6 +519,7 @@ class GatewayService:
             end_user_id=end_user_id,
             agent_run_id=agent_run_id,
             agent_run_limit_nanos=agent_run_limit_nanos,
+            is_byok=is_byok,
             metadata=metadata,
             idem_base=idem_base,
             est_in=est_in,
@@ -528,6 +541,7 @@ class GatewayService:
         end_user_id: str | None,
         agent_run_id: str | None,
         agent_run_limit_nanos: int,
+        is_byok: bool,
         metadata: dict[str, Any] | None,
         idem_base: str,
         est_in: int,
@@ -604,6 +618,7 @@ class GatewayService:
             cache_read_input_tokens=usage.cache_read_input_tokens,
             embedding_tokens=usage.embedding_tokens,
             compute_ms=elapsed_ms,
+            is_byok=is_byok,
             hold_id=hold.id if hold is not None else None,
         )
 
@@ -612,6 +627,7 @@ class GatewayService:
             "X-TokenLedger-Event-Id": settlement.event.id,
             "X-TokenLedger-Cost-Nanos": str(settlement.event.computed_cost_nanos),
             "X-TokenLedger-Cost-Usd": nanos_to_usd_str(settlement.event.computed_cost_nanos),
+            "X-TokenLedger-Byok": "true" if is_byok else "false",
         }
         if hold is not None:
             resp_headers["X-TokenLedger-Hold-Id"] = hold.id
@@ -635,6 +651,7 @@ class GatewayService:
         end_user_id: str | None,
         agent_run_id: str | None,
         agent_run_limit_nanos: int,
+        is_byok: bool,
         metadata: dict[str, Any] | None,
         idem_base: str,
         est_in: int,
@@ -688,6 +705,7 @@ class GatewayService:
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
             "X-TokenLedger-Org-Id": org_id,
+            "X-TokenLedger-Byok": "true" if is_byok else "false",
         }
         if hold is not None:
             stream_headers["X-TokenLedger-Hold-Id"] = hold.id
@@ -812,6 +830,7 @@ class GatewayService:
                         cache_creation_input_tokens=usage.cache_creation_input_tokens,
                         cache_read_input_tokens=usage.cache_read_input_tokens,
                         compute_ms=elapsed_ms,
+                        is_byok=is_byok,
                         hold_id=hold.id if hold is not None else None,
                     )
                 )

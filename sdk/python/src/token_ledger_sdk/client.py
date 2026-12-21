@@ -157,6 +157,7 @@ class TokenLedgerClient:
         estimated_embedding_tokens: int = 0,
         tool_calls: int = 0,
         is_batch: bool = False,
+        is_byok: bool = False,
         provider: str | None = None,
         deployment: str | None = None,
         project_id: str | None = None,
@@ -201,6 +202,8 @@ class TokenLedgerClient:
             body["tool_calls"] = tool_calls
         if is_batch:
             body["is_batch"] = True
+        if is_byok:
+            body["is_byok"] = True
         if provider is not None:
             body["provider"] = provider
         if deployment is not None:
@@ -256,6 +259,7 @@ class TokenLedgerClient:
         video_ms: int = 0,
         embedding_tokens: int = 0,
         is_batch: bool = False,
+        is_byok: bool = False,
         as_of: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -274,6 +278,7 @@ class TokenLedgerClient:
             "video_ms": video_ms,
             "embedding_tokens": embedding_tokens,
             "is_batch": is_batch,
+            "is_byok": is_byok,
         }
         if org_id is not None:
             body["org_id"] = org_id
@@ -312,6 +317,9 @@ class TokenLedgerClient:
         video_usd_per_second: str | None = None,
         embedding_usd_per_mtok: str | None = None,
         batch_discount_bps: int | None = None,
+        markup_bps: int | None = None,
+        byok_fee_bps: int | None = None,
+        byok_flat_fee_usd: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
@@ -335,6 +343,9 @@ class TokenLedgerClient:
             ("video_usd_per_second", video_usd_per_second),
             ("embedding_usd_per_mtok", embedding_usd_per_mtok),
             ("batch_discount_bps", batch_discount_bps),
+            ("markup_bps", markup_bps),
+            ("byok_fee_bps", byok_fee_bps),
+            ("byok_flat_fee_usd", byok_flat_fee_usd),
         ):
             if val is not None:
                 body[key] = val
@@ -409,6 +420,38 @@ class TokenLedgerClient:
             params["agent_run_id"] = agent_run_id
         resp = await self._client.get(
             "/v1/usage/summary", params=params, headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_gross_margin_analytics(
+        self,
+        *,
+        group_by: str = "org",
+        org_id: str | None = None,
+        provider: str | None = None,
+        deployment: str | None = None,
+        project_id: str | None = None,
+        from_timestamp: str | None = None,
+        to_timestamp: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"group_by": group_by}
+        if org_id is not None:
+            params["org_id"] = org_id
+        if provider is not None:
+            params["provider"] = provider
+        if deployment is not None:
+            params["deployment"] = deployment
+        if project_id is not None:
+            params["project_id"] = project_id
+        if from_timestamp is not None:
+            params["from_timestamp"] = from_timestamp
+        if to_timestamp is not None:
+            params["to_timestamp"] = to_timestamp
+        resp = await self._client.get(
+            "/v1/finops/margins",
+            params=params,
+            headers=self._req_headers(),
         )
         resp.raise_for_status()
         return resp.json()

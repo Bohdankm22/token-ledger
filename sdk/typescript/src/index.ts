@@ -36,6 +36,7 @@ export {
   type CreateVolumeTiersParams,
   type CreateWebhookEndpointParams,
   type EstimateCostParams,
+  type GetGrossMarginAnalyticsParams,
   type GrantCreditsParams,
   type HoldResponse,
   type IngestUsagePayload,

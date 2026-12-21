@@ -77,7 +77,7 @@ flowchart LR
   - **Scope:** `models.py`, `pricing_service.py`, `metering_service.py`, `api.py`.
   - **Deliverables:** Support effective-dated per-organization `PricingOverride` contracts (negotiated enterprise token/GPU rates or custom discounts) and graduated volume tiers while maintaining deterministic historical pricing for late-arriving events.
 
-- [ ] **Day 10 — Upstream Provider COGS vs. Billed Revenue & Gross-Margin Double-Entry**
+- [x] **Day 10 — Upstream Provider COGS vs. Billed Revenue & Gross-Margin Double-Entry** ([#47](https://github.com/Bohdankm22/token-ledger/issues/47))
   - **Scope:** `models.py`, `ledger_service.py`, `pricing_service.py`, `metering_service.py`, `reconciliation_service.py`.
   - **Deliverables:** Track base upstream inference/GPU cost (`sys:inference_cogs` / `sys:provider_payable`) separately from customer price (`sys:usage_revenue`, supporting configurable markup basis points or BYOK platform fees), booking balanced COGS journal lines and exposing gross-margin analytics per tenant, provider, and deployment.
 

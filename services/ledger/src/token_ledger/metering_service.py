@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from token_ledger.attribution_service import (
     canonicalize_metadata,
@@ -42,6 +42,8 @@ from token_ledger.errors import (
 )
 from token_ledger.holds_service import HoldsService
 from token_ledger.ledger_service import (
+    SYS_INFERENCE_COGS,
+    SYS_PROVIDER_PAYABLE,
     SYS_USAGE_REVENUE,
     LedgerService,
     PostingLine,
@@ -49,11 +51,12 @@ from token_ledger.ledger_service import (
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import Organization, UsageEvent
+from token_ledger.models import CreditHold, Organization, UsageEvent
 from token_ledger.money import (
     BPS_DENOMINATOR,
     UsageCostBreakdown,
     apply_graduated_volume_discount,
+    compute_gross_margin_bps,
     compute_usage_cost,
     megapixels_to_kilopixels,
     nanos_to_usd_str,
@@ -66,6 +69,7 @@ from token_ledger.webhook_dispatcher import (
 )
 
 VALID_SUMMARY_GROUP_BY = ("model", "project", "end_user", "agent_run")
+VALID_MARGIN_GROUP_BY = ("org", "provider", "deployment", "model", "project")
 
 
 def _norm(dt: datetime | None) -> datetime:
@@ -95,6 +99,7 @@ def compute_payload_hash(
     video_ms: int = 0,
     embedding_tokens: int = 0,
     is_batch: bool = False,
+    is_byok: bool = False,
     hold_id: str | None = None,
     event_timestamp: datetime | None = None,
     deployment: str = "cloud-api",
@@ -129,6 +134,7 @@ def compute_payload_hash(
             "video_ms": video_ms,
             "embedding_tokens": embedding_tokens,
             "is_batch": is_batch,
+            "is_byok": is_byok,
             "hold_id": hold_id,
             "event_timestamp": _norm(event_timestamp).isoformat()
             if event_timestamp is not None
@@ -186,6 +192,7 @@ class MeteringService:
         video_ms: int = 0,
         embedding_tokens: int = 0,
         is_batch: bool = False,
+        is_byok: bool | None = None,
         hold_id: str | None = None,
         event_timestamp: datetime | None = None,
         deployment: str = "cloud-api",
@@ -223,6 +230,7 @@ class MeteringService:
             video_ms=video_ms,
             embedding_tokens=embedding_tokens,
             is_batch=is_batch,
+            is_byok=bool(is_byok),
             hold_id=hold_id,
             event_timestamp=event_timestamp,
             deployment=deployment,
@@ -233,8 +241,9 @@ class MeteringService:
             metadata_json=meta_json,
         )
 
-        # Resolve effective-dated rate + tenant enterprise PricingOverride before entering write lock
-        pv, override, rate = await self.pricing.resolve_rate_with_override(
+        # Resolve effective-dated rate + tenant enterprise PricingOverride + base upstream COGS rate
+        effective_is_byok = bool(is_byok)
+        pv, override, rate, base_rate = await self.pricing.resolve_rates_with_base(
             model, eff_ts, org_id=org_id
         )
         resolved_provider = provider or pv.provider
@@ -255,6 +264,8 @@ class MeteringService:
                 video_ms=video_ms,
                 embedding_tokens=embedding_tokens,
                 is_batch=is_batch,
+                is_byok=effective_is_byok,
+                base_cogs_rate=base_rate,
             )
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc
@@ -267,6 +278,8 @@ class MeteringService:
             org_held_account(org_id),
             org_postpaid_ar_account(org_id),
             SYS_USAGE_REVENUE,
+            SYS_INFERENCE_COGS,
+            SYS_PROVIDER_PAYABLE,
         ]
         if hold_id:
             lock_keys.append(hold_id)
@@ -299,8 +312,14 @@ class MeteringService:
                     replay_bd = replace(
                         pre_tier_breakdown,
                         total_nanos=existing.computed_cost_nanos,
+                        is_byok=existing.is_byok,
                         volume_discount_nanos=existing.volume_discount_nanos,
                         applied_discount_bps=existing.applied_discount_bps,
+                        upstream_cogs_nanos=existing.upstream_cogs_nanos,
+                        gross_margin_nanos=existing.gross_margin_nanos,
+                        gross_margin_bps=compute_gross_margin_bps(
+                            existing.computed_cost_nanos, existing.upstream_cogs_nanos
+                        ),
                     )
                     return MeteringResult(
                         event=existing, idempotent_replay=True, breakdown=replay_bd
@@ -309,6 +328,36 @@ class MeteringService:
                 org = await session.get(Organization, org_id)
                 if org is None:
                     raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+                if hold_id is not None:
+                    existing_hold = await session.get(CreditHold, hold_id)
+                    if existing_hold is not None:
+                        if is_byok is not None and is_byok != existing_hold.is_byok:
+                            raise InvalidRequestError(
+                                f"Usage event is_byok={is_byok} conflicts with hold is_byok={existing_hold.is_byok}."
+                            )
+                        if is_byok is None and existing_hold.is_byok and not effective_is_byok:
+                            effective_is_byok = True
+                            pre_tier_breakdown = compute_usage_cost(
+                                rate,
+                                input_tokens=input_tokens,
+                                output_tokens=output_tokens,
+                                reasoning_tokens=reasoning_tokens,
+                                cache_creation_input_tokens=cache_creation_input_tokens,
+                                cache_read_input_tokens=cache_read_input_tokens,
+                                compute_ms=compute_ms,
+                                tool_calls=tool_calls,
+                                image_count=image_count,
+                                image_kilopixels=resolved_kpx,
+                                audio_input_ms=audio_input_ms,
+                                audio_output_ms=audio_output_ms,
+                                video_ms=video_ms,
+                                embedding_tokens=embedding_tokens,
+                                is_batch=is_batch,
+                                is_byok=True,
+                                base_cogs_rate=base_rate,
+                            )
+                            breakdown = pre_tier_breakdown
 
                 vol_period, brackets = await self.pricing.get_active_volume_brackets_in_tx(
                     session, org_id=org_id, as_of=eff_ts
@@ -365,6 +414,10 @@ class MeteringService:
                         total_nanos=final_total,
                         volume_discount_nanos=vol_disc_nanos,
                         applied_discount_bps=combined_bps,
+                        gross_margin_nanos=final_total - pre_tier_breakdown.upstream_cogs_nanos,
+                        gross_margin_bps=compute_gross_margin_bps(
+                            final_total, pre_tier_breakdown.upstream_cogs_nanos
+                        ),
                     )
 
                 journal_id: str | None = None
@@ -373,6 +426,7 @@ class MeteringService:
                         session,
                         hold_id=hold_id,
                         actual_cost_nanos=breakdown.total_nanos,
+                        upstream_cogs_nanos=breakdown.upstream_cogs_nanos,
                         reference_id=request_id,
                         effective_at=eff_ts,
                         expected_org_id=org_id,
@@ -434,7 +488,29 @@ class MeteringService:
                     if breakdown.total_nanos == 0:
                         if org.is_frozen:
                             raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
-                        journal_id = None
+                        if breakdown.upstream_cogs_nanos > 0:
+                            cogs_entry = await self.ledger.post_entry_in_tx(
+                                session,
+                                entry_type="USAGE_COGS",
+                                description=f"AI upstream COGS (zero-revenue) {resolved_provider}/{model} ({deployment}) req={request_id}",
+                                org_id=org_id,
+                                reference_id=request_id,
+                                idempotency_key=f"usage:{idempotency_key}",
+                                effective_at=eff_ts,
+                                lines=[
+                                    PostingLine(
+                                        SYS_INFERENCE_COGS, "DEBIT", breakdown.upstream_cogs_nanos
+                                    ),
+                                    PostingLine(
+                                        SYS_PROVIDER_PAYABLE,
+                                        "CREDIT",
+                                        breakdown.upstream_cogs_nanos,
+                                    ),
+                                ],
+                            )
+                            journal_id = cogs_entry.id
+                        else:
+                            journal_id = None
                     else:
                         alloc = await self.credits.allocate_usage_funding_in_tx(
                             session,
@@ -456,6 +532,17 @@ class MeteringService:
                             lines.append(
                                 PostingLine(
                                     org_postpaid_ar_account(org_id), "DEBIT", alloc.postpaid_nanos
+                                )
+                            )
+                        if breakdown.upstream_cogs_nanos > 0:
+                            lines.append(
+                                PostingLine(
+                                    SYS_INFERENCE_COGS, "DEBIT", breakdown.upstream_cogs_nanos
+                                )
+                            )
+                            lines.append(
+                                PostingLine(
+                                    SYS_PROVIDER_PAYABLE, "CREDIT", breakdown.upstream_cogs_nanos
                                 )
                             )
 
@@ -504,9 +591,12 @@ class MeteringService:
                     video_ms=video_ms,
                     embedding_tokens=embedding_tokens,
                     is_batch=is_batch,
+                    is_byok=effective_is_byok,
                     applied_discount_bps=breakdown.applied_discount_bps,
                     volume_discount_nanos=vol_disc_nanos,
                     computed_cost_nanos=breakdown.total_nanos,
+                    upstream_cogs_nanos=breakdown.upstream_cogs_nanos,
+                    gross_margin_nanos=breakdown.gross_margin_nanos,
                     hold_id=hold_id,
                     journal_entry_id=journal_id,
                     event_timestamp=eff_ts,
@@ -596,6 +686,12 @@ class MeteringService:
             func.coalesce(func.sum(UsageEvent.video_ms), 0),
             func.coalesce(func.sum(UsageEvent.embedding_tokens), 0),
             func.coalesce(func.sum(UsageEvent.volume_discount_nanos), 0),
+            func.coalesce(func.sum(UsageEvent.upstream_cogs_nanos), 0),
+            func.coalesce(func.sum(UsageEvent.gross_margin_nanos), 0),
+            func.coalesce(
+                func.sum(case((UsageEvent.is_byok.is_(True), 1), else_=0)),
+                0,
+            ),
         )
 
         stmt = (
@@ -631,6 +727,9 @@ class MeteringService:
         tot_vid_ms = 0
         tot_emb_tok = 0
         tot_vol_disc = 0
+        tot_cogs = 0
+        tot_margin = 0
+        tot_byok = 0
         tot_cost = 0
 
         for row in rows:
@@ -651,6 +750,9 @@ class MeteringService:
             vid_ms = int(row[offset + 13] or 0)
             emb_tok = int(row[offset + 14] or 0)
             vol_disc = int(row[offset + 15] or 0)
+            cogs_nanos = int(row[offset + 16] or 0)
+            margin_nanos = int(row[offset + 17] or 0)
+            byok_cnt = int(row[offset + 18] or 0)
 
             tot_events += ev_count
             tot_in += in_tok
@@ -666,6 +768,9 @@ class MeteringService:
             tot_vid_ms += vid_ms
             tot_emb_tok += emb_tok
             tot_vol_disc += vol_disc
+            tot_cogs += cogs_nanos
+            tot_margin += margin_nanos
+            tot_byok += byok_cnt
             tot_cost += cost_nanos
 
             if group_by == "model":
@@ -701,9 +806,17 @@ class MeteringService:
                     "embedding_tokens": emb_tok,
                     "volume_discount_nanos": vol_disc,
                     "volume_discount_usd": nanos_to_usd_str(vol_disc),
+                    "byok_event_count": byok_cnt,
                     "total_cost_nanos": cost_nanos,
                     "total_cost_nanos_str": str(cost_nanos),
                     "total_cost_usd": nanos_to_usd_str(cost_nanos),
+                    "upstream_cogs_nanos": cogs_nanos,
+                    "upstream_cogs_nanos_str": str(cogs_nanos),
+                    "upstream_cogs_usd": nanos_to_usd_str(cogs_nanos),
+                    "gross_margin_nanos": margin_nanos,
+                    "gross_margin_nanos_str": str(margin_nanos),
+                    "gross_margin_usd": nanos_to_usd_str(margin_nanos),
+                    "gross_margin_bps": compute_gross_margin_bps(cost_nanos, cogs_nanos),
                 }
             )
 
@@ -713,6 +826,7 @@ class MeteringService:
             "groups": groups,
             "totals": {
                 "event_count": tot_events,
+                "byok_event_count": tot_byok,
                 "input_tokens": tot_in,
                 "output_tokens": tot_out,
                 "reasoning_tokens": tot_reas,
@@ -730,5 +844,180 @@ class MeteringService:
                 "total_cost_nanos": tot_cost,
                 "total_cost_nanos_str": str(tot_cost),
                 "total_cost_usd": nanos_to_usd_str(tot_cost),
+                "upstream_cogs_nanos": tot_cogs,
+                "upstream_cogs_nanos_str": str(tot_cogs),
+                "upstream_cogs_usd": nanos_to_usd_str(tot_cogs),
+                "gross_margin_nanos": tot_margin,
+                "gross_margin_nanos_str": str(tot_margin),
+                "gross_margin_usd": nanos_to_usd_str(tot_margin),
+                "gross_margin_bps": compute_gross_margin_bps(tot_cost, tot_cogs),
+            },
+        }
+
+    async def get_gross_margin_analytics(
+        self,
+        *,
+        group_by: str = "org",
+        org_id: str | None = None,
+        provider: str | None = None,
+        deployment: str | None = None,
+        project_id: str | None = None,
+        from_timestamp: datetime | None = None,
+        to_timestamp: datetime | None = None,
+    ) -> dict[str, object]:
+        """Aggregate revenue, upstream COGS, and GAAP gross margin by org, provider, deployment, model, or project."""
+        if group_by not in VALID_MARGIN_GROUP_BY:
+            raise InvalidRequestError(
+                f"Unsupported group_by '{group_by}'; expected one of {VALID_MARGIN_GROUP_BY}."
+            )
+
+        if group_by == "org":
+            dim_cols: tuple[Any, ...] = (UsageEvent.org_id,)
+        elif group_by == "provider":
+            dim_cols = (UsageEvent.provider,)
+        elif group_by == "deployment":
+            dim_cols = (UsageEvent.deployment,)
+        elif group_by == "model":
+            dim_cols = (UsageEvent.provider, UsageEvent.model, UsageEvent.deployment)
+        else:
+            dim_cols = (UsageEvent.org_id, UsageEvent.project_id)
+
+        rev_sum = func.coalesce(func.sum(UsageEvent.computed_cost_nanos), 0).label("rev")
+        cogs_sum = func.coalesce(func.sum(UsageEvent.upstream_cogs_nanos), 0).label("cogs")
+        margin_sum = func.coalesce(func.sum(UsageEvent.gross_margin_nanos), 0).label("margin")
+        vol_disc_sum = func.coalesce(func.sum(UsageEvent.volume_discount_nanos), 0).label(
+            "vol_disc"
+        )
+        ev_cnt = func.count(UsageEvent.id).label("cnt")
+        byok_cnt = func.coalesce(
+            func.sum(case((UsageEvent.is_byok.is_(True), 1), else_=0)),
+            0,
+        ).label("byok_cnt")
+        underwater_cnt = func.coalesce(
+            func.sum(case((UsageEvent.gross_margin_nanos < 0, 1), else_=0)),
+            0,
+        ).label("underwater_cnt")
+
+        stmt = (
+            select(
+                *dim_cols,
+                ev_cnt,
+                byok_cnt,
+                underwater_cnt,
+                rev_sum,
+                cogs_sum,
+                margin_sum,
+                vol_disc_sum,
+            )
+            .group_by(*dim_cols)
+            .order_by(rev_sum.desc(), cogs_sum.desc(), ev_cnt.desc())
+        )
+        if org_id is not None:
+            stmt = stmt.where(UsageEvent.org_id == org_id)
+        if provider is not None:
+            stmt = stmt.where(UsageEvent.provider == provider)
+        if deployment is not None:
+            stmt = stmt.where(UsageEvent.deployment == deployment)
+        if project_id is not None:
+            stmt = stmt.where(UsageEvent.project_id == project_id)
+        if from_timestamp is not None:
+            stmt = stmt.where(UsageEvent.event_timestamp >= _norm(from_timestamp))
+        if to_timestamp is not None:
+            stmt = stmt.where(UsageEvent.event_timestamp < _norm(to_timestamp))
+
+        async with self.db.session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        offset = len(dim_cols)
+        groups: list[dict[str, object]] = []
+        tot_events = 0
+        tot_byok = 0
+        tot_underwater = 0
+        tot_rev = 0
+        tot_cogs = 0
+        tot_margin = 0
+        tot_vol_disc = 0
+
+        for row in rows:
+            cnt_val = int(row[offset + 0] or 0)
+            byok_val = int(row[offset + 1] or 0)
+            under_val = int(row[offset + 2] or 0)
+            rev_val = int(row[offset + 3] or 0)
+            cogs_val = int(row[offset + 4] or 0)
+            margin_val = int(row[offset + 5] or 0)
+            vol_val = int(row[offset + 6] or 0)
+
+            tot_events += cnt_val
+            tot_byok += byok_val
+            tot_underwater += under_val
+            tot_rev += rev_val
+            tot_cogs += cogs_val
+            tot_margin += margin_val
+            tot_vol_disc += vol_val
+
+            if group_by == "org":
+                dim_dict: dict[str, object] = {"org_id": str(row[0])}
+            elif group_by == "provider":
+                dim_dict = {"provider": str(row[0])}
+            elif group_by == "deployment":
+                dim_dict = {"deployment": str(row[0])}
+            elif group_by == "model":
+                dim_dict = {
+                    "provider": str(row[0]),
+                    "model": str(row[1]),
+                    "deployment": str(row[2]),
+                }
+            else:
+                dim_dict = {
+                    "org_id": str(row[0]),
+                    "project_id": str(row[1]) if row[1] is not None else None,
+                }
+
+            groups.append(
+                {
+                    **dim_dict,
+                    "event_count": cnt_val,
+                    "byok_event_count": byok_val,
+                    "underwater_event_count": under_val,
+                    "revenue_nanos": rev_val,
+                    "revenue_nanos_str": str(rev_val),
+                    "revenue_usd": nanos_to_usd_str(rev_val),
+                    "upstream_cogs_nanos": cogs_val,
+                    "upstream_cogs_nanos_str": str(cogs_val),
+                    "upstream_cogs_usd": nanos_to_usd_str(cogs_val),
+                    "gross_margin_nanos": margin_val,
+                    "gross_margin_nanos_str": str(margin_val),
+                    "gross_margin_usd": nanos_to_usd_str(margin_val),
+                    "gross_margin_bps": compute_gross_margin_bps(rev_val, cogs_val),
+                    "volume_discount_nanos": vol_val,
+                    "volume_discount_usd": nanos_to_usd_str(vol_val),
+                }
+            )
+
+        return {
+            "group_by": group_by,
+            "filters": {
+                "org_id": org_id,
+                "provider": provider,
+                "deployment": deployment,
+                "project_id": project_id,
+            },
+            "groups": groups,
+            "totals": {
+                "event_count": tot_events,
+                "byok_event_count": tot_byok,
+                "underwater_event_count": tot_underwater,
+                "revenue_nanos": tot_rev,
+                "revenue_nanos_str": str(tot_rev),
+                "revenue_usd": nanos_to_usd_str(tot_rev),
+                "upstream_cogs_nanos": tot_cogs,
+                "upstream_cogs_nanos_str": str(tot_cogs),
+                "upstream_cogs_usd": nanos_to_usd_str(tot_cogs),
+                "gross_margin_nanos": tot_margin,
+                "gross_margin_nanos_str": str(tot_margin),
+                "gross_margin_usd": nanos_to_usd_str(tot_margin),
+                "gross_margin_bps": compute_gross_margin_bps(tot_rev, tot_cogs),
+                "volume_discount_nanos": tot_vol_disc,
+                "volume_discount_usd": nanos_to_usd_str(tot_vol_disc),
             },
         }

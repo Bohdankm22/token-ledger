@@ -221,11 +221,42 @@ function createMockLedgerFetch() {
         JSON.stringify({
           model: body?.["model"],
           org_id: body?.["org_id"] ?? null,
+          is_byok: body?.["is_byok"] ?? false,
           pricing_version_id: "pv_mock_1",
           pricing_override_id: body?.["org_id"] ? "po_ts_mock_1" : null,
-          estimated_cost_nanos: 300_000_000,
-          estimated_cost_nanos_str: "300000000",
-          estimated_cost_usd: "0.300000",
+          estimated_cost_nanos: body?.["is_byok"] ? 15_000_000 : 300_000_000,
+          estimated_cost_nanos_str: body?.["is_byok"] ? "15000000" : "300000000",
+          estimated_cost_usd: body?.["is_byok"] ? "0.015000" : "0.300000",
+          upstream_cogs_nanos: body?.["is_byok"] ? 0 : 200_000_000,
+          gross_margin_nanos: body?.["is_byok"] ? 15_000_000 : 100_000_000,
+          gross_margin_bps: body?.["is_byok"] ? 10_000 : 3333,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/finops/margins") {
+      return new Response(
+        JSON.stringify({
+          group_by: url.searchParams.get("group_by") ?? "org",
+          groups: [
+            {
+              org_id: "org_ent_ts",
+              event_count: 10,
+              byok_event_count: 3,
+              underwater_event_count: 0,
+              revenue_nanos: 1_250_000_000,
+              upstream_cogs_nanos: 1_000_000_000,
+              gross_margin_nanos: 250_000_000,
+              gross_margin_bps: 2000,
+            },
+          ],
+          totals: {
+            revenue_nanos: 1_250_000_000,
+            upstream_cogs_nanos: 1_000_000_000,
+            gross_margin_nanos: 250_000_000,
+            gross_margin_bps: 2000,
+          },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -669,6 +700,23 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     });
     expect(est.estimated_cost_nanos_bigint).toBe(300_000_000n);
     expect(est["pricing_override_id"]).toBe("po_ts_mock_1");
+
+    const byokEst = await ledger.estimateCost({
+      model: "gpt-4.1",
+      orgId: "org_ent_ts",
+      inputTokens: 100_000,
+      outputTokens: 50_000,
+      isByok: true,
+    });
+    expect(byokEst.estimated_cost_nanos_bigint).toBe(15_000_000n);
+    expect(byokEst["upstream_cogs_nanos"]).toBe(0);
+
+    const margins = await ledger.getGrossMarginAnalytics({
+      groupBy: "provider",
+      orgId: "org_ent_ts",
+    });
+    expect(margins["group_by"]).toBe("provider");
+    expect((margins["totals"] as Record<string, unknown>)["gross_margin_bps"]).toBe(2000);
   });
 });
 

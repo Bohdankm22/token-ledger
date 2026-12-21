@@ -84,10 +84,10 @@ Every billable state transition writes an immutable `journal_entries` header and
 
 ## Verified Test, Chaos & Benchmark Results
 
-All **66 automated tests** (**57 Python `pytest` + 9 TypeScript `Vitest`**) — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **effective-dated enterprise custom rate cards (`PricingOverride`) & progressive graduated volume discount tiers**, **multimodal AI metering (Whisper/Realtime audio ms, GPT-Image/Flux megapixels, Veo video ms & vector embeddings)**, **drop-in OpenAI-compatible HTTP/SSE billing reverse proxy (`/gateway/v1/*`)**, **zero-dependency `BigInt` TypeScript SDK & Vercel AI SDK streaming middleware**, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against **PostgreSQL 16**, **embedded SQLite WAL**, and **Node.js 22**:
+All **68 automated tests** (**59 Python `pytest` + 9 TypeScript `Vitest`**) — including a **500-concurrent hold+settle chaos storm** against a tight `$25.00` budget, **double-entry upstream inference COGS (`sys:inference_cogs` / `sys:provider_payable`), BYOK platform fees & GAAP gross-margin FinOps analytics**, **effective-dated enterprise custom rate cards (`PricingOverride`) & progressive graduated volume discount tiers**, **multimodal AI metering (Whisper/Realtime audio ms, GPT-Image/Flux megapixels, Veo video ms & vector embeddings)**, **drop-in OpenAI-compatible HTTP/SSE billing reverse proxy (`/gateway/v1/*`)**, **zero-dependency `BigInt` TypeScript SDK & Vercel AI SDK streaming middleware**, **HMAC-SHA256 signed outbound FinOps & governance webhooks with exponential backoff**, **rolling & calendar UTC periodic budget policies & token/request velocity caps**, **hierarchical project & runaway agent-run circuit breakers**, **scoped multi-tenant RBAC & org isolation suites**, **multi-provider & OSS GPU billing suites**, **cross-provider token double-charge prevention**, **cloud DSN portability**, **live concurrent snapshot reconciliation**, **DB append-only trigger proofs**, and **Hypothesis property-based proofs** — run in CI against **PostgreSQL 16**, **embedded SQLite WAL**, and **Node.js 22**:
 
 ```text
-57 pytest passed + 9 Vitest passed (0 warnings, 0 ruff/tsc errors, clean Next.js 15 standalone build)
+59 pytest passed + 9 Vitest passed (0 warnings, 0 ruff/tsc errors, clean Next.js 15 standalone build)
   ✓ test_multi_provider_frontier_oss_gpu_and_zero_cost_ollama_lifecycle
   ✓ test_extract_usage_prevents_double_charging_across_openai_gemini_ollama_and_anthropic
   ✓ test_metered_openai_and_vllm_streaming_and_responses_end_to_end
@@ -284,7 +284,7 @@ token-ledger/
 ├── services/ledger/          # FastAPI + SQLAlchemy 2.0 async double-entry ledger (token + GPU billing)
 │   ├── migrations/           # PostgreSQL 16 DDL (triggers, CHECK constraints, fillfactor)
 │   ├── src/token_ledger/     # money, db, ledger, credits, holds, pricing, metering, stripe, recon
-│   ├── tests/                # 57 unit, RBAC, rate-card, multimodal, SDK, chaos & Hypothesis tests
+│   ├── tests/                # 59 unit, RBAC, COGS/margin, rate-card, multimodal, SDK & chaos tests
 │   └── benchmarks/           # End-to-end hold+settle throughput & latency benchmark
 ├── sdk/python/               # Universal SDK: OpenAI/vLLM, Gemini, Anthropic, Ollama & custom GPU + DLQ
 ├── apps/console/             # Next.js 15 standalone Console, /api/ledger runtime proxy & FinOps UI

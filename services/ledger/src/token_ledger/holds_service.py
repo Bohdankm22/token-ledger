@@ -39,6 +39,8 @@ from token_ledger.errors import (
     VelocityLimitExceededError,
 )
 from token_ledger.ledger_service import (
+    SYS_INFERENCE_COGS,
+    SYS_PROVIDER_PAYABLE,
     SYS_USAGE_REVENUE,
     LedgerService,
     PostingLine,
@@ -95,6 +97,7 @@ class HoldsService:
         agent_run_id: str | None = None,
         agent_run_limit_nanos: int = 0,
         estimated_tokens: int = 0,
+        is_byok: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> CreditHold:
         if estimated_max_nanos <= 0:
@@ -232,6 +235,7 @@ class HoldsService:
                     model=model,
                     provider=provider,
                     deployment=deployment,
+                    is_byok=is_byok,
                     estimated_tokens=estimated_tokens,
                     held_nanos=estimated_max_nanos,
                     held_prepaid_nanos=held_prepaid_nanos,
@@ -284,13 +288,16 @@ class HoldsService:
         *,
         hold_id: str,
         actual_cost_nanos: int,
+        upstream_cogs_nanos: int = 0,
         reference_id: str,
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
     ) -> tuple[CreditHold, str | None]:
-        """Atomically settle an ACTIVE hold inside an existing transaction."""
-        if actual_cost_nanos < 0:
-            raise InvalidRequestError("actual_cost_nanos cannot be negative")
+        """Atomically settle an ACTIVE hold (and accrue any upstream COGS) inside an existing tx."""
+        if actual_cost_nanos < 0 or upstream_cogs_nanos < 0:
+            raise InvalidRequestError(
+                "actual_cost_nanos and upstream_cogs_nanos cannot be negative"
+            )
 
         ts = _norm(effective_at) if effective_at is not None else _utcnow()
         stmt = select(CreditHold).where(CreditHold.id == hold_id)
@@ -315,19 +322,23 @@ class HoldsService:
 
         if actual_cost_nanos == 0:
             journal_id: str | None = None
+            zero_lines: list[PostingLine] = []
             if hold.held_prepaid_nanos > 0:
+                zero_lines.append(PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos))
+                zero_lines.append(PostingLine(prepaid_acc_id, "CREDIT", hold.held_prepaid_nanos))
+            if upstream_cogs_nanos > 0:
+                zero_lines.append(PostingLine(SYS_INFERENCE_COGS, "DEBIT", upstream_cogs_nanos))
+                zero_lines.append(PostingLine(SYS_PROVIDER_PAYABLE, "CREDIT", upstream_cogs_nanos))
+            if zero_lines:
                 entry = await self.ledger.post_entry_in_tx(
                     session,
                     entry_type="CREDIT_HOLD_SETTLE_ZERO",
-                    description=f"Zero-cost settlement release for hold {hold.id}",
+                    description=f"Zero-revenue settlement for hold {hold.id} (cogs={upstream_cogs_nanos})",
                     org_id=org_id,
                     reference_id=reference_id,
                     idempotency_key=f"hold_settle:{hold.id}",
                     effective_at=ts,
-                    lines=[
-                        PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos),
-                        PostingLine(prepaid_acc_id, "CREDIT", hold.held_prepaid_nanos),
-                    ],
+                    lines=zero_lines,
                 )
                 journal_id = entry.id
             hold.settled_nanos = 0
@@ -372,6 +383,9 @@ class HoldsService:
 
         if alloc.postpaid_nanos > 0:
             lines.append(PostingLine(postpaid_acc_id, "DEBIT", alloc.postpaid_nanos))
+        if upstream_cogs_nanos > 0:
+            lines.append(PostingLine(SYS_INFERENCE_COGS, "DEBIT", upstream_cogs_nanos))
+            lines.append(PostingLine(SYS_PROVIDER_PAYABLE, "CREDIT", upstream_cogs_nanos))
 
         entry = await self.ledger.post_entry_in_tx(
             session,
@@ -403,6 +417,7 @@ class HoldsService:
         *,
         hold_id: str,
         actual_cost_nanos: int,
+        upstream_cogs_nanos: int = 0,
         reference_id: str = "manual_settlement",
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
@@ -422,12 +437,15 @@ class HoldsService:
             org_held_account(org_id),
             org_postpaid_ar_account(org_id),
             SYS_USAGE_REVENUE,
+            SYS_INFERENCE_COGS,
+            SYS_PROVIDER_PAYABLE,
         ]
         async with self.db.transaction(lock_keys=lock_keys) as session:
             hold, _ = await self.settle_hold_in_tx(
                 session,
                 hold_id=hold_id,
                 actual_cost_nanos=actual_cost_nanos,
+                upstream_cogs_nanos=upstream_cogs_nanos,
                 reference_id=reference_id,
                 effective_at=effective_at,
                 expected_org_id=expected_org_id,

@@ -39,7 +39,11 @@ from token_ledger.errors import (
 )
 from token_ledger.gateway_service import GatewayService
 from token_ledger.holds_service import HoldsService
-from token_ledger.ledger_service import LedgerService
+from token_ledger.ledger_service import (
+    SYS_INFERENCE_COGS,
+    SYS_PROVIDER_PAYABLE,
+    LedgerService,
+)
 from token_ledger.metering_service import MeteringService
 from token_ledger.models import (
     CreditGrant,
@@ -53,7 +57,12 @@ from token_ledger.models import (
     UsageEvent,
     VolumeDiscountTier,
 )
-from token_ledger.money import NANO_PER_CENT, nanos_to_usd_str, usd_to_nanos
+from token_ledger.money import (
+    NANO_PER_CENT,
+    compute_gross_margin_bps,
+    nanos_to_usd_str,
+    usd_to_nanos,
+)
 from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
@@ -139,6 +148,9 @@ def _serialize_pricing_override(po: PricingOverride) -> dict[str, object]:
         "video_nanos_per_ms": po.video_nanos_per_ms,
         "embedding_nanos_per_token": po.embedding_nanos_per_token,
         "batch_discount_bps": po.batch_discount_bps,
+        "markup_bps": po.markup_bps,
+        "byok_fee_bps": po.byok_fee_bps,
+        "byok_flat_fee_nanos": po.byok_flat_fee_nanos,
         "effective_from": po.effective_from.isoformat(),
         "effective_to": po.effective_to.isoformat() if po.effective_to else None,
         "created_at": po.created_at.isoformat(),
@@ -882,6 +894,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 video_ms=body.estimated_video_ms,
                 embedding_tokens=body.estimated_embedding_tokens,
                 is_batch=body.is_batch,
+                is_byok=body.is_byok,
                 org_id=body.org_id,
             )
             estimated_nanos = est.total_nanos
@@ -917,6 +930,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             agent_run_id=body.agent_run_id,
             agent_run_limit_nanos=agent_run_limit_nanos,
             estimated_tokens=estimated_tokens,
+            is_byok=body.is_byok,
             metadata=body.metadata,
         )
         return {
@@ -927,6 +941,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "agent_run_id": hold.agent_run_id,
             "agent_run_limit_nanos": hold.agent_run_limit_nanos,
             "estimated_tokens": hold.estimated_tokens,
+            "is_byok": hold.is_byok,
             "metadata": parse_metadata(hold.metadata_json),
             "model": hold.model,
             "provider": hold.provider,
@@ -1009,6 +1024,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "agent_run_id": h.agent_run_id,
                     "agent_run_limit_nanos": h.agent_run_limit_nanos,
                     "estimated_tokens": h.estimated_tokens,
+                    "is_byok": h.is_byok,
                     "metadata": parse_metadata(h.metadata_json),
                     "model": h.model,
                     "provider": h.provider,
@@ -1036,7 +1052,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
     # --- Pricing & Usage Metering ---
     @app.get("/v1/pricing")
     async def list_pricing(request: Request) -> dict[str, object]:
-        _principal(request).require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ, SCOPE_HOLDS_WRITE, SCOPE_USAGE_WRITE)
         versions = await container.pricing.list_versions()
         return {
             "pricing_versions": [
@@ -1062,6 +1079,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "batch_discount_bps": v.batch_discount_bps,
                     "long_context_threshold": v.long_context_threshold,
                     "long_context_multiplier_bps": v.long_context_multiplier_bps,
+                    "markup_bps": v.markup_bps,
+                    "byok_fee_bps": v.byok_fee_bps,
+                    "byok_flat_fee_nanos": v.byok_flat_fee_nanos,
+                    **({"cogs_ratio_bps": v.cogs_ratio_bps} if p.is_admin else {}),
                     "effective_from": v.effective_from.isoformat(),
                     "effective_to": v.effective_to.isoformat() if v.effective_to else None,
                 }
@@ -1093,6 +1114,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             batch_discount_bps=body.batch_discount_bps,
             long_context_threshold=body.long_context_threshold,
             long_context_multiplier_bps=body.long_context_multiplier_bps,
+            markup_bps=body.markup_bps,
+            cogs_ratio_bps=body.cogs_ratio_bps,
+            byok_fee_bps=body.byok_fee_bps,
+            byok_flat_fee_usd=body.byok_flat_fee_usd,
             effective_from=body.effective_from,
         )
         return {
@@ -1100,6 +1125,10 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "model": pv.model,
             "provider": pv.provider,
             "billing_mode": pv.billing_mode,
+            "markup_bps": pv.markup_bps,
+            "cogs_ratio_bps": pv.cogs_ratio_bps,
+            "byok_fee_bps": pv.byok_fee_bps,
+            "byok_flat_fee_nanos": pv.byok_flat_fee_nanos,
             "effective_from": pv.effective_from.isoformat(),
         }
 
@@ -1130,6 +1159,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             video_usd_per_second=body.video_usd_per_second,
             embedding_usd_per_mtok=body.embedding_usd_per_mtok,
             batch_discount_bps=body.batch_discount_bps,
+            markup_bps=body.markup_bps,
+            byok_fee_bps=body.byok_fee_bps,
+            byok_flat_fee_usd=body.byok_flat_fee_usd,
             effective_from=body.effective_from,
         )
         return _serialize_pricing_override(po)
@@ -1234,8 +1266,22 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             video_ms=body.video_ms,
             embedding_tokens=body.embedding_tokens,
             is_batch=body.is_batch,
+            is_byok=body.is_byok,
             as_of=body.as_of,
             org_id=effective_org,
+        )
+        admin_margin_fields = (
+            {
+                "upstream_cogs_nanos": bd.upstream_cogs_nanos,
+                "upstream_cogs_nanos_str": str(bd.upstream_cogs_nanos),
+                "upstream_cogs_usd": nanos_to_usd_str(bd.upstream_cogs_nanos),
+                "gross_margin_nanos": bd.gross_margin_nanos,
+                "gross_margin_nanos_str": str(bd.gross_margin_nanos),
+                "gross_margin_usd": nanos_to_usd_str(bd.gross_margin_nanos),
+                "gross_margin_bps": bd.gross_margin_bps,
+            }
+            if p.is_admin
+            else {}
         )
         return {
             "model": pv.model,
@@ -1244,9 +1290,11 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "pricing_version_id": pv.id,
             "pricing_override_id": bd.pricing_override_id,
             "org_id": effective_org,
+            "is_byok": bd.is_byok,
             "estimated_cost_nanos": bd.total_nanos,
             "estimated_cost_nanos_str": str(bd.total_nanos),
             "estimated_cost_usd": nanos_to_usd_str(bd.total_nanos),
+            **admin_margin_fields,
             "breakdown": {
                 "input_nanos": bd.input_nanos,
                 "output_nanos": bd.output_nanos,
@@ -1261,6 +1309,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "audio_output_nanos": bd.audio_output_nanos,
                 "video_nanos": bd.video_nanos,
                 "embedding_nanos": bd.embedding_nanos,
+                "markup_nanos": bd.markup_nanos,
+                "byok_fee_nanos": bd.byok_fee_nanos,
                 "contract_discount_nanos": bd.contract_discount_nanos,
                 "applied_discount_bps": bd.applied_discount_bps,
                 "long_context_applied": bd.long_context_applied,
@@ -1305,8 +1355,24 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             video_ms=body.video_ms,
             embedding_tokens=body.embedding_tokens,
             is_batch=body.is_batch,
+            is_byok=body.is_byok,
             hold_id=body.hold_id,
             event_timestamp=body.event_timestamp,
+        )
+        ev_admin_margin = (
+            {
+                "upstream_cogs_nanos": res.event.upstream_cogs_nanos,
+                "upstream_cogs_nanos_str": str(res.event.upstream_cogs_nanos),
+                "upstream_cogs_usd": nanos_to_usd_str(res.event.upstream_cogs_nanos),
+                "gross_margin_nanos": res.event.gross_margin_nanos,
+                "gross_margin_nanos_str": str(res.event.gross_margin_nanos),
+                "gross_margin_usd": nanos_to_usd_str(res.event.gross_margin_nanos),
+                "gross_margin_bps": compute_gross_margin_bps(
+                    res.event.computed_cost_nanos, res.event.upstream_cogs_nanos
+                ),
+            }
+            if p.is_admin
+            else {}
         )
         return {
             "event_id": res.event.id,
@@ -1319,6 +1385,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "model": res.event.model,
             "provider": res.event.provider,
             "deployment": res.event.deployment,
+            "is_byok": res.event.is_byok,
             "pricing_version_id": res.event.pricing_version_id,
             "pricing_override_id": res.event.pricing_override_id,
             "applied_discount_bps": res.event.applied_discount_bps,
@@ -1333,9 +1400,32 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "computed_cost_nanos": res.event.computed_cost_nanos,
             "computed_cost_nanos_str": str(res.event.computed_cost_nanos),
             "computed_cost_usd": nanos_to_usd_str(res.event.computed_cost_nanos),
+            **ev_admin_margin,
             "journal_entry_id": res.event.journal_entry_id,
             "hold_id": res.event.hold_id,
         }
+
+    @app.get("/v1/finops/margins")
+    async def get_finops_gross_margins(
+        request: Request,
+        group_by: str = Query(default="org", pattern="^(org|provider|deployment|model|project)$"),
+        org_id: str | None = None,
+        provider: str | None = None,
+        deployment: str | None = None,
+        project_id: str | None = None,
+        from_timestamp: datetime | None = None,
+        to_timestamp: datetime | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        return await container.metering.get_gross_margin_analytics(
+            group_by=group_by,
+            org_id=org_id,
+            provider=provider,
+            deployment=deployment,
+            project_id=project_id,
+            from_timestamp=from_timestamp,
+            to_timestamp=to_timestamp,
+        )
 
     @app.get("/v1/usage/summary")
     async def get_usage_summary(
@@ -1349,13 +1439,33 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         p = _principal(request)
         p.require_scope(SCOPE_ORG_READ)
         effective_org = p.effective_org_filter(org_id)
-        return await container.metering.get_usage_summary(
+        summary = await container.metering.get_usage_summary(
             org_id=effective_org,
             project_id=project_id,
             end_user_id=end_user_id,
             agent_run_id=agent_run_id,
             group_by=group_by,
         )
+        if not p.is_admin:
+            margin_keys = {
+                "upstream_cogs_nanos",
+                "upstream_cogs_nanos_str",
+                "upstream_cogs_usd",
+                "gross_margin_nanos",
+                "gross_margin_nanos_str",
+                "gross_margin_usd",
+                "gross_margin_bps",
+            }
+            summary["groups"] = [
+                {k: v for k, v in grp.items() if k not in margin_keys}
+                for grp in summary["groups"]  # type: ignore[union-attr]
+            ]
+            summary["totals"] = {
+                k: v
+                for k, v in summary["totals"].items()  # type: ignore[union-attr]
+                if k not in margin_keys
+            }
+        return summary
 
     @app.get("/v1/usage/events")
     async def list_usage_events(
@@ -1425,9 +1535,25 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "video_ms": ev.video_ms,
                     "embedding_tokens": ev.embedding_tokens,
                     "is_batch": ev.is_batch,
+                    "is_byok": ev.is_byok,
                     "computed_cost_nanos": ev.computed_cost_nanos,
                     "computed_cost_nanos_str": str(ev.computed_cost_nanos),
                     "computed_cost_usd": nanos_to_usd_str(ev.computed_cost_nanos),
+                    **(
+                        {
+                            "upstream_cogs_nanos": ev.upstream_cogs_nanos,
+                            "upstream_cogs_nanos_str": str(ev.upstream_cogs_nanos),
+                            "upstream_cogs_usd": nanos_to_usd_str(ev.upstream_cogs_nanos),
+                            "gross_margin_nanos": ev.gross_margin_nanos,
+                            "gross_margin_nanos_str": str(ev.gross_margin_nanos),
+                            "gross_margin_usd": nanos_to_usd_str(ev.gross_margin_nanos),
+                            "gross_margin_bps": compute_gross_margin_bps(
+                                ev.computed_cost_nanos, ev.upstream_cogs_nanos
+                            ),
+                        }
+                        if p.is_admin
+                        else {}
+                    ),
                     "hold_id": ev.hold_id,
                     "journal_entry_id": ev.journal_entry_id,
                     "event_timestamp": ev.event_timestamp.isoformat(),
@@ -1514,6 +1640,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "status": rep.run.status,
             "ledger_invariant_ok": rep.run.ledger_invariant_ok,
             "usage_vs_ledger_diff_nanos": rep.run.usage_vs_ledger_diff_nanos,
+            "cogs_vs_ledger_diff_nanos": rep.run.cogs_vs_ledger_diff_nanos,
             "stripe_vs_ledger_diff_nanos": rep.run.stripe_vs_ledger_diff_nanos,
             "active_holds_diff_nanos": rep.run.active_holds_diff_nanos,
             "grant_backing_diff_nanos": rep.run.grant_backing_diff_nanos,
@@ -1534,6 +1661,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                     "status": r.status,
                     "ledger_invariant_ok": r.ledger_invariant_ok,
                     "usage_vs_ledger_diff_nanos": r.usage_vs_ledger_diff_nanos,
+                    "cogs_vs_ledger_diff_nanos": r.cogs_vs_ledger_diff_nanos,
                     "stripe_vs_ledger_diff_nanos": r.stripe_vs_ledger_diff_nanos,
                     "active_holds_diff_nanos": r.active_holds_diff_nanos,
                     "grant_backing_diff_nanos": r.grant_backing_diff_nanos,
@@ -1563,6 +1691,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
             if effective_org:
                 stmt = stmt.where(JournalEntry.org_id == effective_org)
+            if not p.is_admin:
+                stmt = stmt.where(JournalEntry.entry_type != "USAGE_COGS")
             entries = (await session.execute(stmt)).scalars().all()
             e_ids = [e.id for e in entries]
             lines = (
@@ -1578,6 +1708,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             )
         lines_by_je: dict[str, list[dict[str, object]]] = {}
         for ln in lines:
+            if not p.is_admin and ln.account_id in (SYS_INFERENCE_COGS, SYS_PROVIDER_PAYABLE):
+                continue
             lines_by_je.setdefault(ln.journal_entry_id, []).append(
                 {
                     "account_id": ln.account_id,

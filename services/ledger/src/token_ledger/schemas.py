@@ -40,6 +40,7 @@ class PlaceHoldRequest(BaseModel):
     estimated_embedding_tokens: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
     is_batch: bool = False
+    is_byok: bool = False
     provider: str | None = None
     deployment: str | None = None
     project_id: str | None = None
@@ -74,6 +75,7 @@ class EstimateCostRequest(BaseModel):
     video_ms: int = Field(default=0, ge=0)
     embedding_tokens: int = Field(default=0, ge=0)
     is_batch: bool = False
+    is_byok: bool = False
     as_of: datetime | None = None
 
 
@@ -104,6 +106,7 @@ class IngestUsageRequest(BaseModel):
     video_ms: int = Field(default=0, ge=0)
     embedding_tokens: int = Field(default=0, ge=0)
     is_batch: bool = False
+    is_byok: bool | None = None
     hold_id: str | None = None
     event_timestamp: datetime | None = None
 
@@ -131,6 +134,10 @@ class PublishPricingRequest(BaseModel):
     batch_discount_bps: int = Field(5000, ge=0, le=10000)
     long_context_threshold: int = Field(0, ge=0)
     long_context_multiplier_bps: int = Field(20_000, ge=0)
+    markup_bps: int = Field(0, ge=0)
+    cogs_ratio_bps: int = Field(10_000, ge=0)
+    byok_fee_bps: int = Field(500, ge=0, le=10000)
+    byok_flat_fee_usd: str = "0"
     effective_from: datetime
 
 
@@ -153,6 +160,9 @@ class PublishPricingOverrideRequest(BaseModel):
     video_usd_per_second: str | None = None
     embedding_usd_per_mtok: str | None = None
     batch_discount_bps: int | None = Field(default=None, ge=0, le=10000)
+    markup_bps: int | None = Field(default=None, ge=0)
+    byok_fee_bps: int | None = Field(default=None, ge=0, le=10000)
+    byok_flat_fee_usd: str | None = None
     effective_from: datetime
 
 

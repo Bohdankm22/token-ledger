@@ -91,6 +91,7 @@ export interface PlaceHoldParams {
   estimatedEmbeddingTokens?: number;
   toolCalls?: number;
   isBatch?: boolean;
+  isByok?: boolean;
   provider?: string;
   deployment?: string;
   projectId?: string;
@@ -151,6 +152,7 @@ export interface IngestUsagePayload {
   video_ms?: number;
   embedding_tokens?: number;
   is_batch?: boolean;
+  is_byok?: boolean;
   hold_id?: string | null;
   event_timestamp?: string;
 }
@@ -166,6 +168,7 @@ export interface IngestUsageResponse {
   model: string;
   provider: string;
   deployment: string;
+  is_byok?: boolean;
   pricing_version_id: string;
   pricing_override_id?: string | null;
   applied_discount_bps?: number;
@@ -175,6 +178,13 @@ export interface IngestUsageResponse {
   computed_cost_nanos_str: string;
   computed_cost_nanos_bigint: bigint;
   computed_cost_usd: string;
+  upstream_cogs_nanos?: number;
+  upstream_cogs_nanos_str?: string;
+  upstream_cogs_usd?: string;
+  gross_margin_nanos?: number;
+  gross_margin_nanos_str?: string;
+  gross_margin_usd?: string;
+  gross_margin_bps?: number;
   journal_entry_id: string | null;
   hold_id: string | null;
 }
@@ -197,6 +207,7 @@ export interface EstimateCostParams {
   videoMs?: number;
   embeddingTokens?: number;
   isBatch?: boolean;
+  isByok?: boolean;
   asOf?: string;
 }
 
@@ -221,6 +232,9 @@ export interface CreatePricingOverrideParams {
   videoUsdPerSecond?: string;
   embeddingUsdPerMtok?: string;
   batchDiscountBps?: number;
+  markupBps?: number;
+  byokFeeBps?: number;
+  byokFlatFeeUsd?: string;
 }
 
 export interface VolumeTierSpec {
@@ -233,6 +247,16 @@ export interface CreateVolumeTiersParams {
   effectiveFrom: string;
   periodType?: "DAILY" | "MONTHLY";
   orgId?: string;
+}
+
+export interface GetGrossMarginAnalyticsParams {
+  groupBy?: "org" | "provider" | "deployment" | "model" | "project";
+  orgId?: string;
+  provider?: string;
+  deployment?: string;
+  projectId?: string;
+  fromTimestamp?: string;
+  toTimestamp?: string;
 }
 
 export class TokenLedgerClient {
@@ -473,6 +497,7 @@ export class TokenLedgerClient {
       estimated_embedding_tokens: params.estimatedEmbeddingTokens ?? 0,
       tool_calls: params.toolCalls ?? 0,
       is_batch: params.isBatch ?? false,
+      is_byok: params.isByok ?? false,
       idempotency_key: params.idempotencyKey,
     };
     if (params.estimatedImageMegapixels !== undefined)
@@ -530,6 +555,7 @@ export class TokenLedgerClient {
         video_ms: params.videoMs ?? 0,
         embedding_tokens: params.embeddingTokens ?? 0,
         is_batch: params.isBatch ?? false,
+        is_byok: params.isByok ?? false,
         as_of: params.asOf,
       },
     });
@@ -576,6 +602,9 @@ export class TokenLedgerClient {
     if (params.embeddingUsdPerMtok !== undefined)
       body["embedding_usd_per_mtok"] = params.embeddingUsdPerMtok;
     if (params.batchDiscountBps !== undefined) body["batch_discount_bps"] = params.batchDiscountBps;
+    if (params.markupBps !== undefined) body["markup_bps"] = params.markupBps;
+    if (params.byokFeeBps !== undefined) body["byok_fee_bps"] = params.byokFeeBps;
+    if (params.byokFlatFeeUsd !== undefined) body["byok_flat_fee_usd"] = params.byokFlatFeeUsd;
     return this.request("POST", `/v1/orgs/${encodeURIComponent(params.orgId)}/pricing-overrides`, {
       body,
     });
@@ -605,6 +634,22 @@ export class TokenLedgerClient {
       ? `/v1/orgs/${encodeURIComponent(orgId)}/volume-tiers`
       : "/v1/pricing/volume-tiers";
     return this.request("GET", path);
+  }
+
+  public async getGrossMarginAnalytics(
+    params?: GetGrossMarginAnalyticsParams,
+  ): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/finops/margins", {
+      query: {
+        group_by: params?.groupBy ?? "org",
+        org_id: params?.orgId,
+        provider: params?.provider,
+        deployment: params?.deployment,
+        project_id: params?.projectId,
+        from_timestamp: params?.fromTimestamp,
+        to_timestamp: params?.toTimestamp,
+      },
+    });
   }
 
   public async ingestUsage(payload: IngestUsagePayload): Promise<IngestUsageResponse> {
