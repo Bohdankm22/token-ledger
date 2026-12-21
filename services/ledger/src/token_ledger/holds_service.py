@@ -39,9 +39,6 @@ from token_ledger.errors import (
     VelocityLimitExceededError,
 )
 from token_ledger.ledger_service import (
-    SYS_INFERENCE_COGS,
-    SYS_PROVIDER_PAYABLE,
-    SYS_USAGE_REVENUE,
     LedgerService,
     PostingLine,
     org_held_account,
@@ -290,6 +287,7 @@ class HoldsService:
         actual_cost_nanos: int,
         upstream_cogs_nanos: int = 0,
         reference_id: str,
+        routing_key: str | None = None,
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
     ) -> tuple[CreditHold, str | None]:
@@ -319,6 +317,8 @@ class HoldsService:
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
         postpaid_acc_id = org_postpaid_ar_account(org_id)
+        eff_routing_key = routing_key or hold.idempotency_key or reference_id or hold_id
+        rev_acc_id, cogs_acc_id, payable_acc_id = self.ledger.usage_shard_accounts(eff_routing_key)
 
         if actual_cost_nanos == 0:
             journal_id: str | None = None
@@ -327,8 +327,8 @@ class HoldsService:
                 zero_lines.append(PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos))
                 zero_lines.append(PostingLine(prepaid_acc_id, "CREDIT", hold.held_prepaid_nanos))
             if upstream_cogs_nanos > 0:
-                zero_lines.append(PostingLine(SYS_INFERENCE_COGS, "DEBIT", upstream_cogs_nanos))
-                zero_lines.append(PostingLine(SYS_PROVIDER_PAYABLE, "CREDIT", upstream_cogs_nanos))
+                zero_lines.append(PostingLine(cogs_acc_id, "DEBIT", upstream_cogs_nanos))
+                zero_lines.append(PostingLine(payable_acc_id, "CREDIT", upstream_cogs_nanos))
             if zero_lines:
                 entry = await self.ledger.post_entry_in_tx(
                     session,
@@ -368,7 +368,7 @@ class HoldsService:
         )
 
         lines: list[PostingLine] = [
-            PostingLine(SYS_USAGE_REVENUE, "CREDIT", actual_cost_nanos),
+            PostingLine(rev_acc_id, "CREDIT", actual_cost_nanos),
         ]
         if hold.held_prepaid_nanos > 0:
             lines.append(PostingLine(held_acc_id, "DEBIT", hold.held_prepaid_nanos))
@@ -384,8 +384,8 @@ class HoldsService:
         if alloc.postpaid_nanos > 0:
             lines.append(PostingLine(postpaid_acc_id, "DEBIT", alloc.postpaid_nanos))
         if upstream_cogs_nanos > 0:
-            lines.append(PostingLine(SYS_INFERENCE_COGS, "DEBIT", upstream_cogs_nanos))
-            lines.append(PostingLine(SYS_PROVIDER_PAYABLE, "CREDIT", upstream_cogs_nanos))
+            lines.append(PostingLine(cogs_acc_id, "DEBIT", upstream_cogs_nanos))
+            lines.append(PostingLine(payable_acc_id, "CREDIT", upstream_cogs_nanos))
 
         entry = await self.ledger.post_entry_in_tx(
             session,
@@ -419,16 +419,23 @@ class HoldsService:
         actual_cost_nanos: int,
         upstream_cogs_nanos: int = 0,
         reference_id: str = "manual_settlement",
+        routing_key: str | None = None,
         effective_at: datetime | None = None,
         expected_org_id: str | None = None,
     ) -> CreditHold:
         org_id = expected_org_id
-        if org_id is None:
+        hold_idem: str | None = None
+        if org_id is None or routing_key is None:
             async with self.db.session_factory() as s:
                 h = await s.get(CreditHold, hold_id)
                 if h is None:
                     raise EntityNotFoundError(f"Hold not found: {hold_id}")
-                org_id = h.org_id
+                if org_id is None:
+                    org_id = h.org_id
+                hold_idem = h.idempotency_key
+
+        eff_routing_key = routing_key or hold_idem or reference_id or hold_id
+        rev_acc_id, cogs_acc_id, payable_acc_id = self.ledger.usage_shard_accounts(eff_routing_key)
 
         lock_keys = [
             org_id,
@@ -436,9 +443,9 @@ class HoldsService:
             org_prepaid_account(org_id),
             org_held_account(org_id),
             org_postpaid_ar_account(org_id),
-            SYS_USAGE_REVENUE,
-            SYS_INFERENCE_COGS,
-            SYS_PROVIDER_PAYABLE,
+            rev_acc_id,
+            cogs_acc_id,
+            payable_acc_id,
         ]
         async with self.db.transaction(lock_keys=lock_keys) as session:
             hold, _ = await self.settle_hold_in_tx(
@@ -447,6 +454,7 @@ class HoldsService:
                 actual_cost_nanos=actual_cost_nanos,
                 upstream_cogs_nanos=upstream_cogs_nanos,
                 reference_id=reference_id,
+                routing_key=eff_routing_key,
                 effective_at=effective_at,
                 expected_org_id=expected_org_id,
             )

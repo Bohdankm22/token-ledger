@@ -29,7 +29,6 @@ from token_ledger.errors import EntityNotFoundError, InvalidRequestError, Webhoo
 from token_ledger.ledger_service import (
     SYS_CHARGEBACK_LOSS,
     SYS_REFUND_CONTRA_REVENUE,
-    SYS_STRIPE_CLEARING,
     LedgerService,
     PostingLine,
     org_disputed_ar_account,
@@ -208,10 +207,11 @@ class StripeService:
         if not org_id:
             raise InvalidRequestError(f"Stripe event {stripe_event_id} missing metadata.org_id")
 
+        clearing_acc_id = self.ledger.stripe_clearing_shard(stripe_event_id)
         lock_keys = [
             f"stripe:{stripe_event_id}",
             org_id,
-            SYS_STRIPE_CLEARING,
+            clearing_acc_id,
             SYS_REFUND_CONTRA_REVENUE,
             SYS_CHARGEBACK_LOSS,
             org_prepaid_account(org_id),
@@ -240,13 +240,13 @@ class StripeService:
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 prepaid_acc_id = org_prepaid_account(org_id)
                 accs = await self.ledger.lock_accounts(
-                    session, [ar_acc_id, prepaid_acc_id, SYS_STRIPE_CLEARING]
+                    session, [ar_acc_id, prepaid_acc_id, clearing_acc_id]
                 )
                 ar_owed = max(0, accs[ar_acc_id].balance_nanos)
                 ar_payment = min(amount_nanos, ar_owed)
                 prepaid_topup = amount_nanos - ar_payment
 
-                lines = [PostingLine(SYS_STRIPE_CLEARING, "DEBIT", amount_nanos)]
+                lines = [PostingLine(clearing_acc_id, "DEBIT", amount_nanos)]
                 if ar_payment > 0:
                     lines.append(PostingLine(ar_acc_id, "CREDIT", ar_payment))
                 if prepaid_topup > 0:
@@ -285,7 +285,7 @@ class StripeService:
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 accs = await self.ledger.lock_accounts(
                     session,
-                    [ar_acc_id, prepaid_acc_id, SYS_REFUND_CONTRA_REVENUE, SYS_STRIPE_CLEARING],
+                    [ar_acc_id, prepaid_acc_id, SYS_REFUND_CONTRA_REVENUE, clearing_acc_id],
                 )
                 prepaid_grants = await self._lock_prepaid_grants(session, org_id)
                 prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
@@ -306,7 +306,7 @@ class StripeService:
                 from_contra_revenue = min(remainder, refundable_usage)
                 to_customer_ar = remainder - from_contra_revenue
 
-                lines = [PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos)]
+                lines = [PostingLine(clearing_acc_id, "CREDIT", amount_nanos)]
                 if refundable_from_prepaid > 0:
                     lines.append(PostingLine(prepaid_acc_id, "DEBIT", refundable_from_prepaid))
                 if from_contra_revenue > 0:
@@ -343,7 +343,7 @@ class StripeService:
                     effective_at=now,
                     lines=[
                         PostingLine(org_disputed_ar_account(org_id), "DEBIT", amount_nanos),
-                        PostingLine(SYS_STRIPE_CLEARING, "CREDIT", amount_nanos),
+                        PostingLine(clearing_acc_id, "CREDIT", amount_nanos),
                     ],
                 )
                 journal_id = entry.id
@@ -379,7 +379,7 @@ class StripeService:
                     idempotency_key=f"stripe:{stripe_event_id}",
                     effective_at=now,
                     lines=[
-                        PostingLine(SYS_STRIPE_CLEARING, "DEBIT", amount_nanos),
+                        PostingLine(clearing_acc_id, "DEBIT", amount_nanos),
                         PostingLine(org_disputed_ar_account(org_id), "CREDIT", amount_nanos),
                     ],
                 )

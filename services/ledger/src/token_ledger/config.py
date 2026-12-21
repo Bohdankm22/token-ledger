@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     gateway_allow_upstream_override: bool = True
     gateway_default_max_output_tokens: int = 1024
     gateway_default_hold_compute_ms: int = 30_000
+    usage_revenue_shards: int = Field(default=64, ge=1, le=1024)
+    stripe_clearing_shards: int = Field(default=16, ge=1, le=1024)
 
 
 settings = Settings()
