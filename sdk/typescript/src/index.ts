@@ -30,6 +30,7 @@ export {
   TokenLedgerApiError,
   TokenLedgerClient,
   type CreateBudgetPolicyParams,
+  type CreateCheckpointsParams,
   type CreateOrgParams,
   type CreatePricingOverrideParams,
   type CreateProjectParams,
@@ -41,7 +42,10 @@ export {
   type HoldResponse,
   type IngestUsagePayload,
   type IngestUsageResponse,
+  type ListCheckpointsParams,
   type PlaceHoldParams,
+  type PointInTimeBalanceResponse,
+  type PointInTimeReplayPlan,
   type TokenLedgerClientOptions,
   type VolumeTierSpec,
 } from "./client.js";

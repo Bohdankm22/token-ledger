@@ -7,12 +7,24 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.db import Database
-from token_ledger.errors import EntityNotFoundError, InvalidRequestError, UnbalancedEntryError
-from token_ledger.models import CreditHold, JournalEntry, LedgerAccount, LedgerLine, Organization
+from token_ledger.errors import (
+    CheckpointConflictError,
+    EntityNotFoundError,
+    InvalidRequestError,
+    UnbalancedEntryError,
+)
+from token_ledger.models import (
+    AccountBalanceCheckpoint,
+    CreditHold,
+    JournalEntry,
+    LedgerAccount,
+    LedgerLine,
+    Organization,
+)
 
 SYS_STRIPE_CLEARING = "sys:stripe_clearing"
 SYS_PROMO_EXPENSE = "sys:promo_marketing_expense"
@@ -104,6 +116,24 @@ class PostingLine:
     account_id: str
     side: str  # "DEBIT" | "CREDIT"
     amount_nanos: int
+
+
+@dataclass(frozen=True)
+class PointInTimeBalancePlan:
+    """Execution telemetry and exact balance from O(delta) checkpoint + delta replay."""
+
+    account_id: str
+    as_of: datetime
+    balance_nanos: int
+    accounts_evaluated: int
+    checkpoints_used: int
+    checkpoint_lines_skipped: int
+    delta_lines_scanned: int
+    used_pure_id_range: bool
+
+
+def _chunked(items: list[str], size: int = 400) -> list[list[str]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _utcnow() -> datetime:
@@ -417,46 +447,413 @@ class LedgerService:
                 raise EntityNotFoundError(f"Account not found: {account_id}")
             return acc.balance_nanos
 
-    async def get_point_in_time_balance(self, account_id: str, as_of: datetime) -> int:
-        """Reconstruct exact historical balance at `as_of` via SQL aggregation (aggregates shards for logical bases)."""
-        cutoff = _normalize_dt(as_of)
-        async with self.db.session_factory() as session:
-            if account_id in SHARDED_SYSTEM_ACCOUNT_BASES:
-                cnt = int(
+    async def create_checkpoints(
+        self,
+        *,
+        cutoff_at: datetime | None = None,
+        org_id: str | None = None,
+        account_ids: list[str] | None = None,
+    ) -> list[AccountBalanceCheckpoint]:
+        """Persist immutable closed-window account balance checkpoints in O(delta) time.
+
+        Acquires `SHARE MODE` on `ledger_lines` on PostgreSQL (serialized on SQLite via write lock)
+        so zero uncommitted `BIGSERIAL` sequence gaps exist below `watermark_line_id`.
+        """
+        cutoff = _normalize_dt(cutoff_at)
+        if account_ids is not None and len(account_ids) == 0:
+            raise InvalidRequestError("account_ids cannot be empty when provided.")
+
+        async with self.db.transaction(lock_keys=["ledger:checkpoints"]) as session:
+            if not self.db.is_sqlite:
+                await session.execute(text("LOCK TABLE ledger_lines IN SHARE MODE"))
+
+            if org_id is not None and await session.get(Organization, org_id) is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            if account_ids is not None:
+                requested = sorted({a.strip() for a in account_ids if a and a.strip()})
+                if not requested:
+                    raise InvalidRequestError("account_ids cannot be empty when provided.")
+                sharded_bases = [a for a in requested if a in SHARDED_SYSTEM_ACCOUNT_BASES]
+                exact_ids = [a for a in requested if a not in SHARDED_SYSTEM_ACCOUNT_BASES]
+                predicates = []
+                if exact_ids:
+                    predicates.append(LedgerAccount.id.in_(exact_ids))
+                for base in sharded_bases:
+                    predicates.append(system_account_filter(LedgerAccount.id, base))
+                target_accs = list(
                     (
                         await session.execute(
-                            select(func.count(LedgerAccount.id)).where(
-                                system_account_filter(LedgerAccount.id, account_id)
+                            select(LedgerAccount)
+                            .where(or_(*predicates))
+                            .order_by(LedgerAccount.id.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                found_ids = {a.id for a in target_accs}
+                missing_exact = [a for a in exact_ids if a not in found_ids]
+                missing_bases = [
+                    b
+                    for b in sharded_bases
+                    if not any(fid == b or fid.startswith(f"{b}:") for fid in found_ids)
+                ]
+                if missing_exact or missing_bases:
+                    raise EntityNotFoundError(
+                        f"Ledger accounts not found: {missing_exact + missing_bases}"
+                    )
+                if org_id is not None:
+                    mismatched = [a.id for a in target_accs if a.org_id != org_id]
+                    if mismatched:
+                        raise InvalidRequestError(
+                            f"Accounts {mismatched} do not belong to organization '{org_id}'."
+                        )
+            else:
+                stmt = select(LedgerAccount).order_by(LedgerAccount.id.asc())
+                if org_id is not None:
+                    stmt = stmt.where(LedgerAccount.org_id == org_id)
+                target_accs = list((await session.execute(stmt)).scalars().all())
+
+            if not target_accs:
+                return []
+
+            watermark_line_id = int(
+                (
+                    await session.execute(select(func.coalesce(func.max(LedgerLine.id), 0)))
+                ).scalar_one()
+                or 0
+            )
+
+            latest_by_acc: dict[str, AccountBalanceCheckpoint] = {}
+            for chunk in _chunked([a.id for a in target_accs]):
+                latest_subq = (
+                    select(
+                        AccountBalanceCheckpoint.account_id,
+                        func.max(AccountBalanceCheckpoint.id).label("max_id"),
+                    )
+                    .where(AccountBalanceCheckpoint.account_id.in_(chunk))
+                    .group_by(AccountBalanceCheckpoint.account_id)
+                    .subquery()
+                )
+                rows = (
+                    (
+                        await session.execute(
+                            select(AccountBalanceCheckpoint).join(
+                                latest_subq,
+                                AccountBalanceCheckpoint.id == latest_subq.c.max_id,
                             )
                         )
-                    ).scalar_one()
-                    or 0
+                    )
+                    .scalars()
+                    .all()
                 )
-                if cnt == 0:
+                for r in rows:
+                    latest_by_acc[r.account_id] = r
+
+            for acc in target_accs:
+                prev = latest_by_acc.get(acc.id)
+                if prev is not None:
+                    prev_cutoff = _normalize_dt(prev.cutoff_at)
+                    if cutoff < prev_cutoff:
+                        raise CheckpointConflictError(
+                            f"Account '{acc.id}' already has a newer checkpoint at "
+                            f"{prev_cutoff.isoformat()} (requested cutoff {cutoff.isoformat()})."
+                        )
+
+            to_compute_by_wm: dict[int, list[LedgerAccount]] = {}
+            base_state: dict[str, tuple[int, int]] = {}
+            reused: dict[str, AccountBalanceCheckpoint] = {}
+
+            for acc in target_accs:
+                prev = latest_by_acc.get(acc.id)
+                if (
+                    prev is not None
+                    and _normalize_dt(prev.cutoff_at) == cutoff
+                    and prev.watermark_line_id == watermark_line_id
+                ):
+                    reused[acc.id] = prev
+                    continue
+
+                if prev is not None and prev.is_pure_id_prefix:
+                    base_wm = prev.watermark_line_id
+                    base_state[acc.id] = (prev.balance_nanos, prev.line_count)
+                else:
+                    base_wm = 0
+                    base_state[acc.id] = (0, 0)
+                to_compute_by_wm.setdefault(base_wm, []).append(acc)
+
+            delta_stats: dict[str, tuple[int, int, int]] = {}
+            signed_line = case(
+                (
+                    JournalEntry.effective_at <= cutoff,
+                    case(
+                        (LedgerLine.side == LedgerAccount.normal_side, LedgerLine.amount_nanos),
+                        else_=-LedgerLine.amount_nanos,
+                    ),
+                ),
+                else_=0,
+            )
+            included_cnt_expr = func.coalesce(
+                func.sum(case((JournalEntry.effective_at <= cutoff, 1), else_=0)), 0
+            )
+            after_cutoff_cnt_expr = func.coalesce(
+                func.sum(case((JournalEntry.effective_at > cutoff, 1), else_=0)), 0
+            )
+
+            for base_wm, acc_group in to_compute_by_wm.items():
+                if watermark_line_id <= base_wm:
+                    continue
+                for chunk in _chunked([a.id for a in acc_group]):
+                    agg_rows = (
+                        await session.execute(
+                            select(
+                                LedgerLine.account_id,
+                                func.coalesce(func.sum(signed_line), 0),
+                                included_cnt_expr,
+                                after_cutoff_cnt_expr,
+                            )
+                            .join(LedgerAccount, LedgerAccount.id == LedgerLine.account_id)
+                            .join(JournalEntry, JournalEntry.id == LedgerLine.journal_entry_id)
+                            .where(
+                                LedgerLine.account_id.in_(chunk),
+                                LedgerLine.id > base_wm,
+                                LedgerLine.id <= watermark_line_id,
+                            )
+                            .group_by(LedgerLine.account_id)
+                        )
+                    ).all()
+                    for row in agg_rows:
+                        delta_stats[str(row[0])] = (
+                            int(row[1] or 0),
+                            int(row[2] or 0),
+                            int(row[3] or 0),
+                        )
+
+            batch_id = f"ckb_{uuid.uuid4().hex[:16]}"
+            created_by_acc: dict[str, AccountBalanceCheckpoint] = {}
+            new_rows: list[AccountBalanceCheckpoint] = []
+
+            for acc in target_accs:
+                if acc.id in reused:
+                    continue
+                b_bal, b_cnt = base_state[acc.id]
+                d_bal, d_cnt, after_cnt = delta_stats.get(acc.id, (0, 0, 0))
+                ckpt = AccountBalanceCheckpoint(
+                    checkpoint_batch_id=batch_id,
+                    account_id=acc.id,
+                    org_id=acc.org_id,
+                    cutoff_at=cutoff,
+                    watermark_line_id=watermark_line_id,
+                    is_pure_id_prefix=(after_cnt == 0),
+                    balance_nanos=b_bal + d_bal,
+                    line_count=b_cnt + d_cnt,
+                )
+                new_rows.append(ckpt)
+                created_by_acc[acc.id] = ckpt
+
+            if new_rows:
+                session.add_all(new_rows)
+                await session.flush()
+
+            return [reused.get(acc.id) or created_by_acc[acc.id] for acc in target_accs]
+
+    async def list_checkpoints(
+        self,
+        *,
+        org_id: str | None = None,
+        account_id: str | None = None,
+        checkpoint_batch_id: str | None = None,
+        exclude_system: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[AccountBalanceCheckpoint]:
+        async with self.db.session_factory() as session:
+            stmt = (
+                select(AccountBalanceCheckpoint)
+                .order_by(
+                    AccountBalanceCheckpoint.cutoff_at.desc(),
+                    AccountBalanceCheckpoint.id.desc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            )
+            if org_id is not None:
+                stmt = stmt.where(AccountBalanceCheckpoint.org_id == org_id)
+            elif exclude_system:
+                stmt = stmt.where(AccountBalanceCheckpoint.org_id.is_not(None))
+            if account_id is not None:
+                if account_id in SHARDED_SYSTEM_ACCOUNT_BASES:
+                    stmt = stmt.where(
+                        system_account_filter(AccountBalanceCheckpoint.account_id, account_id)
+                    )
+                else:
+                    stmt = stmt.where(AccountBalanceCheckpoint.account_id == account_id)
+            if checkpoint_batch_id is not None:
+                stmt = stmt.where(
+                    AccountBalanceCheckpoint.checkpoint_batch_id == checkpoint_batch_id
+                )
+            return list((await session.execute(stmt)).scalars().all())
+
+    async def get_point_in_time_balance_with_plan(
+        self, account_id: str, as_of: datetime
+    ) -> PointInTimeBalancePlan:
+        """Reconstruct exact historical balance at `as_of` in O(delta) from latest checkpoint <= `as_of`."""
+        cutoff = _normalize_dt(as_of)
+        async with self.db.read_snapshot() as session:
+            if account_id in SHARDED_SYSTEM_ACCOUNT_BASES:
+                target_accs = list(
+                    (
+                        await session.execute(
+                            select(LedgerAccount)
+                            .where(system_account_filter(LedgerAccount.id, account_id))
+                            .order_by(LedgerAccount.id.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if not target_accs:
                     raise EntityNotFoundError(f"Account not found: {account_id}")
                 _, normal_side = SYSTEM_ACCOUNT_META[account_id]
-                acc_predicate = system_account_filter(LedgerLine.account_id, account_id)
             else:
                 acc = await session.get(LedgerAccount, account_id)
                 if acc is None:
                     raise EntityNotFoundError(f"Account not found: {account_id}")
+                target_accs = [acc]
                 normal_side = acc.normal_side
-                acc_predicate = LedgerLine.account_id == account_id
+
+            target_ids = [a.id for a in target_accs]
+            ckpt_by_acc: dict[str, AccountBalanceCheckpoint] = {}
+            for chunk in _chunked(target_ids):
+                latest_subq = (
+                    select(
+                        AccountBalanceCheckpoint.account_id,
+                        func.max(AccountBalanceCheckpoint.id).label("max_id"),
+                    )
+                    .where(
+                        AccountBalanceCheckpoint.account_id.in_(chunk),
+                        AccountBalanceCheckpoint.cutoff_at <= cutoff,
+                    )
+                    .group_by(AccountBalanceCheckpoint.account_id)
+                    .subquery()
+                )
+                rows = (
+                    (
+                        await session.execute(
+                            select(AccountBalanceCheckpoint).join(
+                                latest_subq,
+                                AccountBalanceCheckpoint.id == latest_subq.c.max_id,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for r in rows:
+                    ckpt_by_acc[r.account_id] = r
+
+            total_balance = 0
+            checkpoint_lines_skipped = 0
+            delta_lines_scanned = 0
+            uncheckpointed_ids: list[str] = []
+            pure_groups: dict[int, list[str]] = {}
+            mixed_groups: dict[tuple[int, datetime], list[str]] = {}
+
+            for aid in target_ids:
+                ckpt = ckpt_by_acc.get(aid)
+                if ckpt is None:
+                    uncheckpointed_ids.append(aid)
+                    continue
+                total_balance += ckpt.balance_nanos
+                checkpoint_lines_skipped += ckpt.line_count
+                if ckpt.is_pure_id_prefix:
+                    pure_groups.setdefault(ckpt.watermark_line_id, []).append(aid)
+                else:
+                    mixed_groups.setdefault(
+                        (ckpt.watermark_line_id, _normalize_dt(ckpt.cutoff_at)), []
+                    ).append(aid)
 
             signed_amount = case(
                 (LedgerLine.side == normal_side, LedgerLine.amount_nanos),
                 else_=-LedgerLine.amount_nanos,
             )
-            stmt = (
-                select(func.coalesce(func.sum(signed_amount), 0))
-                .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
-                .where(
-                    acc_predicate,
-                    JournalEntry.effective_at <= cutoff,
-                )
+
+            for wm_id, group_ids in pure_groups.items():
+                for chunk in _chunked(group_ids):
+                    row = (
+                        await session.execute(
+                            select(
+                                func.coalesce(func.sum(signed_amount), 0),
+                                func.count(LedgerLine.id),
+                            )
+                            .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                            .where(
+                                LedgerLine.account_id.in_(chunk),
+                                LedgerLine.id > wm_id,
+                                JournalEntry.effective_at <= cutoff,
+                            )
+                        )
+                    ).one()
+                    total_balance += int(row[0] or 0)
+                    delta_lines_scanned += int(row[1] or 0)
+
+            for (wm_id, ckpt_cutoff), group_ids in mixed_groups.items():
+                for chunk in _chunked(group_ids):
+                    row = (
+                        await session.execute(
+                            select(
+                                func.coalesce(func.sum(signed_amount), 0),
+                                func.count(LedgerLine.id),
+                            )
+                            .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                            .where(
+                                LedgerLine.account_id.in_(chunk),
+                                JournalEntry.effective_at <= cutoff,
+                                or_(
+                                    LedgerLine.id > wm_id,
+                                    JournalEntry.effective_at > ckpt_cutoff,
+                                ),
+                            )
+                        )
+                    ).one()
+                    total_balance += int(row[0] or 0)
+                    delta_lines_scanned += int(row[1] or 0)
+
+            for chunk in _chunked(uncheckpointed_ids):
+                row = (
+                    await session.execute(
+                        select(
+                            func.coalesce(func.sum(signed_amount), 0),
+                            func.count(LedgerLine.id),
+                        )
+                        .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                        .where(
+                            LedgerLine.account_id.in_(chunk),
+                            JournalEntry.effective_at <= cutoff,
+                        )
+                    )
+                ).one()
+                total_balance += int(row[0] or 0)
+                delta_lines_scanned += int(row[1] or 0)
+
+            checkpoints_used = len(ckpt_by_acc)
+            return PointInTimeBalancePlan(
+                account_id=account_id,
+                as_of=cutoff,
+                balance_nanos=total_balance,
+                accounts_evaluated=len(target_ids),
+                checkpoints_used=checkpoints_used,
+                checkpoint_lines_skipped=checkpoint_lines_skipped,
+                delta_lines_scanned=delta_lines_scanned,
+                used_pure_id_range=(checkpoints_used == len(target_ids))
+                and (len(mixed_groups) == 0),
             )
-            result = await session.execute(stmt)
-            return int(result.scalar_one() or 0)
+
+    async def get_point_in_time_balance(self, account_id: str, as_of: datetime) -> int:
+        """Reconstruct exact historical balance at `as_of` via O(delta) checkpoint + delta replay."""
+        plan = await self.get_point_in_time_balance_with_plan(account_id, as_of)
+        return plan.balance_nanos
 
     async def get_aggregated_system_accounts_in_session(
         self, session: AsyncSession
@@ -614,7 +1011,7 @@ class LedgerService:
     async def verify_global_invariants_in_session(
         self, session: AsyncSession
     ) -> dict[str, int | bool | str]:
-        """Verify fundamental double-entry accounting identities via SQL aggregation."""
+        """Verify fundamental double-entry accounting identities using O(delta) checkpoint replay."""
         debit_expr = func.coalesce(
             func.sum(case((LedgerLine.side == "DEBIT", LedgerLine.amount_nanos), else_=0)), 0
         )
@@ -628,28 +1025,136 @@ class LedgerService:
         total_debits = int(line_stats[1] or 0)
         total_credits = int(line_stats[2] or 0)
 
+        accs = list((await session.execute(select(LedgerAccount))).scalars().all())
+        latest_subq = (
+            select(
+                AccountBalanceCheckpoint.account_id,
+                func.max(AccountBalanceCheckpoint.id).label("max_id"),
+            )
+            .group_by(AccountBalanceCheckpoint.account_id)
+            .subquery()
+        )
+        latest_ckpts = (
+            (
+                await session.execute(
+                    select(AccountBalanceCheckpoint).join(
+                        latest_subq,
+                        AccountBalanceCheckpoint.id == latest_subq.c.max_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        ckpt_by_acc = {c.account_id: c for c in latest_ckpts}
+
+        uncheckpointed_ids: list[str] = []
+        pure_groups: dict[int, list[str]] = {}
+        mixed_groups: dict[tuple[int, datetime], list[str]] = {}
+
+        for acc in accs:
+            ckpt = ckpt_by_acc.get(acc.id)
+            if ckpt is None:
+                uncheckpointed_ids.append(acc.id)
+            elif ckpt.is_pure_id_prefix:
+                pure_groups.setdefault(ckpt.watermark_line_id, []).append(acc.id)
+            else:
+                mixed_groups.setdefault(
+                    (ckpt.watermark_line_id, _normalize_dt(ckpt.cutoff_at)), []
+                ).append(acc.id)
+
         signed_line = case(
-            (LedgerLine.id.is_(None), 0),
             (LedgerLine.side == LedgerAccount.normal_side, LedgerLine.amount_nanos),
             else_=-LedgerLine.amount_nanos,
         )
-        replay_rows = (
-            await session.execute(
-                select(
-                    LedgerAccount.balance_nanos,
-                    func.coalesce(func.sum(signed_line), 0),
-                )
-                .outerjoin(LedgerLine, LedgerLine.account_id == LedgerAccount.id)
-                .group_by(LedgerAccount.id, LedgerAccount.balance_nanos, LedgerAccount.normal_side)
-            )
-        ).all()
+        delta_sum_by_acc: dict[str, int] = {}
+        delta_cnt_by_acc: dict[str, int] = {}
 
-        materialized_drift = sum(
-            abs(int(bal) - int(replayed or 0)) for bal, replayed in replay_rows
-        )
+        for wm_id, group_ids in pure_groups.items():
+            for chunk in _chunked(group_ids):
+                rows = (
+                    await session.execute(
+                        select(
+                            LedgerLine.account_id,
+                            func.coalesce(func.sum(signed_line), 0),
+                            func.count(LedgerLine.id),
+                        )
+                        .join(LedgerAccount, LedgerAccount.id == LedgerLine.account_id)
+                        .where(
+                            LedgerLine.account_id.in_(chunk),
+                            LedgerLine.id > wm_id,
+                        )
+                        .group_by(LedgerLine.account_id)
+                    )
+                ).all()
+                for row in rows:
+                    delta_sum_by_acc[str(row[0])] = int(row[1] or 0)
+                    delta_cnt_by_acc[str(row[0])] = int(row[2] or 0)
+
+        for (wm_id, ckpt_cutoff), group_ids in mixed_groups.items():
+            for chunk in _chunked(group_ids):
+                rows = (
+                    await session.execute(
+                        select(
+                            LedgerLine.account_id,
+                            func.coalesce(func.sum(signed_line), 0),
+                            func.count(LedgerLine.id),
+                        )
+                        .join(LedgerAccount, LedgerAccount.id == LedgerLine.account_id)
+                        .join(JournalEntry, JournalEntry.id == LedgerLine.journal_entry_id)
+                        .where(
+                            LedgerLine.account_id.in_(chunk),
+                            or_(
+                                LedgerLine.id > wm_id,
+                                JournalEntry.effective_at > ckpt_cutoff,
+                            ),
+                        )
+                        .group_by(LedgerLine.account_id)
+                    )
+                ).all()
+                for row in rows:
+                    delta_sum_by_acc[str(row[0])] = int(row[1] or 0)
+                    delta_cnt_by_acc[str(row[0])] = int(row[2] or 0)
+
+        for chunk in _chunked(uncheckpointed_ids):
+            rows = (
+                await session.execute(
+                    select(
+                        LedgerLine.account_id,
+                        func.coalesce(func.sum(signed_line), 0),
+                        func.count(LedgerLine.id),
+                    )
+                    .join(LedgerAccount, LedgerAccount.id == LedgerLine.account_id)
+                    .where(LedgerLine.account_id.in_(chunk))
+                    .group_by(LedgerLine.account_id)
+                )
+            ).all()
+            for row in rows:
+                delta_sum_by_acc[str(row[0])] = int(row[1] or 0)
+                delta_cnt_by_acc[str(row[0])] = int(row[2] or 0)
+
+        materialized_drift = 0
+        checkpoint_drift = 0
+        checkpoint_lines_skipped = 0
+        delta_lines_scanned = 0
+
+        for acc in accs:
+            ckpt = ckpt_by_acc.get(acc.id)
+            if ckpt is not None:
+                replayed = ckpt.balance_nanos + delta_sum_by_acc.get(acc.id, 0)
+                drift = abs(acc.balance_nanos - replayed)
+                materialized_drift += drift
+                checkpoint_drift += drift
+                checkpoint_lines_skipped += ckpt.line_count
+                delta_lines_scanned += delta_cnt_by_acc.get(acc.id, 0)
+            else:
+                replayed = delta_sum_by_acc.get(acc.id, 0)
+                materialized_drift += abs(acc.balance_nanos - replayed)
+                delta_lines_scanned += delta_cnt_by_acc.get(acc.id, 0)
+
         imbalance = total_debits - total_credits
         return {
-            "balanced": (imbalance == 0) and (materialized_drift == 0),
+            "balanced": (imbalance == 0) and (materialized_drift == 0) and (checkpoint_drift == 0),
             "total_debits_nanos": total_debits,
             "total_credits_nanos": total_credits,
             "total_debits_nanos_str": str(total_debits),
@@ -658,6 +1163,11 @@ class LedgerService:
             "imbalance_nanos_str": str(imbalance),
             "materialized_drift_nanos": materialized_drift,
             "materialized_drift_nanos_str": str(materialized_drift),
+            "checkpoint_drift_nanos": checkpoint_drift,
+            "checkpoint_drift_nanos_str": str(checkpoint_drift),
+            "checkpointed_accounts": len(ckpt_by_acc),
+            "checkpoint_lines_skipped": checkpoint_lines_skipped,
+            "delta_lines_scanned": delta_lines_scanned,
             "line_count": line_count,
         }
 

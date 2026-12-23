@@ -289,8 +289,10 @@ class ReconciliationService:
             )
             grant_backing_diff = (ledger_prepaid_sum + ledger_held_sum) - grants_remaining_sum
 
+        checkpoint_drift = int(invariants.get("checkpoint_drift_nanos", 0))
         is_clean = (
             bool(invariants["balanced"])
+            and checkpoint_drift == 0
             and usage_diff == 0
             and cogs_diff == 0
             and stripe_diff == 0
@@ -300,6 +302,7 @@ class ReconciliationService:
 
         details: dict[str, object] = {
             "ledger_invariants": invariants,
+            "checkpoint_drift_nanos": checkpoint_drift,
             "usage_events_count": usage_events_count,
             "raw_usage_total_nanos": raw_usage_total,
             "ledger_usage_revenue_nanos": ledger_usage_revenue,

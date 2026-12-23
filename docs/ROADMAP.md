@@ -89,7 +89,7 @@ flowchart LR
   - **Scope:** `ledger_service.py`, `holds_service.py`, `metering_service.py`, `credits_service.py`, `stripe_service.py`, `reconciliation_service.py`, `benchmarks/bench_ingestion.py`.
   - **Deliverables:** Partition `sys:usage_revenue:00..63` and `sys:stripe_clearing:00..15` routed deterministically by `hash(idempotency_key) % N`; aggregate sharded system accounts transparently in `GET /v1/ledger/overview` and 5-assertion reconciliation; add a 50-org concurrent benchmark mode proving multi-tenant throughput scaling on PostgreSQL 16.
 
-- [ ] **Day 12 — Account Balance Checkpoints & `O(delta)` Point-in-Time Replay**
+- [x] **Day 12 — Account Balance Checkpoints & `O(delta)` Point-in-Time Replay** ([#51](https://github.com/Bohdankm22/token-ledger/issues/51))
   - **Scope:** `models.py`, `ledger_service.py`, `reconciliation_service.py`, `api.py`.
   - **Deliverables:** Persist immutable closed-window `account_balance_checkpoints` so `get_point_in_time_balance()` and historical audits sum `checkpoint.balance_nanos + SUM(delta lines after checkpoint)` instead of scanning full table history from genesis.
 

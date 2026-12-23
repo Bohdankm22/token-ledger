@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS ledger_lines (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_lines_account_created ON ledger_lines(account_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ledger_lines_account_line_id ON ledger_lines(account_id, id);
 CREATE INDEX IF NOT EXISTS idx_ledger_lines_journal ON ledger_lines(journal_entry_id);
 
 CREATE TABLE IF NOT EXISTS credit_grants (
@@ -338,6 +339,24 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint_id ON webhook_deliver
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_org_id ON webhook_deliveries(org_id);
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries(status, next_attempt_at);
 
+CREATE TABLE IF NOT EXISTS account_balance_checkpoints (
+    id BIGSERIAL PRIMARY KEY,
+    checkpoint_batch_id TEXT NOT NULL,
+    account_id TEXT NOT NULL REFERENCES ledger_accounts(id),
+    org_id TEXT REFERENCES organizations(id),
+    cutoff_at TIMESTAMPTZ NOT NULL,
+    watermark_line_id BIGINT NOT NULL DEFAULT 0 CHECK (watermark_line_id >= 0),
+    is_pure_id_prefix BOOLEAN NOT NULL DEFAULT TRUE,
+    balance_nanos BIGINT NOT NULL,
+    line_count BIGINT NOT NULL DEFAULT 0 CHECK (line_count >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_ckpt_account_cutoff_watermark UNIQUE (account_id, cutoff_at, watermark_line_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ckpt_batch_id ON account_balance_checkpoints(checkpoint_batch_id);
+CREATE INDEX IF NOT EXISTS idx_ckpt_org_id ON account_balance_checkpoints(org_id);
+CREATE INDEX IF NOT EXISTS idx_ckpt_account_cutoff_id ON account_balance_checkpoints(account_id, cutoff_at, id);
+
 -- =============================================================================
 -- Database-Level Financial Invariant Triggers (Append-Only + Balanced Journals)
 -- =============================================================================
@@ -357,6 +376,11 @@ FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
 DROP TRIGGER IF EXISTS trg_ledger_lines_append_only ON ledger_lines;
 CREATE TRIGGER trg_ledger_lines_append_only
 BEFORE UPDATE OR DELETE ON ledger_lines
+FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+
+DROP TRIGGER IF EXISTS trg_checkpoints_append_only ON account_balance_checkpoints;
+CREATE TRIGGER trg_checkpoints_append_only
+BEFORE UPDATE OR DELETE ON account_balance_checkpoints
 FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
 
 CREATE OR REPLACE FUNCTION enforce_journal_entry_balanced()

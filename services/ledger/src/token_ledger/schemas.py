@@ -278,3 +278,9 @@ class ToggleWebhookEndpointRequest(BaseModel):
 class DispatchDueWebhooksRequest(BaseModel):
     as_of: datetime | None = None
     limit: int = Field(default=100, ge=1, le=500)
+
+
+class CreateCheckpointsRequest(BaseModel):
+    cutoff_at: datetime | None = None
+    org_id: str | None = Field(default=None, min_length=1, max_length=120)
+    account_ids: list[str] | None = Field(default=None, max_length=500)
