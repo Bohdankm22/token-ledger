@@ -35,6 +35,7 @@ from token_ledger.errors import (
     EntityNotFoundError,
     InvalidRequestError,
     PricingNotFoundError,
+    TenantIsolationError,
     TokenLedgerError,
 )
 from token_ledger.gateway_service import GatewayService
@@ -45,6 +46,7 @@ from token_ledger.ledger_service import (
 )
 from token_ledger.metering_service import MeteringService
 from token_ledger.models import (
+    AccountBalanceCheckpoint,
     CreditGrant,
     CreditHold,
     JournalEntry,
@@ -66,6 +68,7 @@ from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
     CreateApiKeyRequest,
     CreateBudgetPolicyRequest,
+    CreateCheckpointsRequest,
     CreateOrgApiKeyRequest,
     CreateOrgRequest,
     CreateProjectRequest,
@@ -167,6 +170,33 @@ def _serialize_volume_tier(vdt: VolumeDiscountTier) -> dict[str, object]:
         "effective_from": vdt.effective_from.isoformat(),
         "effective_to": vdt.effective_to.isoformat() if vdt.effective_to else None,
         "created_at": vdt.created_at.isoformat(),
+    }
+
+
+def _serialize_checkpoint(ckpt: AccountBalanceCheckpoint) -> dict[str, object]:
+    cutoff = (
+        ckpt.cutoff_at.replace(tzinfo=UTC)
+        if ckpt.cutoff_at.tzinfo is None
+        else ckpt.cutoff_at.astimezone(UTC)
+    )
+    created = (
+        ckpt.created_at.replace(tzinfo=UTC)
+        if ckpt.created_at.tzinfo is None
+        else ckpt.created_at.astimezone(UTC)
+    )
+    return {
+        "checkpoint_id": ckpt.id,
+        "checkpoint_batch_id": ckpt.checkpoint_batch_id,
+        "account_id": ckpt.account_id,
+        "org_id": ckpt.org_id,
+        "cutoff_at": cutoff.isoformat(),
+        "watermark_line_id": ckpt.watermark_line_id,
+        "is_pure_id_prefix": ckpt.is_pure_id_prefix,
+        "balance_nanos": ckpt.balance_nanos,
+        "balance_nanos_str": str(ckpt.balance_nanos),
+        "balance_usd": nanos_to_usd_str(ckpt.balance_nanos),
+        "line_count": ckpt.line_count,
+        "created_at": created.isoformat(),
     }
 
 
@@ -1756,6 +1786,12 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             grants_cnt = int(
                 (await session.execute(select(func.count(CreditGrant.id)))).scalar_one() or 0
             )
+            checkpoints_cnt = int(
+                (
+                    await session.execute(select(func.count(AccountBalanceCheckpoint.id)))
+                ).scalar_one()
+                or 0
+            )
         return {
             "invariants": invariants,
             "system_accounts": {
@@ -1775,6 +1811,102 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "usage_events": usage_cnt,
                 "stripe_events": stripe_cnt,
                 "credit_grants": grants_cnt,
+                "balance_checkpoints": checkpoints_cnt,
+            },
+        }
+
+    @app.post("/v1/ledger/checkpoints", status_code=201)
+    async def create_ledger_checkpoints(
+        request: Request,
+        body: CreateCheckpointsRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        ckpts = await container.ledger.create_checkpoints(
+            cutoff_at=body.cutoff_at if body else None,
+            org_id=body.org_id if body else None,
+            account_ids=body.account_ids if body else None,
+        )
+        serialized = [_serialize_checkpoint(c) for c in ckpts]
+        return {
+            "checkpoint_batch_id": ckpts[0].checkpoint_batch_id if ckpts else None,
+            "cutoff_at": serialized[0]["cutoff_at"] if serialized else None,
+            "watermark_line_id": ckpts[0].watermark_line_id if ckpts else 0,
+            "checkpoint_count": len(serialized),
+            "checkpoints": serialized,
+        }
+
+    @app.get("/v1/ledger/checkpoints")
+    async def list_ledger_checkpoints(
+        request: Request,
+        org_id: str | None = None,
+        account_id: str | None = None,
+        checkpoint_batch_id: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
+        if (
+            p.org_id is not None
+            and account_id is not None
+            and not account_id.startswith(f"org:{p.org_id}:")
+        ):
+            if account_id.startswith("org:"):
+                raise TenantIsolationError(
+                    f"API key '{p.key_id}' is scoped to org '{p.org_id}' "
+                    f"and cannot query account '{account_id}'."
+                )
+            p.require_scope(SCOPE_ADMIN)
+        elif not p.is_admin and account_id is not None and account_id.startswith("sys:"):
+            p.require_scope(SCOPE_ADMIN)
+
+        rows = await container.ledger.list_checkpoints(
+            org_id=effective_org,
+            account_id=account_id,
+            checkpoint_batch_id=checkpoint_batch_id,
+            exclude_system=not p.is_admin,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "checkpoints": [_serialize_checkpoint(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/ledger/accounts/{account_id:path}/point-in-time")
+    async def get_account_point_in_time_balance(
+        account_id: str,
+        request: Request,
+        as_of: datetime | None = None,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        if p.org_id is not None and not account_id.startswith(f"org:{p.org_id}:"):
+            if account_id.startswith("org:"):
+                raise TenantIsolationError(
+                    f"API key '{p.key_id}' is scoped to org '{p.org_id}' "
+                    f"and cannot query account '{account_id}'."
+                )
+            p.require_scope(SCOPE_ADMIN)
+        elif not p.is_admin and account_id.startswith("sys:"):
+            p.require_scope(SCOPE_ADMIN)
+
+        target_ts = as_of or datetime.now(UTC)
+        plan = await container.ledger.get_point_in_time_balance_with_plan(account_id, target_ts)
+        return {
+            "account_id": plan.account_id,
+            "as_of": plan.as_of.isoformat(),
+            "balance_nanos": plan.balance_nanos,
+            "balance_nanos_str": str(plan.balance_nanos),
+            "balance_usd": nanos_to_usd_str(plan.balance_nanos),
+            "replay_plan": {
+                "accounts_evaluated": plan.accounts_evaluated,
+                "checkpoints_used": plan.checkpoints_used,
+                "checkpoint_lines_skipped": plan.checkpoint_lines_skipped,
+                "delta_lines_scanned": plan.delta_lines_scanned,
+                "used_pure_id_range": plan.used_pure_id_range,
             },
         }
 

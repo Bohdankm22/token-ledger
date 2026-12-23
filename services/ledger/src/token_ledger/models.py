@@ -151,6 +151,7 @@ class LedgerLine(Base):
         CheckConstraint("side IN ('DEBIT', 'CREDIT')", name="ck_line_side"),
         CheckConstraint("amount_nanos > 0", name="ck_line_amount_pos"),
         Index("idx_ledger_lines_account_time", "account_id", "created_at"),
+        Index("idx_ledger_lines_account_line_id", "account_id", "id"),
     )
 
 
@@ -648,4 +649,37 @@ class VolumeDiscountTier(Base):
             "period_type",
             "min_spend_nanos",
         ),
+    )
+
+
+class AccountBalanceCheckpoint(Base):
+    __tablename__ = "account_balance_checkpoints"
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    checkpoint_batch_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("ledger_accounts.id"), nullable=False, index=True
+    )
+    org_id: Mapped[str | None] = mapped_column(
+        ForeignKey("organizations.id"), nullable=True, index=True
+    )
+    cutoff_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    watermark_line_id: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    is_pure_id_prefix: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    balance_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    line_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("watermark_line_id >= 0", name="ck_ckpt_watermark_nonneg"),
+        CheckConstraint("line_count >= 0", name="ck_ckpt_line_count_nonneg"),
+        UniqueConstraint(
+            "account_id",
+            "cutoff_at",
+            "watermark_line_id",
+            name="uq_ckpt_account_cutoff_watermark",
+        ),
+        Index("idx_ckpt_account_cutoff_id", "account_id", "cutoff_at", "id"),
     )

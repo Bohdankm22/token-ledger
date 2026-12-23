@@ -110,3 +110,8 @@ class PricingNotFoundError(TokenLedgerError):
 class UpstreamGatewayError(TokenLedgerError):
     status_code = 502
     error_code = "upstream_gateway_error"
+
+
+class CheckpointConflictError(TokenLedgerError):
+    status_code = 409
+    error_code = "checkpoint_conflict"

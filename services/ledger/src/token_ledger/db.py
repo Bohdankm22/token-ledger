@@ -58,6 +58,20 @@ _SQLITE_TRIGGERS = (
         SELECT RAISE(ABORT, 'ledger_lines is append-only; DELETE is prohibited');
     END;
     """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_checkpoints_no_update
+    BEFORE UPDATE ON account_balance_checkpoints
+    BEGIN
+        SELECT RAISE(ABORT, 'account_balance_checkpoints is append-only; UPDATE is prohibited');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_checkpoints_no_delete
+    BEFORE DELETE ON account_balance_checkpoints
+    BEGIN
+        SELECT RAISE(ABORT, 'account_balance_checkpoints is append-only; DELETE is prohibited');
+    END;
+    """,
 )
 
 _POSTGRES_TRIGGER_STATEMENTS = (
@@ -79,6 +93,12 @@ _POSTGRES_TRIGGER_STATEMENTS = (
     """
     CREATE TRIGGER trg_ledger_lines_append_only
     BEFORE UPDATE OR DELETE ON ledger_lines
+    FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
+    """,
+    "DROP TRIGGER IF EXISTS trg_checkpoints_append_only ON account_balance_checkpoints;",
+    """
+    CREATE TRIGGER trg_checkpoints_append_only
+    BEFORE UPDATE OR DELETE ON account_balance_checkpoints
     FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
     """,
     """

@@ -138,6 +138,28 @@ class TokenLedgerClient:
         if self._owns_client:
             await self._client.aclose()
 
+    async def create_org(
+        self,
+        *,
+        org_id: str,
+        name: str,
+        spend_limit_usd: str = "0",
+        postpaid_credit_limit_usd: str = "0",
+        low_balance_threshold_usd: str = "0",
+        soft_alert_threshold_bps: int = 8000,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "org_id": org_id,
+            "name": name,
+            "spend_limit_usd": spend_limit_usd,
+            "postpaid_credit_limit_usd": postpaid_credit_limit_usd,
+            "low_balance_threshold_usd": low_balance_threshold_usd,
+            "soft_alert_threshold_bps": soft_alert_threshold_bps,
+        }
+        resp = await self._client.post("/v1/orgs", json=body, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
     async def place_hold(
         self,
         *,
@@ -450,6 +472,69 @@ class TokenLedgerClient:
             params["to_timestamp"] = to_timestamp
         resp = await self._client.get(
             "/v1/finops/margins",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_checkpoints(
+        self,
+        *,
+        cutoff_at: str | None = None,
+        org_id: str | None = None,
+        account_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if cutoff_at is not None:
+            body["cutoff_at"] = cutoff_at
+        if org_id is not None:
+            body["org_id"] = org_id
+        if account_ids is not None:
+            body["account_ids"] = account_ids
+        resp = await self._client.post(
+            "/v1/ledger/checkpoints",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_checkpoints(
+        self,
+        *,
+        org_id: str | None = None,
+        account_id: str | None = None,
+        checkpoint_batch_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if org_id is not None:
+            params["org_id"] = org_id
+        if account_id is not None:
+            params["account_id"] = account_id
+        if checkpoint_batch_id is not None:
+            params["checkpoint_batch_id"] = checkpoint_batch_id
+        resp = await self._client.get(
+            "/v1/ledger/checkpoints",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_point_in_time_balance(
+        self,
+        account_id: str,
+        *,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if as_of is not None:
+            params["as_of"] = as_of
+        resp = await self._client.get(
+            f"/v1/ledger/accounts/{account_id}/point-in-time",
             params=params,
             headers=self._req_headers(),
         )

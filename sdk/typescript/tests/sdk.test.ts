@@ -262,6 +262,83 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "POST" && url.pathname === "/v1/ledger/checkpoints") {
+      return new Response(
+        JSON.stringify({
+          checkpoint_batch_id: "ckb_ts_mock_1",
+          cutoff_at: body?.["cutoff_at"] ?? "2026-08-01T12:00:00+00:00",
+          watermark_line_id: 420,
+          checkpoint_count: 4,
+          checkpoints: [
+            {
+              checkpoint_id: 1,
+              checkpoint_batch_id: "ckb_ts_mock_1",
+              account_id: "org:org_ent_ts:prepaid_credits",
+              org_id: body?.["org_id"] ?? "org_ent_ts",
+              cutoff_at: body?.["cutoff_at"] ?? "2026-08-01T12:00:00+00:00",
+              watermark_line_id: 420,
+              is_pure_id_prefix: true,
+              balance_nanos: 25000000123456788,
+              balance_nanos_str: "25000000123456789",
+              balance_usd: "25000000.123457",
+              line_count: 210,
+            },
+          ],
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/ledger/checkpoints") {
+      return new Response(
+        JSON.stringify({
+          checkpoints: [
+            {
+              checkpoint_id: 1,
+              checkpoint_batch_id: "ckb_ts_mock_1",
+              account_id: "org:org_ent_ts:prepaid_credits",
+              org_id: url.searchParams.get("org_id") ?? "org_ent_ts",
+              watermark_line_id: 420,
+              is_pure_id_prefix: true,
+              balance_nanos_str: "25000000123456789",
+              line_count: 210,
+            },
+          ],
+          limit: Number(url.searchParams.get("limit") ?? 100),
+          offset: Number(url.searchParams.get("offset") ?? 0),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "GET" &&
+      url.pathname.startsWith("/v1/ledger/accounts/") &&
+      url.pathname.endsWith("/point-in-time")
+    ) {
+      const encodedAccount = url.pathname
+        .replace("/v1/ledger/accounts/", "")
+        .replace("/point-in-time", "");
+      const accountId = decodeURIComponent(encodedAccount);
+      return new Response(
+        JSON.stringify({
+          account_id: accountId,
+          as_of: url.searchParams.get("as_of") ?? "2026-08-01T12:05:00+00:00",
+          balance_nanos: 25000000123450000,
+          balance_nanos_str: "25000000123450001",
+          balance_usd: "25000000.123450",
+          replay_plan: {
+            accounts_evaluated: 1,
+            checkpoints_used: 1,
+            checkpoint_lines_skipped: 210,
+            delta_lines_scanned: 3,
+            used_pure_id_range: true,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -717,6 +794,34 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     });
     expect(margins["group_by"]).toBe("provider");
     expect((margins["totals"] as Record<string, unknown>)["gross_margin_bps"]).toBe(2000);
+  });
+
+  it("creates balance checkpoints and queries O(delta) point-in-time balances with BigInt precision", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const created = await ledger.createCheckpoints({
+      cutoffAt: "2026-08-01T12:00:00Z",
+      orgId: "org_ent_ts",
+    });
+    expect(created["checkpoint_batch_id"]).toBe("ckb_ts_mock_1");
+    expect(created["checkpoint_count"]).toBe(4);
+
+    const listed = await ledger.listCheckpoints({ orgId: "org_ent_ts", limit: 25 });
+    expect((listed["checkpoints"] as unknown[]).length).toBe(1);
+
+    const pit = await ledger.getPointInTimeBalance("org:org_ent_ts:prepaid_credits", {
+      asOf: "2026-08-01T12:05:00Z",
+    });
+    expect(pit.account_id).toBe("org:org_ent_ts:prepaid_credits");
+    expect(pit.balance_nanos_bigint).toBe(25_000_000_123_450_001n);
+    expect(pit.replay_plan).toEqual({
+      accounts_evaluated: 1,
+      checkpoints_used: 1,
+      checkpoint_lines_skipped: 210,
+      delta_lines_scanned: 3,
+      used_pure_id_range: true,
+    });
   });
 });
 

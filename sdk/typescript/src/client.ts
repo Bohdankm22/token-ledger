@@ -259,6 +259,38 @@ export interface GetGrossMarginAnalyticsParams {
   toTimestamp?: string;
 }
 
+export interface CreateCheckpointsParams {
+  cutoffAt?: string;
+  orgId?: string;
+  accountIds?: string[];
+}
+
+export interface ListCheckpointsParams {
+  orgId?: string;
+  accountId?: string;
+  checkpointBatchId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface PointInTimeReplayPlan {
+  accounts_evaluated: number;
+  checkpoints_used: number;
+  checkpoint_lines_skipped: number;
+  delta_lines_scanned: number;
+  used_pure_id_range: boolean;
+}
+
+export interface PointInTimeBalanceResponse {
+  account_id: string;
+  as_of: string;
+  balance_nanos: number;
+  balance_nanos_str: string;
+  balance_nanos_bigint: bigint;
+  balance_usd: string;
+  replay_plan: PointInTimeReplayPlan;
+}
+
 export class TokenLedgerClient {
   public readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -682,5 +714,48 @@ export class TokenLedgerClient {
         group_by: params?.groupBy ?? "model",
       },
     });
+  }
+
+  public async createCheckpoints(
+    params?: CreateCheckpointsParams,
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {};
+    if (params?.cutoffAt !== undefined) body["cutoff_at"] = params.cutoffAt;
+    if (params?.orgId !== undefined) body["org_id"] = params.orgId;
+    if (params?.accountIds !== undefined) body["account_ids"] = params.accountIds;
+    return this.request("POST", "/v1/ledger/checkpoints", { body });
+  }
+
+  public async listCheckpoints(
+    params?: ListCheckpointsParams,
+  ): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/ledger/checkpoints", {
+      query: {
+        org_id: params?.orgId,
+        account_id: params?.accountId,
+        checkpoint_batch_id: params?.checkpointBatchId,
+        limit: params?.limit ?? 100,
+        offset: params?.offset ?? 0,
+      },
+    });
+  }
+
+  public async getPointInTimeBalance(
+    accountId: string,
+    options?: { asOf?: string },
+  ): Promise<PointInTimeBalanceResponse> {
+    const raw = await this.request<Omit<PointInTimeBalanceResponse, "balance_nanos_bigint">>(
+      "GET",
+      `/v1/ledger/accounts/${encodeURIComponent(accountId)}/point-in-time`,
+      {
+        query: {
+          as_of: options?.asOf,
+        },
+      },
+    );
+    return {
+      ...raw,
+      balance_nanos_bigint: parseNanos(raw.balance_nanos_str ?? raw.balance_nanos),
+    };
   }
 }
