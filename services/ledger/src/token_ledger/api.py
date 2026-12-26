@@ -45,6 +45,7 @@ from token_ledger.ledger_service import (
     is_confidential_cogs_account,
 )
 from token_ledger.metering_service import MeteringService
+from token_ledger.migrations import MigrationRunner
 from token_ledger.models import (
     AccountBalanceCheckpoint,
     CreditGrant,
@@ -63,9 +64,11 @@ from token_ledger.money import (
     nanos_to_usd_str,
     usd_to_nanos,
 )
+from token_ledger.partition_manager import PARTITIONED_TABLE_SPECS, PartitionManager
 from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
 from token_ledger.schemas import (
+    ApplyMigrationsRequest,
     CreateApiKeyRequest,
     CreateBudgetPolicyRequest,
     CreateCheckpointsRequest,
@@ -75,6 +78,7 @@ from token_ledger.schemas import (
     CreateWebhookEndpointRequest,
     DemoStripeWebhookRequest,
     DispatchDueWebhooksRequest,
+    EnsurePartitionsRequest,
     EstimateCostRequest,
     FreezeOrgRequest,
     FreezeProjectRequest,
@@ -116,6 +120,8 @@ class LedgerContainer:
     gateway: GatewayService
     stripe: StripeService
     reconciliation: ReconciliationService
+    migrations: MigrationRunner
+    partitions: PartitionManager
 
 
 def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
@@ -246,6 +252,8 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         webhooks=webhooks,
     )
     reconciliation = ReconciliationService(db, ledger, webhooks=webhooks)
+    migrations = MigrationRunner(db)
+    partitions = PartitionManager(db)
     return LedgerContainer(
         db=db,
         auth=auth,
@@ -260,6 +268,8 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         gateway=gateway,
         stripe=stripe,
         reconciliation=reconciliation,
+        migrations=migrations,
+        partitions=partitions,
     )
 
 
@@ -1908,6 +1918,135 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 "delta_lines_scanned": plan.delta_lines_scanned,
                 "used_pure_id_range": plan.used_pure_id_range,
             },
+        }
+
+    # --- Admin Schema Migrations & Declarative Monthly Partitioning ---
+    @app.get("/v1/admin/schema/migrations")
+    async def get_schema_migrations(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        status = await container.migrations.get_status()
+        return {
+            "dialect": status.dialect,
+            "migrations_dir": status.migrations_dir,
+            "applied_count": len(status.applied),
+            "pending_count": len(status.pending),
+            "skipped_count": len(status.skipped),
+            "checksum_mismatches": status.checksum_mismatches,
+            "applied": [
+                {
+                    "version": a.version,
+                    "name": a.name,
+                    "checksum_sha256": a.checksum_sha256,
+                    "execution_ms": a.execution_ms,
+                    "applied_at": a.applied_at.isoformat(),
+                }
+                for a in status.applied
+            ],
+            "pending": [
+                {
+                    "version": p.version,
+                    "name": p.name,
+                    "dialect": p.dialect,
+                    "checksum_sha256": p.checksum_sha256,
+                }
+                for p in status.pending
+            ],
+            "skipped": [
+                {
+                    "version": s.version,
+                    "name": s.name,
+                    "dialect": s.dialect,
+                }
+                for s in status.skipped
+            ],
+        }
+
+    @app.post("/v1/admin/schema/migrations/apply")
+    async def apply_schema_migrations(
+        request: Request,
+        body: ApplyMigrationsRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        report = await container.migrations.apply_migrations(
+            target_version=body.target_version if body else None,
+        )
+        return {
+            "dialect": report.dialect,
+            "applied_now_count": len(report.applied_now),
+            "applied_now": [
+                {
+                    "version": a.version,
+                    "name": a.name,
+                    "checksum_sha256": a.checksum_sha256,
+                    "execution_ms": a.execution_ms,
+                    "applied_at": a.applied_at.isoformat(),
+                }
+                for a in report.applied_now
+            ],
+            "already_applied": report.already_applied,
+            "skipped": report.skipped,
+        }
+
+    @app.get("/v1/admin/storage/partitions")
+    async def list_storage_partitions(
+        request: Request,
+        table_name: str | None = Query(default=None, pattern="^(ledger_lines|usage_events)$"),
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        target_tables = [table_name] if table_name else sorted(PARTITIONED_TABLE_SPECS)
+        tables_out: list[dict[str, object]] = []
+        for tbl in target_tables:
+            spec = PARTITIONED_TABLE_SPECS[tbl]
+            is_part = await container.partitions.is_table_partitioned(tbl)
+            parts = await container.partitions.list_partitions(tbl)
+            tables_out.append(
+                {
+                    "table_name": spec.table_name,
+                    "partition_column": spec.partition_column,
+                    "description": spec.description,
+                    "is_partitioned": is_part,
+                    "partition_count": len(parts),
+                    "partitions": [
+                        {
+                            "partition_name": p.partition_name,
+                            "schema": p.schema,
+                            "bound_expression": p.bound_expression,
+                            "is_default": p.is_default,
+                            "range_start": p.range_start.isoformat() if p.range_start else None,
+                            "range_end": p.range_end.isoformat() if p.range_end else None,
+                            "size_bytes": p.size_bytes,
+                            "approx_rows": p.approx_rows,
+                        }
+                        for p in parts
+                    ],
+                }
+            )
+        return {
+            "dialect": container.partitions.dialect,
+            "tables": tables_out,
+        }
+
+    @app.post("/v1/admin/storage/partitions/ensure")
+    async def ensure_storage_partitions(
+        body: EnsurePartitionsRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        res = await container.partitions.ensure_monthly_partitions(
+            body.table_name,
+            reference_time=body.reference_time,
+            months_back=body.months_back,
+            months_ahead=body.months_ahead,
+            dry_run=body.dry_run,
+        )
+        return {
+            "table_name": res.table_name,
+            "schema": res.schema,
+            "dialect": res.dialect,
+            "dry_run": res.dry_run,
+            "created": res.created,
+            "existing": res.existing,
+            "planned_ddl": res.planned_ddl,
         }
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---

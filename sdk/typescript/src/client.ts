@@ -291,6 +291,14 @@ export interface PointInTimeBalanceResponse {
   replay_plan: PointInTimeReplayPlan;
 }
 
+export interface EnsurePartitionsParams {
+  tableName: "ledger_lines" | "usage_events";
+  referenceTime?: string;
+  monthsBack?: number;
+  monthsAhead?: number;
+  dryRun?: boolean;
+}
+
 export class TokenLedgerClient {
   public readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -757,5 +765,38 @@ export class TokenLedgerClient {
       ...raw,
       balance_nanos_bigint: parseNanos(raw.balance_nanos_str ?? raw.balance_nanos),
     };
+  }
+
+  public async getSchemaMigrations(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/admin/schema/migrations");
+  }
+
+  public async applySchemaMigrations(options?: {
+    targetVersion?: string;
+  }): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {};
+    if (options?.targetVersion !== undefined) body["target_version"] = options.targetVersion;
+    return this.request("POST", "/v1/admin/schema/migrations/apply", { body });
+  }
+
+  public async listStoragePartitions(options?: {
+    tableName?: "ledger_lines" | "usage_events";
+  }): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/admin/storage/partitions", {
+      query: { table_name: options?.tableName },
+    });
+  }
+
+  public async ensureStoragePartitions(
+    params: EnsurePartitionsParams,
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      table_name: params.tableName,
+      months_back: params.monthsBack ?? 0,
+      months_ahead: params.monthsAhead ?? 3,
+      dry_run: params.dryRun ?? false,
+    };
+    if (params.referenceTime !== undefined) body["reference_time"] = params.referenceTime;
+    return this.request("POST", "/v1/admin/storage/partitions/ensure", { body });
   }
 }

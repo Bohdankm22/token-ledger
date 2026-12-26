@@ -115,3 +115,13 @@ class UpstreamGatewayError(TokenLedgerError):
 class CheckpointConflictError(TokenLedgerError):
     status_code = 409
     error_code = "checkpoint_conflict"
+
+
+class MigrationChecksumMismatchError(TokenLedgerError):
+    status_code = 409
+    error_code = "migration_checksum_mismatch"
+
+
+class PartitionSafetyError(TokenLedgerError):
+    status_code = 409
+    error_code = "partition_safety_violation"

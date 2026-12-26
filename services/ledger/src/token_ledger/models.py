@@ -683,3 +683,39 @@ class AccountBalanceCheckpoint(Base):
         ),
         Index("idx_ckpt_account_cutoff_id", "account_id", "cutoff_at", "id"),
     )
+
+
+class SchemaMigration(Base):
+    __tablename__ = "schema_migrations"
+
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    execution_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    applied_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("execution_ms >= 0", name="ck_schema_migrations_exec_ms_nonneg"),
+    )
+
+
+class PartitionMaintenanceLog(Base):
+    __tablename__ = "partition_maintenance_log"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    table_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    partition_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    range_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    range_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    details_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("action IN ('CREATE', 'DETACH')", name="ck_part_maint_action"),
+        Index("idx_part_maint_table_created", "table_name", "created_at"),
+    )
