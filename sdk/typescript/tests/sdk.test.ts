@@ -406,6 +406,51 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "GET" && url.pathname === "/v1/admin/admission/leases") {
+      return new Response(
+        JSON.stringify({
+          backend: "quota_lease",
+          tranche_size_nanos: 1_000_000_000,
+          active_lease_count: 1,
+          metrics: {
+            local_authorizations: 420,
+            local_releases: 12,
+            tranche_refills: 1,
+            db_fallbacks: 0,
+            revocations: 0,
+          },
+          leases: [
+            {
+              lease_id: "lse_mock_1",
+              org_id: url.searchParams.get("org_id") ?? "org_ent_ts",
+              available_nanos: 580_000_000,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "POST" &&
+      url.pathname.startsWith("/v1/admin/admission/leases/") &&
+      url.pathname.endsWith("/revoke")
+    ) {
+      const orgId = decodeURIComponent(
+        url.pathname.replace("/v1/admin/admission/leases/", "").replace("/revoke", ""),
+      );
+      return new Response(
+        JSON.stringify({
+          org_id: orgId,
+          reason: body?.["reason"] ?? "admin_revoked",
+          revoked_leases: 1,
+          released_unencumbered_nanos: 580_000_000,
+          in_flight_preserved_nanos: 20_000_000,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -913,6 +958,23 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     });
     expect(ensured["dry_run"]).toBe(true);
     expect(ensured["created"]).toEqual(["ledger_lines_y2026m10", "ledger_lines_y2026m11"]);
+  });
+
+  it("inspects and revokes hot-path quota tranche leases via admin API", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const stats = await ledger.getAdmissionLeases({ orgId: "org_ent_ts" });
+    expect(stats["backend"]).toBe("quota_lease");
+    expect((stats["metrics"] as Record<string, unknown>)["local_authorizations"]).toBe(420);
+
+    const revoked = await ledger.revokeAdmissionLeases("org_ent_ts", {
+      reason: "chargeback_freeze",
+      markFrozen: true,
+    });
+    expect(revoked["org_id"]).toBe("org_ent_ts");
+    expect(revoked["revoked_leases"]).toBe(1);
+    expect(revoked["released_unencumbered_nanos"]).toBe(580_000_000);
   });
 });
 

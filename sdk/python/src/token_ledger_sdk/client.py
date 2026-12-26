@@ -606,6 +606,37 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def get_admission_leases(
+        self,
+        *,
+        org_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if org_id is not None:
+            params["org_id"] = org_id
+        resp = await self._client.get(
+            "/v1/admin/admission/leases",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def revoke_admission_leases(
+        self,
+        org_id: str,
+        *,
+        reason: str = "admin_revoked",
+        mark_frozen: bool = False,
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/admin/admission/leases/{org_id}/revoke",
+            json={"reason": reason, "mark_frozen": mark_frozen},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def create_project(
         self,
         *,

@@ -16,6 +16,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import func, select
 
+from token_ledger.admission_backend import (
+    HoldAdmissionBackend,
+    PostgresHoldAdmissionBackend,
+    QuotaTrancheLeaseBackend,
+)
 from token_ledger.attribution_service import AttributionService, parse_metadata
 from token_ledger.auth_service import (
     SCOPE_ADMIN,
@@ -89,6 +94,7 @@ from token_ledger.schemas import (
     PublishPricingRequest,
     PublishVolumeTiersRequest,
     ReleaseHoldRequest,
+    RevokeLeasesRequest,
     RotateApiKeyRequest,
     RunReconciliationRequest,
     SimulateChaosRequest,
@@ -122,6 +128,7 @@ class LedgerContainer:
     reconciliation: ReconciliationService
     migrations: MigrationRunner
     partitions: PartitionManager
+    admission: HoldAdmissionBackend
 
 
 def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
@@ -223,12 +230,31 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         stripe_clearing_shards=c.stripe_clearing_shards,
     )
     credits = CreditsService(db, ledger)
+    admission: HoldAdmissionBackend
+    if c.hold_admission_backend == "quota_lease":
+        admission = QuotaTrancheLeaseBackend(
+            tranche_size_nanos=c.quota_lease_tranche_nanos,
+            lease_ttl_seconds=c.quota_lease_ttl_seconds,
+            max_local_hold_nanos=c.quota_lease_max_hold_nanos,
+        )
+    else:
+        admission = PostgresHoldAdmissionBackend()
+
+    async def _on_org_freeze_change(oid: str, frozen: bool) -> None:
+        if frozen:
+            await admission.revoke_org_leases(oid, reason="org_frozen", mark_frozen=True)
+        else:
+            await admission.unfreeze_org(oid)
+
+    ledger.register_freeze_listener(_on_org_freeze_change)
+
     holds = HoldsService(
         db,
         ledger,
         credits,
         default_ttl_seconds=c.default_hold_ttl_seconds,
         webhooks=webhooks,
+        admission_backend=admission,
     )
     pricing = PricingService(db)
     metering = MeteringService(db, ledger, credits, holds, pricing, webhooks=webhooks)
@@ -250,6 +276,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         webhook_secret=c.stripe_webhook_secret,
         require_custom_secret=(c.app_env.strip().lower() == "production"),
         webhooks=webhooks,
+        admission_backend=admission,
     )
     reconciliation = ReconciliationService(db, ledger, webhooks=webhooks)
     migrations = MigrationRunner(db)
@@ -270,6 +297,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         reconciliation=reconciliation,
         migrations=migrations,
         partitions=partitions,
+        admission=admission,
     )
 
 
@@ -2047,6 +2075,36 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "created": res.created,
             "existing": res.existing,
             "planned_ddl": res.planned_ddl,
+        }
+
+    @app.get("/v1/admin/admission/leases")
+    async def get_admission_leases(
+        request: Request,
+        org_id: str | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        return await container.admission.get_stats(org_id=org_id)
+
+    @app.post("/v1/admin/admission/leases/{org_id}/revoke")
+    async def revoke_admission_leases(
+        org_id: str,
+        request: Request,
+        body: RevokeLeasesRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        res = await container.admission.revoke_org_leases(
+            org_id,
+            reason=body.reason if body else "admin_revoked",
+            mark_frozen=body.mark_frozen if body else False,
+        )
+        return {
+            "org_id": res.org_id,
+            "reason": res.reason,
+            "revoked_leases": res.revoked_leases,
+            "released_unencumbered_nanos": res.released_unencumbered_nanos,
+            "released_unencumbered_usd": nanos_to_usd_str(res.released_unencumbered_nanos),
+            "in_flight_preserved_nanos": res.in_flight_preserved_nanos,
+            "in_flight_preserved_usd": nanos_to_usd_str(res.in_flight_preserved_nanos),
         }
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---

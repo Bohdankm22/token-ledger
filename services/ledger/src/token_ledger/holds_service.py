@@ -21,6 +21,15 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from token_ledger.admission_backend import (
+    TRANCHE_BACKING_MODEL,
+    HoldAdmissionBackend,
+    HoldAdmissionRequest,
+    LeasedHoldRecord,
+    LeasedSettlementOutcome,
+    PostgresHoldAdmissionBackend,
+    is_leased_hold_id,
+)
 from token_ledger.attribution_service import (
     canonicalize_metadata,
     lock_and_check_attribution_in_tx,
@@ -45,7 +54,7 @@ from token_ledger.ledger_service import (
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import CreditHold, Organization
+from token_ledger.models import BudgetPolicy, CreditHold, Organization
 from token_ledger.webhook_dispatcher import (
     EVENT_BUDGET_CAP_EXCEEDED,
     WebhookDispatcher,
@@ -71,12 +80,31 @@ class HoldsService:
         credits: CreditsService,
         default_ttl_seconds: int = 300,
         webhooks: WebhookDispatcher | None = None,
+        admission_backend: HoldAdmissionBackend | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.credits = credits
         self.default_ttl_seconds = default_ttl_seconds
         self.webhooks = webhooks
+        self.admission: HoldAdmissionBackend = admission_backend or PostgresHoldAdmissionBackend()
+        self.admission.bind_holds_service(self)
+
+    def resolve_backing_hold_id(self, hold_id: str | None) -> str | None:
+        if hold_id is None or not is_leased_hold_id(hold_id):
+            return None
+        return self.admission.resolve_backing_hold_id(hold_id)
+
+    async def peek_hold_in_session(
+        self, session: AsyncSession, hold_id: str
+    ) -> CreditHold | LeasedHoldRecord | None:
+        if is_leased_hold_id(hold_id):
+            return self.admission.peek_leased_hold(hold_id)
+        return await session.get(CreditHold, hold_id)
+
+    async def commit_leased_settlements(self, outcomes: list[LeasedSettlementOutcome]) -> None:
+        if outcomes:
+            await self.admission.commit_leased_settlements(outcomes)
 
     async def place_hold(
         self,
@@ -102,9 +130,236 @@ class HoldsService:
         if estimated_tokens < 0:
             raise InvalidRequestError("estimated_tokens cannot be negative")
         meta_json = canonicalize_metadata(metadata)
-
         ts = _norm(now) if now is not None else _utcnow()
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
+
+        req = HoldAdmissionRequest(
+            org_id=org_id,
+            model=model,
+            estimated_max_nanos=estimated_max_nanos,
+            idempotency_key=idempotency_key,
+            ttl_seconds=ttl,
+            now=ts,
+            provider=provider,
+            deployment=deployment,
+            project_id=project_id,
+            end_user_id=end_user_id,
+            agent_run_id=agent_run_id,
+            agent_run_limit_nanos=agent_run_limit_nanos,
+            estimated_tokens=estimated_tokens,
+            is_byok=is_byok,
+            metadata_json=meta_json,
+        )
+        return await self.admission.place_hold(req)
+
+    async def _acquire_tranche_backing_hold_db(
+        self,
+        *,
+        org_id: str,
+        min_required_nanos: int,
+        desired_tranche_nanos: int,
+        backing_ttl_seconds: int,
+        now: datetime,
+    ) -> CreditHold | None:
+        """Lease a bounded prepaid micro-tranche from PostgreSQL (`prepaid_credits -> held_credits`).
+
+        Returns `None` (signaling direct DB fallback) when the organization has active periodic
+        `BudgetPolicy` rules or relies on a postpaid credit line rather than prepaid credits.
+        """
+        prepaid_acc_id = org_prepaid_account(org_id)
+        held_acc_id = org_held_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
+        lock_keys = [org_id, prepaid_acc_id, held_acc_id, postpaid_acc_id]
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+            if org.is_frozen:
+                raise OrganizationFrozenError(f"Organization {org_id} is frozen.")
+
+            active_policies = int(
+                (
+                    await session.execute(
+                        select(func.count(BudgetPolicy.id)).where(
+                            BudgetPolicy.org_id == org_id,
+                            BudgetPolicy.is_enabled.is_(True),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            if active_policies > 0:
+                return None
+
+            await self.credits.expire_org_grants_in_tx(session, org_id=org_id, as_of=now)
+
+            accs = await self.ledger.lock_accounts(
+                session, [prepaid_acc_id, held_acc_id, postpaid_acc_id]
+            )
+            available_prepaid = max(0, accs[prepaid_acc_id].balance_nanos)
+            postpaid_ar = accs[postpaid_acc_id].balance_nanos
+
+            active_holds_total = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(CreditHold.held_nanos), 0)).where(
+                            CreditHold.org_id == org_id,
+                            CreditHold.status == "ACTIVE",
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+
+            spend_headroom = (
+                org.spend_limit_nanos - org.cumulative_spend_nanos - active_holds_total
+                if org.spend_limit_nanos > 0
+                else desired_tranche_nanos
+            )
+            if org.spend_limit_nanos > 0 and spend_headroom < min_required_nanos:
+                raise SpendCapExceededError(
+                    f"Org {org_id} would exceed hard spend cap ({org.spend_limit_nanos} nanos)."
+                )
+
+            ar_deficit = max(0, postpaid_ar - org.postpaid_credit_limit_nanos)
+            effective_prepaid = max(0, available_prepaid - ar_deficit)
+            tranche_nanos = min(desired_tranche_nanos, effective_prepaid, max(0, spend_headroom))
+
+            if tranche_nanos < min_required_nanos:
+                if org.postpaid_credit_limit_nanos > 0:
+                    return None
+                raise InsufficientCreditsError(
+                    f"Insufficient prepaid credits for quota tranche on {org_id}: "
+                    f"requested={min_required_nanos}, available_prepaid={effective_prepaid}"
+                )
+
+            tranche_idem = f"tranche:{org_id}:{uuid.uuid4().hex[:16]}"
+            entry = await self.ledger.post_entry_in_tx(
+                session,
+                entry_type="CREDIT_HOLD_PLACE",
+                description=f"Quota tranche lease backing hold ({org_id}, {tranche_nanos} nanos)",
+                org_id=org_id,
+                idempotency_key=f"hold_place:{tranche_idem}",
+                effective_at=now,
+                lines=[
+                    PostingLine(prepaid_acc_id, "DEBIT", tranche_nanos),
+                    PostingLine(held_acc_id, "CREDIT", tranche_nanos),
+                ],
+                locked_accounts=accs,
+            )
+            backing = CreditHold(
+                id=f"hld_{uuid.uuid4().hex[:16]}",
+                idempotency_key=tranche_idem,
+                org_id=org_id,
+                model=TRANCHE_BACKING_MODEL,
+                provider="internal",
+                deployment="quota-lease",
+                is_byok=False,
+                estimated_tokens=0,
+                held_nanos=tranche_nanos,
+                held_prepaid_nanos=tranche_nanos,
+                held_postpaid_nanos=0,
+                settled_nanos=0,
+                status="ACTIVE",
+                hold_journal_id=entry.id,
+                expires_at=now + timedelta(seconds=backing_ttl_seconds),
+                created_at=now,
+            )
+            session.add(backing)
+            await session.flush()
+            return backing
+
+    async def _shrink_backing_hold_db(
+        self,
+        *,
+        hold_id: str,
+        release_nanos: int,
+        reason: str,
+        now: datetime,
+        expected_org_id: str | None = None,
+    ) -> int:
+        """Partially (or completely) release unencumbered headroom on a tranche backing hold."""
+        if release_nanos <= 0:
+            return 0
+        ts = _norm(now)
+        org_id = expected_org_id
+        if org_id is None:
+            async with self.db.session_factory() as s:
+                h = await s.get(CreditHold, hold_id)
+                if h is None:
+                    return 0
+                org_id = h.org_id
+
+        prepaid_acc_id = org_prepaid_account(org_id)
+        held_acc_id = org_held_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
+        async with self.db.transaction(
+            lock_keys=[org_id, hold_id, prepaid_acc_id, held_acc_id, postpaid_acc_id]
+        ) as session:
+            stmt = select(CreditHold).where(CreditHold.id == hold_id)
+            if not self.db.is_sqlite:
+                stmt = stmt.with_for_update()
+            hold = (await session.execute(stmt)).scalar_one_or_none()
+            if hold is None or hold.status != "ACTIVE" or hold.held_prepaid_nanos <= 0:
+                return 0
+            if expected_org_id is not None and hold.org_id != expected_org_id:
+                raise HoldOwnershipError(
+                    f"Hold {hold_id} belongs to org '{hold.org_id}', not '{expected_org_id}'."
+                )
+
+            actual_release = min(release_nanos, hold.held_prepaid_nanos)
+            is_full_release = actual_release >= hold.held_prepaid_nanos
+            entry = await self.ledger.post_entry_in_tx(
+                session,
+                entry_type="CREDIT_HOLD_RELEASED"
+                if is_full_release
+                else "CREDIT_HOLD_PARTIAL_RELEASE",
+                description=(
+                    f"Quota tranche backing hold {hold.id} "
+                    f"{'released' if is_full_release else 'shrunk'} ({reason})"
+                ),
+                org_id=hold.org_id,
+                reference_id=hold.id,
+                idempotency_key=f"hold_shrink:{hold.id}:{uuid.uuid4().hex[:12]}",
+                effective_at=ts,
+                lines=[
+                    PostingLine(held_acc_id, "DEBIT", actual_release),
+                    PostingLine(prepaid_acc_id, "CREDIT", actual_release),
+                ],
+            )
+            if is_full_release:
+                hold.status = "RELEASED"
+                hold.settlement_journal_id = entry.id
+                hold.resolved_at = ts
+            else:
+                hold.held_prepaid_nanos -= actual_release
+                hold.held_nanos -= actual_release
+            await session.flush()
+
+            await self.credits.expire_org_grants_in_tx(session, org_id=hold.org_id, as_of=ts)
+            await self.credits.offset_excess_ar_from_prepaid_in_tx(
+                session, org_id=hold.org_id, effective_at=ts
+            )
+            return actual_release
+
+    async def _place_hold_db(self, req: HoldAdmissionRequest) -> CreditHold:
+        org_id = req.org_id
+        model = req.model
+        estimated_max_nanos = req.estimated_max_nanos
+        idempotency_key = req.idempotency_key
+        ts = req.now
+        ttl = req.ttl_seconds
+        provider = req.provider
+        deployment = req.deployment
+        project_id = req.project_id
+        end_user_id = req.end_user_id
+        agent_run_id = req.agent_run_id
+        agent_run_limit_nanos = req.agent_run_limit_nanos
+        estimated_tokens = req.estimated_tokens
+        is_byok = req.is_byok
+        meta_json = req.metadata_json
+
         prepaid_acc_id = org_prepaid_account(org_id)
         held_acc_id = org_held_account(org_id)
         postpaid_acc_id = org_postpaid_ar_account(org_id)
@@ -298,6 +553,18 @@ class HoldsService:
             )
 
         ts = _norm(effective_at) if effective_at is not None else _utcnow()
+        if is_leased_hold_id(hold_id):
+            return await self._settle_leased_hold_in_tx(
+                session,
+                sub_hold_id=hold_id,
+                actual_cost_nanos=actual_cost_nanos,
+                upstream_cogs_nanos=upstream_cogs_nanos,
+                reference_id=reference_id,
+                routing_key=routing_key,
+                ts=ts,
+                expected_org_id=expected_org_id,
+            )
+
         stmt = select(CreditHold).where(CreditHold.id == hold_id)
         if not self.db.is_sqlite:
             stmt = stmt.with_for_update()
@@ -412,6 +679,155 @@ class HoldsService:
 
         return hold, entry.id
 
+    async def _settle_leased_hold_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        sub_hold_id: str,
+        actual_cost_nanos: int,
+        upstream_cogs_nanos: int,
+        reference_id: str,
+        routing_key: str | None,
+        ts: datetime,
+        expected_org_id: str | None,
+    ) -> tuple[CreditHold, str | None]:
+        sub = self.admission.peek_leased_hold(sub_hold_id)
+        if sub is None:
+            raise EntityNotFoundError(f"Hold not found: {sub_hold_id}")
+        if expected_org_id is not None and sub.org_id != expected_org_id:
+            raise HoldOwnershipError(
+                f"Hold {sub_hold_id} belongs to org '{sub.org_id}', not '{expected_org_id}'."
+            )
+        if sub.status != "ACTIVE":
+            raise InvalidHoldStateError(
+                f"Hold {sub_hold_id} cannot be settled from state '{sub.status}'."
+            )
+
+        stmt = select(CreditHold).where(CreditHold.id == sub.backing_hold_id)
+        if not self.db.is_sqlite:
+            stmt = stmt.with_for_update()
+        backing = (await session.execute(stmt)).scalar_one_or_none()
+        if backing is None:
+            raise EntityNotFoundError(f"Backing hold not found: {sub.backing_hold_id}")
+
+        org_id = sub.org_id
+        prepaid_acc_id = org_prepaid_account(org_id)
+        held_acc_id = org_held_account(org_id)
+        postpaid_acc_id = org_postpaid_ar_account(org_id)
+        eff_routing_key = routing_key or sub.idempotency_key or reference_id or sub_hold_id
+        rev_acc_id, cogs_acc_id, payable_acc_id = self.ledger.usage_shard_accounts(eff_routing_key)
+
+        backing_avail = backing.held_prepaid_nanos if backing.status == "ACTIVE" else 0
+        drawn_from_backing = min(actual_cost_nanos, sub.held_nanos, backing_avail)
+
+        if actual_cost_nanos == 0:
+            journal_id: str | None = None
+            if upstream_cogs_nanos > 0:
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="CREDIT_HOLD_SETTLE_ZERO",
+                    description=f"Zero-revenue settlement for leased hold {sub.id} (cogs={upstream_cogs_nanos})",
+                    org_id=org_id,
+                    reference_id=reference_id,
+                    idempotency_key=f"hold_settle:{sub.id}",
+                    effective_at=ts,
+                    lines=[
+                        PostingLine(cogs_acc_id, "DEBIT", upstream_cogs_nanos),
+                        PostingLine(payable_acc_id, "CREDIT", upstream_cogs_nanos),
+                    ],
+                )
+                journal_id = entry.id
+            session.info.setdefault("pending_leased_settlements", []).append(
+                LeasedSettlementOutcome(
+                    sub_hold_id=sub.id,
+                    backing_hold_id=backing.id,
+                    org_id=org_id,
+                    reserved_nanos=sub.held_nanos,
+                    drawn_from_backing_nanos=0,
+                    actual_cost_nanos=0,
+                    settlement_journal_id=journal_id,
+                    resolved_at=ts,
+                )
+            )
+            res_hold = sub.to_credit_hold()
+            res_hold.status = "SETTLED"
+            res_hold.settled_nanos = 0
+            res_hold.settlement_journal_id = journal_id
+            res_hold.resolved_at = ts
+            return res_hold, journal_id
+
+        alloc = await self.credits.allocate_usage_funding_in_tx(
+            session,
+            org_id=org_id,
+            amount_nanos=actual_cost_nanos,
+            as_of=ts,
+            allow_postpaid=True,
+            from_held_nanos=drawn_from_backing,
+            from_held_postpaid_nanos=0,
+            allow_frozen_settlement=True,
+            grant_validity_as_of=_norm(sub.created_at),
+        )
+
+        lines: list[PostingLine] = [
+            PostingLine(rev_acc_id, "CREDIT", actual_cost_nanos),
+        ]
+        if drawn_from_backing > 0:
+            lines.append(PostingLine(held_acc_id, "DEBIT", drawn_from_backing))
+
+        if alloc.prepaid_nanos < drawn_from_backing:
+            surplus = drawn_from_backing - alloc.prepaid_nanos
+            lines.append(PostingLine(prepaid_acc_id, "CREDIT", surplus))
+        elif alloc.prepaid_nanos > drawn_from_backing:
+            extra_prepaid = alloc.prepaid_nanos - drawn_from_backing
+            lines.append(PostingLine(prepaid_acc_id, "DEBIT", extra_prepaid))
+
+        if alloc.postpaid_nanos > 0:
+            lines.append(PostingLine(postpaid_acc_id, "DEBIT", alloc.postpaid_nanos))
+        if upstream_cogs_nanos > 0:
+            lines.append(PostingLine(cogs_acc_id, "DEBIT", upstream_cogs_nanos))
+            lines.append(PostingLine(payable_acc_id, "CREDIT", upstream_cogs_nanos))
+
+        entry = await self.ledger.post_entry_in_tx(
+            session,
+            entry_type="CREDIT_HOLD_SETTLE",
+            description=f"Settled leased hold {sub.id} for {sub.model} ({actual_cost_nanos} nanos)",
+            org_id=org_id,
+            reference_id=reference_id,
+            idempotency_key=f"hold_settle:{sub.id}",
+            effective_at=ts,
+            lines=lines,
+        )
+
+        backing.settled_nanos += actual_cost_nanos
+        backing.settlement_journal_id = entry.id
+        if drawn_from_backing > 0 and backing.status == "ACTIVE":
+            if drawn_from_backing >= backing.held_prepaid_nanos:
+                backing.status = "SETTLED"
+                backing.resolved_at = ts
+            else:
+                backing.held_prepaid_nanos -= drawn_from_backing
+                backing.held_nanos -= drawn_from_backing
+        await session.flush()
+
+        session.info.setdefault("pending_leased_settlements", []).append(
+            LeasedSettlementOutcome(
+                sub_hold_id=sub.id,
+                backing_hold_id=backing.id,
+                org_id=org_id,
+                reserved_nanos=sub.held_nanos,
+                drawn_from_backing_nanos=drawn_from_backing,
+                actual_cost_nanos=actual_cost_nanos,
+                settlement_journal_id=entry.id,
+                resolved_at=ts,
+            )
+        )
+        res_hold = sub.to_credit_hold()
+        res_hold.status = "SETTLED"
+        res_hold.settled_nanos = actual_cost_nanos
+        res_hold.settlement_journal_id = entry.id
+        res_hold.resolved_at = ts
+        return res_hold, entry.id
+
     async def settle_hold(
         self,
         *,
@@ -425,7 +841,16 @@ class HoldsService:
     ) -> CreditHold:
         org_id = expected_org_id
         hold_idem: str | None = None
-        if org_id is None or routing_key is None:
+        backing_hold_id = self.resolve_backing_hold_id(hold_id)
+        if is_leased_hold_id(hold_id):
+            sub = self.admission.peek_leased_hold(hold_id)
+            if sub is None:
+                raise EntityNotFoundError(f"Hold not found: {hold_id}")
+            if org_id is None:
+                org_id = sub.org_id
+            hold_idem = sub.idempotency_key
+            backing_hold_id = sub.backing_hold_id
+        elif org_id is None or routing_key is None:
             async with self.db.session_factory() as s:
                 h = await s.get(CreditHold, hold_id)
                 if h is None:
@@ -439,7 +864,7 @@ class HoldsService:
 
         lock_keys = [
             org_id,
-            hold_id,
+            backing_hold_id or hold_id,
             org_prepaid_account(org_id),
             org_held_account(org_id),
             org_postpaid_ar_account(org_id),
@@ -447,6 +872,7 @@ class HoldsService:
             cogs_acc_id,
             payable_acc_id,
         ]
+        pending_leased: list[LeasedSettlementOutcome] = []
         async with self.db.transaction(lock_keys=lock_keys) as session:
             hold, _ = await self.settle_hold_in_tx(
                 session,
@@ -458,9 +884,30 @@ class HoldsService:
                 effective_at=effective_at,
                 expected_org_id=expected_org_id,
             )
-            return hold
+            pending_leased = list(session.info.pop("pending_leased_settlements", []))
+        if pending_leased:
+            await self.commit_leased_settlements(pending_leased)
+        return hold
 
     async def release_hold(
+        self,
+        *,
+        hold_id: str,
+        reason: str = "client_released",
+        mark_expired: bool = False,
+        now: datetime | None = None,
+        expected_org_id: str | None = None,
+    ) -> CreditHold:
+        ts = _norm(now) if now is not None else _utcnow()
+        return await self.admission.release_hold(
+            hold_id=hold_id,
+            reason=reason,
+            mark_expired=mark_expired,
+            now=ts,
+            expected_org_id=expected_org_id,
+        )
+
+    async def _release_hold_db(
         self,
         *,
         hold_id: str,
@@ -534,8 +981,15 @@ class HoldsService:
     async def sweep_expired_holds(
         self, as_of: datetime | None = None, batch_size: int = 500
     ) -> list[CreditHold]:
-        """Expire ACTIVE holds whose `expires_at <= as_of` using SQL index pushdown."""
-        now = _norm(as_of) or _utcnow()
+        """Expire ACTIVE leased & DB holds whose `expires_at <= as_of`."""
+        now = _norm(as_of) if as_of is not None else _utcnow()
+        return await self.admission.sweep_expired(as_of=now, batch_size=batch_size)
+
+    async def _sweep_expired_db(
+        self, as_of: datetime | None = None, batch_size: int = 500
+    ) -> list[CreditHold]:
+        """Expire ACTIVE DB holds whose `expires_at <= as_of` using SQL index pushdown."""
+        now = _norm(as_of) if as_of is not None else _utcnow()
         async with self.db.session_factory() as session:
             stmt = (
                 select(CreditHold.id, CreditHold.org_id)
@@ -551,7 +1005,7 @@ class HoldsService:
         for hid, oid in expired_rows:
             try:
                 swept.append(
-                    await self.release_hold(
+                    await self._release_hold_db(
                         hold_id=hid,
                         reason="ttl_expired",
                         mark_expired=True,

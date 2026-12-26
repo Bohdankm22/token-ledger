@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     gateway_default_hold_compute_ms: int = 30_000
     usage_revenue_shards: int = Field(default=64, ge=1, le=1024)
     stripe_clearing_shards: int = Field(default=16, ge=1, le=1024)
+    hold_admission_backend: str = Field(
+        default="postgres",
+        pattern="^(postgres|quota_lease)$",
+    )
+    quota_lease_tranche_nanos: int = Field(default=1_000_000_000, ge=1)
+    quota_lease_ttl_seconds: int = Field(default=60, ge=5, le=3600)
+    quota_lease_max_hold_nanos: int = Field(default=250_000_000, ge=1)
 
 
 settings = Settings()

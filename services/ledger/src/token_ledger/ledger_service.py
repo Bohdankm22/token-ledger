@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -161,6 +162,11 @@ class LedgerService:
         self.db = db
         self.usage_revenue_shards = usage_revenue_shards
         self.stripe_clearing_shards = stripe_clearing_shards
+        self._freeze_listeners: list[Callable[[str, bool], Awaitable[None]]] = []
+
+    def register_freeze_listener(self, listener: Callable[[str, bool], Awaitable[None]]) -> None:
+        """Register an async hook invoked immediately after `org.is_frozen` commits."""
+        self._freeze_listeners.append(listener)
 
     def usage_shard_accounts(self, routing_key: str) -> tuple[str, str, str]:
         """Deterministically route usage revenue, COGS, and provider payable to a co-located shard."""
@@ -298,7 +304,10 @@ class LedgerService:
             newly_frozen = is_frozen and not org.is_frozen
             org.is_frozen = is_frozen
             await session.flush()
-            return org, newly_frozen
+
+        for listener in self._freeze_listeners:
+            await listener(org_id, is_frozen)
+        return org, newly_frozen
 
     async def update_organization_alerts(
         self,
