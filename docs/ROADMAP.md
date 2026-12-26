@@ -93,7 +93,7 @@ flowchart LR
   - **Scope:** `models.py`, `ledger_service.py`, `reconciliation_service.py`, `api.py`.
   - **Deliverables:** Persist immutable closed-window `account_balance_checkpoints` so `get_point_in_time_balance()` and historical audits sum `checkpoint.balance_nanos + SUM(delta lines after checkpoint)` instead of scanning full table history from genesis.
 
-- [ ] **Day 13 — Versioned Schema Migration Engine & PostgreSQL Declarative Monthly Partitioning**
+- [x] **Day 13 — Versioned Schema Migration Engine & PostgreSQL Declarative Monthly Partitioning** ([#53](https://github.com/Bohdankm22/token-ledger/issues/53))
   - **Scope:** `services/ledger/migrations/`, `db.py`, `partition_manager.py`, `tests/test_migrations_and_partitions.py`.
   - **Deliverables:** Add versioned schema migration tracking (`schema_migrations` + forward migration runner) and PostgreSQL 16 monthly range-partition helpers (`PARTITION BY RANGE`) for append-heavy `ledger_lines` and `usage_events`.
 

@@ -36,6 +36,7 @@ export {
   type CreateProjectParams,
   type CreateVolumeTiersParams,
   type CreateWebhookEndpointParams,
+  type EnsurePartitionsParams,
   type EstimateCostParams,
   type GetGrossMarginAnalyticsParams,
   type GrantCreditsParams,

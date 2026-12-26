@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import Text, bindparam, event, text
@@ -28,6 +30,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from token_ledger.models import Base
+
+if TYPE_CHECKING:
+    from token_ledger.migrations import MigrationRunReport, MigrationStatusReport
 
 _SQLITE_TRIGGERS = (
     """
@@ -278,6 +283,29 @@ class Database:
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
             await self._install_triggers(conn)
+
+    async def run_migrations(
+        self,
+        *,
+        migrations_dir: Path | str | None = None,
+        target_version: str | None = None,
+    ) -> MigrationRunReport:
+        """Apply pending versioned SQL migrations tracked in `schema_migrations`."""
+        from token_ledger.migrations import MigrationRunner
+
+        runner = MigrationRunner(self, migrations_dir=migrations_dir)
+        return await runner.apply_migrations(target_version=target_version)
+
+    async def get_migration_status(
+        self,
+        *,
+        migrations_dir: Path | str | None = None,
+    ) -> MigrationStatusReport:
+        """Inspect applied, pending, skipped, and mismatched schema migrations."""
+        from token_ledger.migrations import MigrationRunner
+
+        runner = MigrationRunner(self, migrations_dir=migrations_dir)
+        return await runner.get_status()
 
     async def ping(self) -> bool:
         """Execute a lightweight `SELECT 1` connectivity check for `/ready` probes."""

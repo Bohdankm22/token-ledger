@@ -1,4 +1,5 @@
 -- TokenLedger PostgreSQL 16 Production Schema
+-- @dialect: postgresql
 -- All monetary quantities are stored as exact BIGINT nanodollars (1 USD = 1,000,000,000 nanodollars).
 -- Zero floating-point columns exist anywhere in financial tables.
 -- Enforces double-entry balance and append-only immutability directly inside PostgreSQL via triggers.

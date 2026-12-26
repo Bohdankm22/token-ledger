@@ -339,6 +339,73 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "GET" && url.pathname === "/v1/admin/schema/migrations") {
+      return new Response(
+        JSON.stringify({
+          dialect: "postgresql",
+          applied_count: 2,
+          pending_count: 0,
+          skipped_count: 0,
+          checksum_mismatches: [],
+          applied: [
+            { version: "001", name: "initial_schema" },
+            { version: "002", name: "schema_migrations_and_partition_audit" },
+          ],
+          pending: [],
+          skipped: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/admin/schema/migrations/apply") {
+      return new Response(
+        JSON.stringify({
+          dialect: "postgresql",
+          applied_now_count: 0,
+          applied_now: [],
+          already_applied: ["001", "002"],
+          skipped: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/admin/storage/partitions") {
+      return new Response(
+        JSON.stringify({
+          dialect: "postgresql",
+          tables: [
+            {
+              table_name: url.searchParams.get("table_name") ?? "ledger_lines",
+              partition_column: "created_at",
+              is_partitioned: true,
+              partition_count: 4,
+              partitions: [{ partition_name: "ledger_lines_y2026m09", is_default: false }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/admin/storage/partitions/ensure") {
+      return new Response(
+        JSON.stringify({
+          table_name: body?.["table_name"] ?? "ledger_lines",
+          schema: "public",
+          dialect: "postgresql",
+          dry_run: Boolean(body?.["dry_run"]),
+          created: ["ledger_lines_y2026m10", "ledger_lines_y2026m11"],
+          existing: ["ledger_lines_y2026m09"],
+          planned_ddl: [
+            "CREATE TABLE IF NOT EXISTS ledger_lines_y2026m10 PARTITION OF ledger_lines FOR VALUES FROM ('2026-10-01T00:00:00+00:00') TO ('2026-11-01T00:00:00+00:00')",
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -822,6 +889,30 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
       delta_lines_scanned: 3,
       used_pure_id_range: true,
     });
+  });
+
+  it("inspects schema migrations and manages PostgreSQL monthly storage partitions", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const migStatus = await ledger.getSchemaMigrations();
+    expect(migStatus["applied_count"]).toBe(2);
+    expect(migStatus["pending_count"]).toBe(0);
+
+    const migApply = await ledger.applySchemaMigrations();
+    expect(migApply["already_applied"]).toEqual(["001", "002"]);
+
+    const parts = await ledger.listStoragePartitions({ tableName: "ledger_lines" });
+    expect((parts["tables"] as Array<Record<string, unknown>>)[0]?.["is_partitioned"]).toBe(true);
+
+    const ensured = await ledger.ensureStoragePartitions({
+      tableName: "ledger_lines",
+      referenceTime: "2026-09-15T00:00:00Z",
+      monthsAhead: 2,
+      dryRun: true,
+    });
+    expect(ensured["dry_run"]).toBe(true);
+    expect(ensured["created"]).toEqual(["ledger_lines_y2026m10", "ledger_lines_y2026m11"]);
   });
 });
 

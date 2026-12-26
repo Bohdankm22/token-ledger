@@ -284,3 +284,15 @@ class CreateCheckpointsRequest(BaseModel):
     cutoff_at: datetime | None = None
     org_id: str | None = Field(default=None, min_length=1, max_length=120)
     account_ids: list[str] | None = Field(default=None, max_length=500)
+
+
+class ApplyMigrationsRequest(BaseModel):
+    target_version: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class EnsurePartitionsRequest(BaseModel):
+    table_name: str = Field(..., pattern="^(ledger_lines|usage_events)$")
+    reference_time: datetime | None = None
+    months_back: int = Field(default=0, ge=0, le=60)
+    months_ahead: int = Field(default=3, ge=0, le=60)
+    dry_run: bool = False

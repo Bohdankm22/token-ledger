@@ -541,6 +541,71 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def get_schema_migrations(self) -> dict[str, Any]:
+        resp = await self._client.get(
+            "/v1/admin/schema/migrations",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def apply_schema_migrations(
+        self,
+        *,
+        target_version: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if target_version is not None:
+            body["target_version"] = target_version
+        resp = await self._client.post(
+            "/v1/admin/schema/migrations/apply",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_storage_partitions(
+        self,
+        *,
+        table_name: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if table_name is not None:
+            params["table_name"] = table_name
+        resp = await self._client.get(
+            "/v1/admin/storage/partitions",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def ensure_storage_partitions(
+        self,
+        *,
+        table_name: str,
+        reference_time: str | None = None,
+        months_back: int = 0,
+        months_ahead: int = 3,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "table_name": table_name,
+            "months_back": months_back,
+            "months_ahead": months_ahead,
+            "dry_run": dry_run,
+        }
+        if reference_time is not None:
+            body["reference_time"] = reference_time
+        resp = await self._client.post(
+            "/v1/admin/storage/partitions/ensure",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def create_project(
         self,
         *,
