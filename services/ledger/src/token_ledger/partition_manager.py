@@ -582,11 +582,12 @@ class PartitionManager:
         schema: str | None = None,
         ref_schema: str | None = None,
         include_foreign_keys: bool = True,
+        include_default_partition: bool = True,
         reference_time: datetime | None = None,
         months_back: int = 1,
         months_ahead: int = 3,
     ) -> dict[str, list[str]]:
-        """Create declaratively partitioned PostgreSQL 16 tables + DEFAULT + rolling monthly children."""
+        """Create declaratively partitioned PostgreSQL 16 tables + optional DEFAULT + rolling monthly children."""
         if self.db.is_sqlite:
             raise InvalidRequestError(
                 "Declarative monthly range partitioning requires PostgreSQL 16; "
@@ -612,11 +613,11 @@ class PartitionManager:
                     schema=target_schema,
                     ref_schema=ref_schema,
                     include_foreign_keys=include_foreign_keys,
-                    include_default_partition=True,
+                    include_default_partition=include_default_partition,
                 ):
                     await conn.exec_driver_sql(stmt)
 
-                part_names = [f"{tbl}_default"]
+                part_names = [f"{tbl}_default"] if include_default_partition else []
                 for mr in ranges:
                     for stmt in build_monthly_partition_ddl(
                         tbl, mr, schema=target_schema, install_ledger_triggers=True
@@ -779,6 +780,12 @@ class PartitionManager:
             )
 
         partitions = await self.list_partitions(spec.table_name, schema=target_schema)
+        if concurrently and not dry_run and any(p.is_default for p in partitions):
+            raise InvalidRequestError(
+                f"PostgreSQL forbids DETACH PARTITION CONCURRENTLY when a DEFAULT partition "
+                f"exists on '{target_schema}.{spec.table_name}'. Detach synchronously "
+                "(concurrently=False) or omit the DEFAULT partition."
+            )
         candidates = [
             p
             for p in partitions

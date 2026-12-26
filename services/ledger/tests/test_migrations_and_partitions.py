@@ -514,7 +514,21 @@ async def test_partition_ddl_math_and_postgresql_declarative_monthly_partitionin
         assert "ledger_lines_y2026m05" not in remaining_ll
         assert "ledger_lines_y2026m06" in remaining_ll
 
-        # Also verify `DETACH PARTITION CONCURRENTLY` path on `usage_events_y2026m05`
+        # PostgreSQL forbids `DETACH PARTITION CONCURRENTLY` while a DEFAULT partition exists
+        with pytest.raises(InvalidRequestError, match="DEFAULT partition"):
+            await pm.detach_partitions_before(
+                "usage_events",
+                cutoff_before=datetime(2026, 6, 1, tzinfo=UTC),
+                schema=test_schema,
+                concurrently=True,
+            )
+
+        # Detaching the DEFAULT partition enables live `DETACH PARTITION CONCURRENTLY` (AUTOCOMMIT)
+        async with container.db.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                f"ALTER TABLE {test_schema}.usage_events "
+                f"DETACH PARTITION {test_schema}.usage_events_default"
+            )
         det_ue = await pm.detach_partitions_before(
             "usage_events",
             cutoff_before=datetime(2026, 6, 1, tzinfo=UTC),
