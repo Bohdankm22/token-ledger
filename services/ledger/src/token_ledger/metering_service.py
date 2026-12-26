@@ -25,6 +25,7 @@ from typing import Any
 
 from sqlalchemy import case, func, select
 
+from token_ledger.admission_backend import LeasedSettlementOutcome
 from token_ledger.attribution_service import (
     canonicalize_metadata,
     lock_and_check_attribution_in_tx,
@@ -48,7 +49,7 @@ from token_ledger.ledger_service import (
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import CreditHold, Organization, UsageEvent
+from token_ledger.models import Organization, UsageEvent
 from token_ledger.money import (
     BPS_DENOMINATOR,
     UsageCostBreakdown,
@@ -281,8 +282,9 @@ class MeteringService:
             cogs_acc_id,
             payable_acc_id,
         ]
+        backing_hold_id = self.holds.resolve_backing_hold_id(hold_id)
         if hold_id:
-            lock_keys.append(hold_id)
+            lock_keys.append(backing_hold_id or hold_id)
         if project_id:
             lock_keys.append(f"proj:{project_id}")
         if agent_run_id:
@@ -297,6 +299,7 @@ class MeteringService:
             + embedding_tokens
         )
         pending_wh_ids: list[str] = []
+        pending_leased: list[LeasedSettlementOutcome] = []
         try:
             async with self.db.transaction(lock_keys=lock_keys) as session:
                 existing = (
@@ -330,7 +333,7 @@ class MeteringService:
                     raise EntityNotFoundError(f"Organization not found: {org_id}")
 
                 if hold_id is not None:
-                    existing_hold = await session.get(CreditHold, hold_id)
+                    existing_hold = await self.holds.peek_hold_in_session(session, hold_id)
                     if existing_hold is not None:
                         if is_byok is not None and is_byok != existing_hold.is_byok:
                             raise InvalidRequestError(
@@ -594,7 +597,7 @@ class MeteringService:
                     computed_cost_nanos=breakdown.total_nanos,
                     upstream_cogs_nanos=breakdown.upstream_cogs_nanos,
                     gross_margin_nanos=breakdown.gross_margin_nanos,
-                    hold_id=hold_id,
+                    hold_id=backing_hold_id or hold_id,
                     journal_entry_id=journal_id,
                     event_timestamp=eff_ts,
                 )
@@ -607,6 +610,7 @@ class MeteringService:
                     project_id=resolved_project_id,
                     as_of=eff_ts,
                 )
+                pending_leased = list(session.info.pop("pending_leased_settlements", []))
         except (SpendCapExceededError, VelocityLimitExceededError) as exc:
             if self.webhooks is not None:
                 await self.webhooks.emit_event(
@@ -631,6 +635,8 @@ class MeteringService:
                 )
             raise
 
+        if pending_leased:
+            await self.holds.commit_leased_settlements(pending_leased)
         if pending_wh_ids and self.webhooks is not None:
             await self.webhooks.deliver_by_ids(pending_wh_ids, now=eff_ts)
         return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)

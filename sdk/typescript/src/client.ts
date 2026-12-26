@@ -799,4 +799,24 @@ export class TokenLedgerClient {
     if (params.referenceTime !== undefined) body["reference_time"] = params.referenceTime;
     return this.request("POST", "/v1/admin/storage/partitions/ensure", { body });
   }
+
+  public async getAdmissionLeases(options?: {
+    orgId?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/admin/admission/leases", {
+      query: { org_id: options?.orgId },
+    });
+  }
+
+  public async revokeAdmissionLeases(
+    orgId: string,
+    options?: { reason?: string; markFrozen?: boolean },
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/admin/admission/leases/${encodeURIComponent(orgId)}/revoke`, {
+      body: {
+        reason: options?.reason ?? "admin_revoked",
+        mark_frozen: options?.markFrozen ?? false,
+      },
+    });
+  }
 }

@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from token_ledger.admission_backend import HoldAdmissionBackend
 from token_ledger.db import Database
 from token_ledger.errors import EntityNotFoundError, InvalidRequestError, WebhookSignatureError
 from token_ledger.ledger_service import (
@@ -107,12 +108,14 @@ class StripeService:
         *,
         require_custom_secret: bool = False,
         webhooks: WebhookDispatcher | None = None,
+        admission_backend: HoldAdmissionBackend | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.webhook_secret = webhook_secret
         self.require_custom_secret = require_custom_secret
         self.webhooks = webhooks
+        self.admission = admission_backend
 
     async def _lock_prepaid_grants(self, session: AsyncSession, org_id: str) -> list[CreditGrant]:
         stmt = (
@@ -220,6 +223,7 @@ class StripeService:
         ]
 
         pending_wh_ids: list[str] = []
+        freeze_action: str | None = None  # "freeze" | "unfreeze"
         now = datetime.now(UTC)
         async with self.db.transaction(lock_keys=lock_keys) as session:
             existing = (
@@ -350,6 +354,7 @@ class StripeService:
                 if metadata.get("auto_freeze", "true").lower() == "true":
                     was_frozen = org.is_frozen
                     org.is_frozen = True
+                    freeze_action = "freeze"
                     if not was_frozen and self.webhooks is not None:
                         pending_wh_ids.extend(
                             await self.webhooks.enqueue_event_in_tx(
@@ -385,6 +390,7 @@ class StripeService:
                 )
                 journal_id = entry.id
                 org.is_frozen = False
+                freeze_action = "unfreeze"
 
             elif event_type == "charge.dispute.lost":
                 disputed_acc_id = org_disputed_ar_account(org_id)
@@ -440,6 +446,16 @@ class StripeService:
             )
             session.add(rec)
             await session.flush()
+
+        if self.admission is not None:
+            if freeze_action == "freeze":
+                await self.admission.revoke_org_leases(
+                    org_id,
+                    reason=f"stripe_dispute_created:{stripe_event_id}",
+                    mark_frozen=True,
+                )
+            elif freeze_action == "unfreeze":
+                await self.admission.unfreeze_org(org_id)
 
         if pending_wh_ids and self.webhooks is not None:
             await self.webhooks.deliver_by_ids(pending_wh_ids, now=now)

@@ -97,7 +97,7 @@ flowchart LR
   - **Scope:** `services/ledger/migrations/`, `db.py`, `partition_manager.py`, `tests/test_migrations_and_partitions.py`.
   - **Deliverables:** Add versioned schema migration tracking (`schema_migrations` + forward migration runner) and PostgreSQL 16 monthly range-partition helpers (`PARTITION BY RANGE`) for append-heavy `ledger_lines` and `usage_events`.
 
-- [ ] **Day 14 — Pluggable `HoldAdmissionBackend` & Sub-Millisecond Quota Tranche Leasing (Part 1 of [#11](https://github.com/Bohdankm22/token-ledger/issues/11))**
+- [x] **Day 14 — Pluggable `HoldAdmissionBackend` & Sub-Millisecond Quota Tranche Leasing (Part 1 of [#11](https://github.com/Bohdankm22/token-ledger/issues/11))** ([#55](https://github.com/Bohdankm22/token-ledger/issues/55))
   - **Scope:** `admission_backend.py`, `holds_service.py`, `stripe_service.py`, `tests/test_quota_leasing.py`.
   - **Deliverables:** Introduce `HoldAdmissionBackend` with a bounded **Quota Tranche Leasing** implementation (plus optional Redis Lua adapter) allowing workers to lease micro-tranches (e.g., `$1.00`) from an org's prepaid wallet and authorize sub-cent holds locally in `< 1 ms` p99, with immediate lease revocation when `org.is_frozen` flips on dispute.
 

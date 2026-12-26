@@ -296,3 +296,8 @@ class EnsurePartitionsRequest(BaseModel):
     months_back: int = Field(default=0, ge=0, le=60)
     months_ahead: int = Field(default=3, ge=0, le=60)
     dry_run: bool = False
+
+
+class RevokeLeasesRequest(BaseModel):
+    reason: str = Field(default="admin_revoked", min_length=1, max_length=200)
+    mark_frozen: bool = False
