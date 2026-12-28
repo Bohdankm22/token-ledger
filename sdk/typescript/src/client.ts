@@ -299,6 +299,91 @@ export interface EnsurePartitionsParams {
   dryRun?: boolean;
 }
 
+export interface CloseBillingPeriodParams {
+  orgId: string;
+  periodStart: string;
+  periodEnd: string;
+  dueDays?: number;
+  idempotencyKey?: string;
+  stripeCustomerId?: string;
+  currency?: string;
+}
+
+export interface InvoiceLineItemResponse {
+  id: string;
+  invoice_id: string;
+  org_id: string;
+  provider: string;
+  model: string;
+  deployment: string;
+  pricing_version_id: string;
+  description: string;
+  event_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  compute_ms: number;
+  tool_calls: number;
+  gross_amount_nanos: number;
+  gross_amount_nanos_str: string;
+  gross_amount_usd: string;
+  volume_discount_nanos: number;
+  volume_discount_usd: string;
+  net_amount_nanos: number;
+  net_amount_nanos_str: string;
+  net_amount_usd: string;
+  amount_cents: number;
+}
+
+export interface InvoiceResponse {
+  invoice_id: string;
+  invoice_number: string;
+  idempotency_key: string | null;
+  org_id: string;
+  currency: string;
+  status: "FINALIZED" | "PAID" | "VOID";
+  period_start: string;
+  period_end: string;
+  due_at: string;
+  opening_ar_nanos: number;
+  opening_ar_usd: string;
+  gross_usage_nanos: number;
+  gross_usage_usd: string;
+  volume_discount_nanos: number;
+  volume_discount_usd: string;
+  total_usage_nanos: number;
+  total_usage_nanos_str: string;
+  total_usage_usd: string;
+  prepaid_applied_nanos: number;
+  prepaid_applied_usd: string;
+  postpaid_ar_accrued_nanos: number;
+  postpaid_ar_accrued_usd: string;
+  other_ar_adjustments_nanos: number;
+  period_ar_payments_nanos: number;
+  closing_ar_nanos: number;
+  closing_ar_nanos_str: string;
+  closing_ar_usd: string;
+  amount_due_nanos: number;
+  amount_due_nanos_str: string;
+  amount_due_nanos_bigint: bigint;
+  amount_due_usd: string;
+  amount_due_cents: number;
+  ar_reconciliation_diff_nanos: number;
+  line_item_count: number;
+  usage_event_count: number;
+  stripe_invoice_id: string | null;
+  payment_journal_entry_id: string | null;
+  void_reason: string | null;
+  finalized_at: string;
+  paid_at: string | null;
+  voided_at: string | null;
+  idempotent_replay?: boolean;
+  line_items?: InvoiceLineItemResponse[];
+  stripe_payload?: Record<string, unknown>;
+}
+
 export class TokenLedgerClient {
   public readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -834,5 +919,94 @@ export class TokenLedgerClient {
 
   public async getRollupStats(): Promise<Record<string, unknown>> {
     return this.request("GET", "/v1/admin/rollup/stats");
+  }
+
+  public async closeBillingPeriod(params: CloseBillingPeriodParams): Promise<InvoiceResponse> {
+    const body: Record<string, unknown> = {
+      period_start: params.periodStart,
+      period_end: params.periodEnd,
+      due_days: params.dueDays ?? 30,
+      currency: params.currency ?? "usd",
+    };
+    if (params.idempotencyKey !== undefined) body["idempotency_key"] = params.idempotencyKey;
+    if (params.stripeCustomerId !== undefined) body["stripe_customer_id"] = params.stripeCustomerId;
+    const raw = await this.request<Omit<InvoiceResponse, "amount_due_nanos_bigint">>(
+      "POST",
+      `/v1/orgs/${encodeURIComponent(params.orgId)}/invoices/close`,
+      { body },
+    );
+    return {
+      ...raw,
+      amount_due_nanos_bigint: parseNanos(raw.amount_due_nanos_str ?? raw.amount_due_nanos),
+    };
+  }
+
+  public async listInvoices(params?: {
+    orgId?: string;
+    status?: "FINALIZED" | "PAID" | "VOID";
+    limit?: number;
+    offset?: number;
+  }): Promise<Record<string, unknown>> {
+    const path = params?.orgId
+      ? `/v1/orgs/${encodeURIComponent(params.orgId)}/invoices`
+      : "/v1/invoices";
+    return this.request("GET", path, {
+      query: {
+        status: params?.status,
+        limit: params?.limit ?? 50,
+        offset: params?.offset ?? 0,
+      },
+    });
+  }
+
+  public async getInvoice(invoiceId: string): Promise<InvoiceResponse> {
+    const raw = await this.request<Omit<InvoiceResponse, "amount_due_nanos_bigint">>(
+      "GET",
+      `/v1/invoices/${encodeURIComponent(invoiceId)}`,
+    );
+    return {
+      ...raw,
+      amount_due_nanos_bigint: parseNanos(raw.amount_due_nanos_str ?? raw.amount_due_nanos),
+    };
+  }
+
+  public async voidInvoice(
+    invoiceId: string,
+    options?: { reason?: string },
+  ): Promise<InvoiceResponse> {
+    const raw = await this.request<Omit<InvoiceResponse, "amount_due_nanos_bigint">>(
+      "POST",
+      `/v1/invoices/${encodeURIComponent(invoiceId)}/void`,
+      { body: { reason: options?.reason ?? "admin_voided" } },
+    );
+    return {
+      ...raw,
+      amount_due_nanos_bigint: parseNanos(raw.amount_due_nanos_str ?? raw.amount_due_nanos),
+    };
+  }
+
+  public async markInvoicePaid(
+    invoiceId: string,
+    options?: {
+      stripeInvoiceId?: string;
+      paymentJournalEntryId?: string;
+      paidAt?: string;
+    },
+  ): Promise<InvoiceResponse> {
+    const body: Record<string, unknown> = {};
+    if (options?.stripeInvoiceId !== undefined)
+      body["stripe_invoice_id"] = options.stripeInvoiceId;
+    if (options?.paymentJournalEntryId !== undefined)
+      body["payment_journal_entry_id"] = options.paymentJournalEntryId;
+    if (options?.paidAt !== undefined) body["paid_at"] = options.paidAt;
+    const raw = await this.request<Omit<InvoiceResponse, "amount_due_nanos_bigint">>(
+      "POST",
+      `/v1/invoices/${encodeURIComponent(invoiceId)}/mark-paid`,
+      { body },
+    );
+    return {
+      ...raw,
+      amount_due_nanos_bigint: parseNanos(raw.amount_due_nanos_str ?? raw.amount_due_nanos),
+    };
   }
 }

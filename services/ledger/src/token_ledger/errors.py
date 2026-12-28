@@ -125,3 +125,13 @@ class MigrationChecksumMismatchError(TokenLedgerError):
 class PartitionSafetyError(TokenLedgerError):
     status_code = 409
     error_code = "partition_safety_violation"
+
+
+class InvoiceConflictError(TokenLedgerError):
+    status_code = 409
+    error_code = "invoice_period_conflict"
+
+
+class InvalidInvoiceStateError(TokenLedgerError):
+    status_code = 409
+    error_code = "invalid_invoice_state"

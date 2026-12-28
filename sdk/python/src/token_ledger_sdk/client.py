@@ -446,6 +446,96 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def close_billing_period(
+        self,
+        *,
+        org_id: str,
+        period_start: str,
+        period_end: str,
+        due_days: int = 30,
+        idempotency_key: str | None = None,
+        stripe_customer_id: str | None = None,
+        currency: str = "usd",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "period_start": period_start,
+            "period_end": period_end,
+            "due_days": due_days,
+            "currency": currency,
+        }
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+        if stripe_customer_id is not None:
+            body["stripe_customer_id"] = stripe_customer_id
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/invoices/close",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_invoices(
+        self,
+        *,
+        org_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if status is not None:
+            params["status"] = status
+        path = f"/v1/orgs/{org_id}/invoices" if org_id is not None else "/v1/invoices"
+        resp = await self._client.get(path, params=params, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_invoice(self, invoice_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/v1/invoices/{invoice_id}",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def void_invoice(
+        self,
+        invoice_id: str,
+        *,
+        reason: str = "admin_voided",
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/invoices/{invoice_id}/void",
+            json={"reason": reason},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def mark_invoice_paid(
+        self,
+        invoice_id: str,
+        *,
+        stripe_invoice_id: str | None = None,
+        payment_journal_entry_id: str | None = None,
+        paid_at: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if stripe_invoice_id is not None:
+            body["stripe_invoice_id"] = stripe_invoice_id
+        if payment_journal_entry_id is not None:
+            body["payment_journal_entry_id"] = payment_journal_entry_id
+        if paid_at is not None:
+            body["paid_at"] = paid_at
+        resp = await self._client.post(
+            f"/v1/invoices/{invoice_id}/mark-paid",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def get_usage_summary(
         self,
         *,

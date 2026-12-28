@@ -37,6 +37,7 @@ from token_ledger.ledger_service import (
     org_prepaid_account,
 )
 from token_ledger.models import (
+    BillingInvoice,
     CreditGrant,
     JournalEntry,
     LedgerLine,
@@ -210,6 +211,7 @@ class StripeService:
         if not org_id:
             raise InvalidRequestError(f"Stripe event {stripe_event_id} missing metadata.org_id")
 
+        linked_invoice_id = metadata.get("invoice_id")
         clearing_acc_id = self.ledger.stripe_clearing_shard(stripe_event_id)
         lock_keys = [
             f"stripe:{stripe_event_id}",
@@ -221,6 +223,8 @@ class StripeService:
             org_postpaid_ar_account(org_id),
             org_disputed_ar_account(org_id),
         ]
+        if linked_invoice_id:
+            lock_keys.append(f"invoice:state:{linked_invoice_id}")
 
         pending_wh_ids: list[str] = []
         freeze_action: str | None = None  # "freeze" | "unfreeze"
@@ -283,6 +287,20 @@ class StripeService:
                             journal_entry_id=entry.id,
                         )
                     )
+
+                # If Stripe payment covers a finalized BillingInvoice, atomically mark it PAID
+                if linked_invoice_id:
+                    linked_inv = await session.get(BillingInvoice, str(linked_invoice_id))
+                    if (
+                        linked_inv is not None
+                        and linked_inv.org_id == org_id
+                        and linked_inv.status == "FINALIZED"
+                        and amount_cents >= linked_inv.amount_due_cents
+                    ):
+                        linked_inv.status = "PAID"
+                        linked_inv.paid_at = now
+                        linked_inv.stripe_invoice_id = stripe_object_id
+                        linked_inv.payment_journal_entry_id = entry.id
 
             elif event_type == "charge.refunded":
                 prepaid_acc_id = org_prepaid_account(org_id)

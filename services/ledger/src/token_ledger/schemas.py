@@ -305,3 +305,22 @@ class RevokeLeasesRequest(BaseModel):
 
 class FlushRollupRequest(BaseModel):
     max_events: int = Field(default=10_000, ge=1, le=100_000)
+
+
+class CloseBillingPeriodRequest(BaseModel):
+    period_start: datetime
+    period_end: datetime
+    due_days: int = Field(default=30, ge=0, le=365)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=240)
+    stripe_customer_id: str | None = Field(default=None, min_length=1, max_length=240)
+    currency: str = Field(default="usd", pattern="^[a-zA-Z]{3}$")
+
+
+class VoidInvoiceRequest(BaseModel):
+    reason: str = Field(default="admin_voided", min_length=1, max_length=300)
+
+
+class MarkInvoicePaidRequest(BaseModel):
+    stripe_invoice_id: str | None = Field(default=None, min_length=1, max_length=240)
+    payment_journal_entry_id: str | None = Field(default=None, min_length=1, max_length=120)
+    paid_at: datetime | None = None

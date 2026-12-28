@@ -29,6 +29,7 @@ export {
 export {
   TokenLedgerApiError,
   TokenLedgerClient,
+  type CloseBillingPeriodParams,
   type CreateBudgetPolicyParams,
   type CreateCheckpointsParams,
   type CreateOrgParams,
@@ -43,6 +44,8 @@ export {
   type HoldResponse,
   type IngestUsagePayload,
   type IngestUsageResponse,
+  type InvoiceLineItemResponse,
+  type InvoiceResponse,
   type ListCheckpointsParams,
   type PlaceHoldParams,
   type PointInTimeBalanceResponse,

@@ -45,6 +45,7 @@ from token_ledger.errors import (
 )
 from token_ledger.gateway_service import GatewayService
 from token_ledger.holds_service import HoldsService
+from token_ledger.invoice_service import InvoiceService, serialize_invoice
 from token_ledger.ledger_service import (
     LedgerService,
     is_confidential_cogs_account,
@@ -80,6 +81,7 @@ from token_ledger.rollup_service import (
 )
 from token_ledger.schemas import (
     ApplyMigrationsRequest,
+    CloseBillingPeriodRequest,
     CreateApiKeyRequest,
     CreateBudgetPolicyRequest,
     CreateCheckpointsRequest,
@@ -96,6 +98,7 @@ from token_ledger.schemas import (
     FreezeProjectRequest,
     GrantCreditsRequest,
     IngestUsageRequest,
+    MarkInvoicePaidRequest,
     PlaceHoldRequest,
     PublishPricingOverrideRequest,
     PublishPricingRequest,
@@ -108,6 +111,7 @@ from token_ledger.schemas import (
     ToggleBudgetPolicyRequest,
     ToggleWebhookEndpointRequest,
     UpdateOrgAlertsRequest,
+    VoidInvoiceRequest,
 )
 from token_ledger.stripe_service import StripeService, sign_stripe_payload
 from token_ledger.webhook_dispatcher import (
@@ -137,6 +141,7 @@ class LedgerContainer:
     partitions: PartitionManager
     admission: HoldAdmissionBackend
     rollup: RollupSettlementService
+    invoices: InvoiceService
 
 
 def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
@@ -304,6 +309,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         sink=usage_sink,
         window_seconds=c.rollup_window_seconds,
     )
+    invoices = InvoiceService(db)
     return LedgerContainer(
         db=db,
         auth=auth,
@@ -322,6 +328,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         partitions=partitions,
         admission=admission,
         rollup=rollup,
+        invoices=invoices,
     )
 
 
@@ -2220,6 +2227,130 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
                 for b in rep.buckets
             ],
         }
+
+    # --- Postpaid Billing Period Close & Immutable Line-Item Invoices ---
+    @app.post("/v1/orgs/{org_id}/invoices/close", status_code=201)
+    async def close_org_billing_period(
+        org_id: str,
+        body: CloseBillingPeriodRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        rec = await container.invoices.close_billing_period(
+            org_id=org_id,
+            period_start=body.period_start,
+            period_end=body.period_end,
+            due_days=body.due_days,
+            idempotency_key=body.idempotency_key,
+            stripe_customer_id=body.stripe_customer_id,
+            currency=body.currency,
+        )
+        return serialize_invoice(
+            rec.invoice,
+            line_items=rec.line_items,
+            include_stripe_payload=True,
+            idempotent_replay=rec.idempotent_replay,
+        )
+
+    @app.get("/v1/orgs/{org_id}/invoices")
+    async def list_org_invoices(
+        org_id: str,
+        request: Request,
+        status: str | None = Query(default=None, pattern="^(FINALIZED|PAID|VOID)$"),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.invoices.list_invoices(
+            org_id=org_id,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "org_id": org_id,
+            "invoices": [serialize_invoice(r, include_stripe_payload=False) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/invoices")
+    async def list_invoices(
+        request: Request,
+        org_id: str | None = None,
+        status: str | None = Query(default=None, pattern="^(FINALIZED|PAID|VOID)$"),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
+        rows = await container.invoices.list_invoices(
+            org_id=effective_org,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "invoices": [serialize_invoice(r, include_stripe_payload=False) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/invoices/{invoice_id}")
+    async def get_invoice(
+        invoice_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        rec = await container.invoices.get_invoice(
+            invoice_id,
+            expected_org_id=p.org_id,
+        )
+        return serialize_invoice(
+            rec.invoice,
+            line_items=rec.line_items,
+            include_stripe_payload=True,
+        )
+
+    @app.post("/v1/invoices/{invoice_id}/void")
+    async def void_invoice(
+        invoice_id: str,
+        request: Request,
+        body: VoidInvoiceRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        rec = await container.invoices.void_invoice(
+            invoice_id,
+            reason=body.reason if body else "admin_voided",
+        )
+        return serialize_invoice(
+            rec.invoice,
+            line_items=rec.line_items,
+            include_stripe_payload=True,
+        )
+
+    @app.post("/v1/invoices/{invoice_id}/mark-paid")
+    async def mark_invoice_paid(
+        invoice_id: str,
+        request: Request,
+        body: MarkInvoicePaidRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        rec = await container.invoices.mark_invoice_paid(
+            invoice_id,
+            stripe_invoice_id=body.stripe_invoice_id if body else None,
+            payment_journal_entry_id=body.payment_journal_entry_id if body else None,
+            paid_at=body.paid_at if body else None,
+        )
+        return serialize_invoice(
+            rec.invoice,
+            line_items=rec.line_items,
+            include_stripe_payload=True,
+        )
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
     @app.post("/v1/demo/stripe-webhook")
