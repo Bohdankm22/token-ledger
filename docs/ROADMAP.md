@@ -101,7 +101,7 @@ flowchart LR
   - **Scope:** `admission_backend.py`, `holds_service.py`, `stripe_service.py`, `tests/test_quota_leasing.py`.
   - **Deliverables:** Introduce `HoldAdmissionBackend` with a bounded **Quota Tranche Leasing** implementation (plus optional Redis Lua adapter) allowing workers to lease micro-tranches (e.g., `$1.00`) from an org's prepaid wallet and authorize sub-cent holds locally in `< 1 ms` p99, with immediate lease revocation when `org.is_frozen` flips on dispute.
 
-- [ ] **Day 15 — Micro-Batched Rollup Settlement Worker & ADR 0006 (Closes [#11](https://github.com/Bohdankm22/token-ledger/issues/11))**
+- [x] **Day 15 — Micro-Batched Rollup Settlement Worker & ADR 0006 (Closes [#11](https://github.com/Bohdankm22/token-ledger/issues/11))** ([#57](https://github.com/Bohdankm22/token-ledger/issues/57))
   - **Scope:** `rollup_service.py`, `metering_service.py`, `reconciliation_service.py`, `docs/adr/0006-hot-quota-leasing-and-rollup-journals.md`, `benchmarks/bench_ingestion.py`.
   - **Deliverables:** Implement `UsageSink` buffering and micro-batched rollup settlement posting 1 balanced `JournalEntry` + FIFO grant drawdown per `(org_id, model, pricing_version_id, window)` while linking every raw `UsageEvent.journal_entry_id` and preserving all 5 reconciliation invariants at 100×+ lower Postgres write amplification.
 

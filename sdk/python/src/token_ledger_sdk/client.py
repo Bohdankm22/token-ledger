@@ -422,6 +422,30 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def buffer_usage(self, payload: dict[str, Any]) -> dict[str, Any]:
+        resp = await self._client.post(
+            "/v1/usage/events/buffered", json=payload, headers=self._req_headers()
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def flush_usage_rollups(self, *, max_events: int = 10_000) -> dict[str, Any]:
+        resp = await self._client.post(
+            "/v1/admin/rollup/flush",
+            json={"max_events": max_events},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_rollup_stats(self) -> dict[str, Any]:
+        resp = await self._client.get(
+            "/v1/admin/rollup/stats",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def get_usage_summary(
         self,
         *,

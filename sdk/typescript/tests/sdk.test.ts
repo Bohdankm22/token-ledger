@@ -451,6 +451,51 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "POST" && url.pathname === "/v1/usage/events/buffered") {
+      return new Response(
+        JSON.stringify({
+          status: "buffered",
+          idempotency_key: body?.["idempotency_key"],
+          accepted: true,
+          idempotent_replay: false,
+          pending_count: 1,
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/admin/rollup/stats") {
+      return new Response(
+        JSON.stringify({
+          sink_backend: "in_memory",
+          window_seconds: 60,
+          pending_events: 1,
+          flushes_completed: 2,
+          total_events_settled: 2000,
+          total_rollup_journals: 2,
+          write_amplification_reduction_x: 1000.0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/admin/rollup/flush") {
+      return new Response(
+        JSON.stringify({
+          drained_events: 1,
+          settled_events: 1,
+          idempotent_replays_skipped: 0,
+          rollup_journals_posted: 1,
+          total_revenue_nanos: 2_000_000,
+          total_revenue_usd: "0.002000",
+          write_amplification_reduction_x: 1.0,
+          remaining_pending: 0,
+          buckets: [{ org_id: "org_ent_ts", model: "gpt-4.1", event_count: 1 }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -975,6 +1020,29 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     expect(revoked["org_id"]).toBe("org_ent_ts");
     expect(revoked["revoked_leases"]).toBe(1);
     expect(revoked["released_unencumbered_nanos"]).toBe(580_000_000);
+  });
+
+  it("buffers usage events off the hot path and flushes micro-batched rollup journals", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const buf = await ledger.bufferUsage({
+      org_id: "org_ent_ts",
+      idempotency_key: "buf_ts_1",
+      request_id: "req_buf_ts_1",
+      model: "gpt-4.1",
+      input_tokens: 500,
+      output_tokens: 125,
+    });
+    expect(buf["status"]).toBe("buffered");
+    expect(buf["accepted"]).toBe(true);
+
+    const stats = await ledger.getRollupStats();
+    expect(stats["write_amplification_reduction_x"]).toBe(1000);
+
+    const flushed = await ledger.flushUsageRollups({ maxEvents: 5000 });
+    expect(flushed["settled_events"]).toBe(1);
+    expect(flushed["rollup_journals_posted"]).toBe(1);
   });
 });
 
