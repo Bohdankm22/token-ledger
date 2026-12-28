@@ -819,4 +819,20 @@ export class TokenLedgerClient {
       },
     });
   }
+
+  public async bufferUsage(payload: IngestUsagePayload): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/usage/events/buffered", { body: payload });
+  }
+
+  public async flushUsageRollups(options?: {
+    maxEvents?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/admin/rollup/flush", {
+      body: { max_events: options?.maxEvents ?? 10_000 },
+    });
+  }
+
+  public async getRollupStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/admin/rollup/stats");
+  }
 }

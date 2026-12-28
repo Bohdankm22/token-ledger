@@ -90,7 +90,11 @@ class ReconciliationService:
                     case(
                         (
                             (LedgerLine.side == "CREDIT")
-                            & (JournalEntry.entry_type.in_(("USAGE_CHARGE", "CREDIT_HOLD_SETTLE"))),
+                            & (
+                                JournalEntry.entry_type.in_(
+                                    ("USAGE_CHARGE", "CREDIT_HOLD_SETTLE", "USAGE_ROLLUP_SETTLE")
+                                )
+                            ),
                             LedgerLine.amount_nanos,
                         ),
                         else_=0,
@@ -131,6 +135,7 @@ class ReconciliationService:
                                         "USAGE_COGS",
                                         "CREDIT_HOLD_SETTLE",
                                         "CREDIT_HOLD_SETTLE_ZERO",
+                                        "USAGE_ROLLUP_SETTLE",
                                     )
                                 )
                             ),

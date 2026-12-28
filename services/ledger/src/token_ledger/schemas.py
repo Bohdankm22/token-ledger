@@ -301,3 +301,7 @@ class EnsurePartitionsRequest(BaseModel):
 class RevokeLeasesRequest(BaseModel):
     reason: str = Field(default="admin_revoked", min_length=1, max_length=200)
     mark_frozen: bool = False
+
+
+class FlushRollupRequest(BaseModel):
+    max_events: int = Field(default=10_000, ge=1, le=100_000)

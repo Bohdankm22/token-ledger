@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     quota_lease_tranche_nanos: int = Field(default=1_000_000_000, ge=1)
     quota_lease_ttl_seconds: int = Field(default=60, ge=5, le=3600)
     quota_lease_max_hold_nanos: int = Field(default=250_000_000, ge=1)
+    rollup_window_seconds: int = Field(default=60, ge=1, le=86400)
+    usage_sink_jsonl_path: str | None = None
 
 
 settings = Settings()

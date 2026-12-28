@@ -72,6 +72,12 @@ from token_ledger.money import (
 from token_ledger.partition_manager import PARTITIONED_TABLE_SPECS, PartitionManager
 from token_ledger.pricing_service import PricingService
 from token_ledger.reconciliation_service import ReconciliationService
+from token_ledger.rollup_service import (
+    DurableJsonlUsageSink,
+    InMemoryUsageSink,
+    RollupSettlementService,
+    UsageSink,
+)
 from token_ledger.schemas import (
     ApplyMigrationsRequest,
     CreateApiKeyRequest,
@@ -85,6 +91,7 @@ from token_ledger.schemas import (
     DispatchDueWebhooksRequest,
     EnsurePartitionsRequest,
     EstimateCostRequest,
+    FlushRollupRequest,
     FreezeOrgRequest,
     FreezeProjectRequest,
     GrantCreditsRequest,
@@ -129,6 +136,7 @@ class LedgerContainer:
     migrations: MigrationRunner
     partitions: PartitionManager
     admission: HoldAdmissionBackend
+    rollup: RollupSettlementService
 
 
 def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
@@ -281,6 +289,21 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
     reconciliation = ReconciliationService(db, ledger, webhooks=webhooks)
     migrations = MigrationRunner(db)
     partitions = PartitionManager(db)
+    usage_sink: UsageSink = (
+        DurableJsonlUsageSink(c.usage_sink_jsonl_path)
+        if c.usage_sink_jsonl_path
+        else InMemoryUsageSink()
+    )
+    rollup = RollupSettlementService(
+        db,
+        ledger,
+        credits,
+        holds,
+        pricing,
+        metering,
+        sink=usage_sink,
+        window_seconds=c.rollup_window_seconds,
+    )
     return LedgerContainer(
         db=db,
         auth=auth,
@@ -298,6 +321,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         migrations=migrations,
         partitions=partitions,
         admission=admission,
+        rollup=rollup,
     )
 
 
@@ -1475,6 +1499,55 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "hold_id": res.event.hold_id,
         }
 
+    @app.post("/v1/usage/events/buffered", status_code=202)
+    async def buffer_usage_event(body: IngestUsageRequest, request: Request) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_USAGE_WRITE)
+        p.enforce_org(body.org_id)
+        agent_run_limit_nanos = (
+            _parse_usd_nanos(body.agent_run_limit_usd, "agent_run_limit_usd")
+            if body.agent_run_limit_usd is not None
+            else 0
+        )
+        pub = await container.rollup.enqueue_usage(
+            org_id=body.org_id,
+            idempotency_key=body.idempotency_key,
+            request_id=body.request_id,
+            model=body.model,
+            provider=body.provider,
+            deployment=body.deployment,
+            project_id=body.project_id,
+            end_user_id=body.end_user_id,
+            agent_run_id=body.agent_run_id,
+            agent_run_limit_nanos=agent_run_limit_nanos,
+            metadata=body.metadata,
+            input_tokens=body.input_tokens,
+            output_tokens=body.output_tokens,
+            reasoning_tokens=body.reasoning_tokens,
+            cache_creation_input_tokens=body.cache_creation_input_tokens,
+            cache_read_input_tokens=body.cache_read_input_tokens,
+            compute_ms=body.compute_ms,
+            tool_calls=body.tool_calls,
+            image_count=body.image_count,
+            image_kilopixels=body.image_kilopixels,
+            image_megapixels=body.image_megapixels,
+            audio_input_ms=body.audio_input_ms,
+            audio_output_ms=body.audio_output_ms,
+            video_ms=body.video_ms,
+            embedding_tokens=body.embedding_tokens,
+            is_batch=body.is_batch,
+            is_byok=body.is_byok,
+            hold_id=body.hold_id,
+            event_timestamp=body.event_timestamp,
+        )
+        return {
+            "status": "buffered",
+            "idempotency_key": pub.idempotency_key,
+            "accepted": pub.accepted,
+            "idempotent_replay": pub.idempotent_replay,
+            "pending_count": pub.pending_count,
+        }
+
     @app.get("/v1/finops/margins")
     async def get_finops_gross_margins(
         request: Request,
@@ -2105,6 +2178,47 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "released_unencumbered_usd": nanos_to_usd_str(res.released_unencumbered_nanos),
             "in_flight_preserved_nanos": res.in_flight_preserved_nanos,
             "in_flight_preserved_usd": nanos_to_usd_str(res.in_flight_preserved_nanos),
+        }
+
+    @app.get("/v1/admin/rollup/stats")
+    async def get_rollup_stats(request: Request) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        return await container.rollup.get_stats()
+
+    @app.post("/v1/admin/rollup/flush")
+    async def flush_usage_rollups(
+        request: Request,
+        body: FlushRollupRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        rep = await container.rollup.flush(
+            max_events=body.max_events if body else 10_000,
+        )
+        return {
+            "drained_events": rep.drained_events,
+            "settled_events": rep.settled_events,
+            "idempotent_replays_skipped": rep.idempotent_replays_skipped,
+            "direct_db_fallback_events": rep.direct_db_fallback_events,
+            "rollup_journals_posted": rep.rollup_journals_posted,
+            "total_revenue_nanos": rep.total_revenue_nanos,
+            "total_revenue_usd": nanos_to_usd_str(rep.total_revenue_nanos),
+            "total_cogs_nanos": rep.total_cogs_nanos,
+            "total_cogs_usd": nanos_to_usd_str(rep.total_cogs_nanos),
+            "write_amplification_reduction_x": rep.write_amplification_reduction_x,
+            "remaining_pending": rep.remaining_pending,
+            "buckets": [
+                {
+                    "org_id": b.org_id,
+                    "model": b.model,
+                    "pricing_version_id": b.pricing_version_id,
+                    "window_start": b.window_start.isoformat(),
+                    "event_count": b.event_count,
+                    "total_revenue_nanos": b.total_revenue_nanos,
+                    "total_cogs_nanos": b.total_cogs_nanos,
+                    "journal_entry_id": b.journal_entry_id,
+                }
+                for b in rep.buckets
+            ],
         }
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
