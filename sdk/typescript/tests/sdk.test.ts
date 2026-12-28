@@ -496,6 +496,118 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "POST" && url.pathname === "/v1/orgs/org_ent_ts/invoices/close") {
+      return new Response(
+        JSON.stringify({
+          invoice_id: "inv_ts_mock_1",
+          invoice_number: "INV-202605-ABCDEF01",
+          idempotency_key: body?.["idempotency_key"] ?? null,
+          org_id: "org_ent_ts",
+          currency: "usd",
+          status: "FINALIZED",
+          period_start: body?.["period_start"],
+          period_end: body?.["period_end"],
+          due_at: "2026-07-01T00:00:00+00:00",
+          opening_ar_nanos: 0,
+          opening_ar_usd: "0.000000",
+          gross_usage_nanos: 15000000123456788,
+          gross_usage_usd: "15000000.123457",
+          volume_discount_nanos: 0,
+          volume_discount_usd: "0.000000",
+          total_usage_nanos: 15000000123456788,
+          total_usage_nanos_str: "15000000123456789",
+          total_usage_usd: "15000000.123457",
+          prepaid_applied_nanos: 0,
+          prepaid_applied_usd: "0.000000",
+          postpaid_ar_accrued_nanos: 15000000123456788,
+          postpaid_ar_accrued_usd: "15000000.123457",
+          other_ar_adjustments_nanos: 0,
+          period_ar_payments_nanos: 0,
+          closing_ar_nanos: 15000000123456788,
+          closing_ar_nanos_str: "15000000123456789",
+          closing_ar_usd: "15000000.123457",
+          amount_due_nanos: 15000000123456788,
+          amount_due_nanos_str: "15000000123456789",
+          amount_due_usd: "15000000.123457",
+          amount_due_cents: 1500000012,
+          ar_reconciliation_diff_nanos: 0,
+          line_item_count: 1,
+          usage_event_count: 1200,
+          stripe_invoice_id: null,
+          payment_journal_entry_id: null,
+          void_reason: null,
+          finalized_at: "2026-06-01T00:00:05+00:00",
+          paid_at: null,
+          voided_at: null,
+          idempotent_replay: false,
+          line_items: [
+            {
+              id: "ili_ts_mock_1",
+              invoice_id: "inv_ts_mock_1",
+              org_id: "org_ent_ts",
+              provider: "openai",
+              model: "gpt-4.1",
+              deployment: "cloud-api",
+              pricing_version_id: "pv_mock_1",
+              description: "openai/gpt-4.1 (cloud-api, pv_mock_1) — 1200 req",
+              event_count: 1200,
+              net_amount_nanos: 15000000123456788,
+              net_amount_nanos_str: "15000000123456789",
+              amount_cents: 1500000012,
+            },
+          ],
+          stripe_payload: {
+            invoice: { amount_due: 1500000012, customer: body?.["stripe_customer_id"] ?? null },
+            invoice_items: [{ amount: 1500000012 }],
+          },
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/orgs/org_ent_ts/invoices") {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          invoices: [{ invoice_id: "inv_ts_mock_1", status: "FINALIZED", amount_due_cents: 1500000012 }],
+          limit: 50,
+          offset: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/invoices/inv_ts_mock_1") {
+      return new Response(
+        JSON.stringify({
+          invoice_id: "inv_ts_mock_1",
+          invoice_number: "INV-202605-ABCDEF01",
+          org_id: "org_ent_ts",
+          status: "FINALIZED",
+          amount_due_nanos: 15000000123456788,
+          amount_due_nanos_str: "15000000123456789",
+          amount_due_cents: 1500000012,
+          ar_reconciliation_diff_nanos: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/invoices/inv_ts_mock_1/void") {
+      return new Response(
+        JSON.stringify({
+          invoice_id: "inv_ts_mock_1",
+          org_id: "org_ent_ts",
+          status: "VOID",
+          void_reason: body?.["reason"] ?? "admin_voided",
+          amount_due_nanos: 15000000123456788,
+          amount_due_nanos_str: "15000000123456789",
+          amount_due_cents: 1500000012,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -1043,6 +1155,34 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     const flushed = await ledger.flushUsageRollups({ maxEvents: 5000 });
     expect(flushed["settled_events"]).toBe(1);
     expect(flushed["rollup_journals_posted"]).toBe(1);
+  });
+
+  it("closes postpaid billing periods with BigInt nanodollar precision, lists, inspects & voids invoices", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const inv = await ledger.closeBillingPeriod({
+      orgId: "org_ent_ts",
+      periodStart: "2026-05-01T00:00:00Z",
+      periodEnd: "2026-06-01T00:00:00Z",
+      idempotencyKey: "close_may_ts",
+      stripeCustomerId: "cus_ts_whale",
+    });
+    expect(inv.invoice_id).toBe("inv_ts_mock_1");
+    expect(inv.status).toBe("FINALIZED");
+    expect(inv.amount_due_nanos_bigint).toBe(15_000_000_123_456_789n);
+    expect(inv.ar_reconciliation_diff_nanos).toBe(0);
+    expect(inv.line_items).toHaveLength(1);
+
+    const listed = await ledger.listInvoices({ orgId: "org_ent_ts" });
+    expect((listed["invoices"] as unknown[]).length).toBe(1);
+
+    const fetched = await ledger.getInvoice("inv_ts_mock_1");
+    expect(fetched.amount_due_nanos_bigint).toBe(15_000_000_123_456_789n);
+
+    const voided = await ledger.voidInvoice("inv_ts_mock_1", { reason: "rate_card_adjustment" });
+    expect(voided.status).toBe("VOID");
+    expect(voided.void_reason).toBe("rate_card_adjustment");
   });
 });
 

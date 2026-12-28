@@ -719,3 +719,121 @@ class PartitionMaintenanceLog(Base):
         CheckConstraint("action IN ('CREATE', 'DETACH')", name="ck_part_maint_action"),
         Index("idx_part_maint_table_created", "table_name", "created_at"),
     )
+
+
+class BillingInvoice(Base):
+    __tablename__ = "billing_invoices"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    invoice_number: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(256), unique=True, nullable=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False, default="usd")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="FINALIZED")
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    # Exact integer nanodollar AR reconciliation bridge
+    opening_ar_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    gross_usage_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    volume_discount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    total_usage_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    prepaid_applied_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    postpaid_ar_accrued_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    other_ar_adjustments_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    period_ar_payments_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    closing_ar_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    amount_due_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    amount_due_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    ar_reconciliation_diff_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    line_item_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    usage_event_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+    # Stripe settlement & lifecycle fields
+    stripe_payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    stripe_invoice_id: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
+    payment_journal_entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
+    void_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    finalized_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("status IN ('FINALIZED', 'PAID', 'VOID')", name="ck_inv_status"),
+        CheckConstraint("period_end > period_start", name="ck_inv_period_order"),
+        CheckConstraint("gross_usage_nanos >= 0", name="ck_inv_gross_nonneg"),
+        CheckConstraint("volume_discount_nanos >= 0", name="ck_inv_disc_nonneg"),
+        CheckConstraint("total_usage_nanos >= 0", name="ck_inv_usage_nonneg"),
+        CheckConstraint("prepaid_applied_nanos >= 0", name="ck_inv_prepaid_nonneg"),
+        CheckConstraint("postpaid_ar_accrued_nanos >= 0", name="ck_inv_ar_accrued_nonneg"),
+        CheckConstraint("other_ar_adjustments_nanos >= 0", name="ck_inv_other_ar_nonneg"),
+        CheckConstraint("period_ar_payments_nanos >= 0", name="ck_inv_payments_nonneg"),
+        CheckConstraint("amount_due_nanos >= 0", name="ck_inv_due_nanos_nonneg"),
+        CheckConstraint("amount_due_cents >= 0", name="ck_inv_due_cents_nonneg"),
+        CheckConstraint("line_item_count >= 0", name="ck_inv_line_cnt_nonneg"),
+        CheckConstraint("usage_event_count >= 0", name="ck_inv_event_cnt_nonneg"),
+        Index("idx_billing_invoices_org_period", "org_id", "period_start", "period_end"),
+        Index("idx_billing_invoices_org_status", "org_id", "status"),
+    )
+
+
+class InvoiceLineItem(Base):
+    __tablename__ = "invoice_line_items"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    invoice_id: Mapped[str] = mapped_column(
+        ForeignKey("billing_invoices.id"), nullable=False, index=True
+    )
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    deployment: Mapped[str] = mapped_column(String(128), nullable=False)
+    pricing_version_id: Mapped[str] = mapped_column(
+        ForeignKey("pricing_versions.id"), nullable=False
+    )
+    description: Mapped[str] = mapped_column(String(512), nullable=False)
+    event_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    reasoning_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_creation_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cache_read_input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    compute_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    tool_calls: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    image_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    image_kilopixels: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_input_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    audio_output_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    video_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    embedding_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    gross_amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    volume_discount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    net_amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("event_count >= 0", name="ck_ili_event_cnt_nonneg"),
+        CheckConstraint("gross_amount_nanos >= 0", name="ck_ili_gross_nonneg"),
+        CheckConstraint("volume_discount_nanos >= 0", name="ck_ili_disc_nonneg"),
+        CheckConstraint("net_amount_nanos >= 0", name="ck_ili_net_nonneg"),
+        CheckConstraint("amount_cents >= 0", name="ck_ili_cents_nonneg"),
+        UniqueConstraint(
+            "invoice_id",
+            "provider",
+            "model",
+            "deployment",
+            "pricing_version_id",
+            name="uq_invoice_line_group",
+        ),
+    )

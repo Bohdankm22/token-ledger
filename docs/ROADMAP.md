@@ -109,7 +109,7 @@ flowchart LR
 
 ## Phase 4: Enterprise Invoicing, Auto-Topup, Tamper-Evident Audit Chain & ASC-606 (Days 16–20)
 
-- [ ] **Day 16 — Postpaid Billing Period Close & Line-Item Invoice Generator**
+- [x] **Day 16 — Postpaid Billing Period Close & Line-Item Invoice Generator** ([#59](https://github.com/Bohdankm22/token-ledger/issues/59))
   - **Scope:** `models.py`, `invoice_service.py`, `api.py`, `tests/test_invoicing.py`.
   - **Deliverables:** Close an organization's postpaid billing period into immutable `billing_invoices` and `invoice_line_items` grouped by `(provider, model, deployment, pricing_version_id)`, reconciling directly against `org:<id>:postpaid_ar` and generating Stripe-ready invoice payloads.
 

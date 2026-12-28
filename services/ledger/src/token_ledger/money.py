@@ -38,6 +38,15 @@ def cents_to_nanos(cents: int) -> int:
     return cents * NANO_PER_CENT
 
 
+def nanos_to_cents_half_up(nanos: int) -> int:
+    """Convert signed integer nanodollars to integer USD cents with exact half-up rounding."""
+    if not isinstance(nanos, int) or isinstance(nanos, bool):
+        raise TypeError("nanos must be an int")
+    if nanos >= 0:
+        return (nanos + (NANO_PER_CENT // 2)) // NANO_PER_CENT
+    return -((-nanos + (NANO_PER_CENT // 2)) // NANO_PER_CENT)
+
+
 def nanos_to_usd_str(nanos: int, precision: int = 6) -> str:
     """Format integer nanodollars cleanly as a fixed-precision USD string."""
     dec = Decimal(nanos) / Decimal(NANO_PER_USD)
