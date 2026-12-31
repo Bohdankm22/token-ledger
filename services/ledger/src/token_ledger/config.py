@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     db_pool_size: int = 20
     db_max_overflow: int = 30
     stripe_webhook_secret: str = "whsec_local_dev_secret"
+    stripe_secret_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("stripe_secret_key", "STRIPE_SECRET_KEY"),
+    )
+    stripe_api_base_url: str = Field(
+        default="https://api.stripe.com",
+        validation_alias=AliasChoices("stripe_api_base_url", "STRIPE_API_BASE_URL"),
+    )
+    auto_topup_in_flight_ttl_seconds: int = Field(default=600, ge=30, le=86400)
     default_hold_ttl_seconds: int = 300
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     enable_demo_endpoints: bool = True

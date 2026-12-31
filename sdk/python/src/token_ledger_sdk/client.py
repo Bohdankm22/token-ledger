@@ -536,6 +536,98 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def configure_auto_topup(
+        self,
+        *,
+        org_id: str,
+        auto_topup_threshold_usd: str,
+        auto_topup_amount_usd: str,
+        monthly_topup_cap_usd: str = "0",
+        cooldown_seconds: int = 300,
+        is_enabled: bool = True,
+        stripe_customer_id: str | None = None,
+        stripe_payment_method_id: str | None = None,
+        currency: str = "usd",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "is_enabled": is_enabled,
+            "auto_topup_threshold_usd": auto_topup_threshold_usd,
+            "auto_topup_amount_usd": auto_topup_amount_usd,
+            "monthly_topup_cap_usd": monthly_topup_cap_usd,
+            "cooldown_seconds": cooldown_seconds,
+            "currency": currency,
+        }
+        if stripe_customer_id is not None:
+            body["stripe_customer_id"] = stripe_customer_id
+        if stripe_payment_method_id is not None:
+            body["stripe_payment_method_id"] = stripe_payment_method_id
+        resp = await self._client.put(
+            f"/v1/orgs/{org_id}/auto-topup",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_auto_topup_status(self, *, org_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/v1/orgs/{org_id}/auto-topup",
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def evaluate_auto_topup(
+        self,
+        *,
+        org_id: str,
+        trigger_source: str = "manual_evaluate",
+        trigger_reference_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"trigger_source": trigger_source}
+        if trigger_reference_id is not None:
+            body["trigger_reference_id"] = trigger_reference_id
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/auto-topup/evaluate",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_auto_topup_attempts(
+        self,
+        *,
+        org_id: str,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if status is not None:
+            params["status"] = status
+        resp = await self._client.get(
+            f"/v1/orgs/{org_id}/auto-topup/attempts",
+            params=params,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def release_auto_topup_lock(
+        self,
+        *,
+        org_id: str,
+        reason: str = "admin_released",
+    ) -> dict[str, Any]:
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/auto-topup/release-lock",
+            json={"reason": reason},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def get_usage_summary(
         self,
         *,

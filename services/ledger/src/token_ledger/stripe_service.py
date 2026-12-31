@@ -37,6 +37,8 @@ from token_ledger.ledger_service import (
     org_prepaid_account,
 )
 from token_ledger.models import (
+    AutoTopupAttempt,
+    AutoTopupConfig,
     BillingInvoice,
     CreditGrant,
     JournalEntry,
@@ -212,6 +214,7 @@ class StripeService:
             raise InvalidRequestError(f"Stripe event {stripe_event_id} missing metadata.org_id")
 
         linked_invoice_id = metadata.get("invoice_id")
+        linked_attempt_id = metadata.get("auto_topup_attempt_id")
         clearing_acc_id = self.ledger.stripe_clearing_shard(stripe_event_id)
         lock_keys = [
             f"stripe:{stripe_event_id}",
@@ -225,6 +228,12 @@ class StripeService:
         ]
         if linked_invoice_id:
             lock_keys.append(f"invoice:state:{linked_invoice_id}")
+        if event_type in (
+            "invoice.paid",
+            "payment_intent.succeeded",
+            "payment_intent.payment_failed",
+        ):
+            lock_keys.append(f"auto_topup:{org_id}")
 
         pending_wh_ids: list[str] = []
         freeze_action: str | None = None  # "freeze" | "unfreeze"
@@ -245,6 +254,34 @@ class StripeService:
             journal_id: str | None = None
 
             if event_type in ("invoice.paid", "payment_intent.succeeded"):
+                # Deduplicate if an auto-topup PaymentIntent already settled via sync or prior webhook
+                linked_attempt: AutoTopupAttempt | None = None
+                if linked_attempt_id:
+                    linked_attempt = await session.get(AutoTopupAttempt, str(linked_attempt_id))
+                elif stripe_object_id.startswith("pi_"):
+                    linked_attempt = (
+                        await session.execute(
+                            select(AutoTopupAttempt).where(
+                                AutoTopupAttempt.stripe_payment_intent_id == stripe_object_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                if (
+                    linked_attempt is not None
+                    and linked_attempt.org_id == org_id
+                    and linked_attempt.status == "SUCCEEDED"
+                    and linked_attempt.journal_entry_id is not None
+                ):
+                    prior_ev = (
+                        await session.execute(
+                            select(StripeEvent).where(
+                                StripeEvent.journal_entry_id == linked_attempt.journal_entry_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if prior_ev is not None:
+                        return StripeWebhookResult(event=prior_ev, idempotent_replay=True)
+
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 prepaid_acc_id = org_prepaid_account(org_id)
                 accs = await self.ledger.lock_accounts(
@@ -301,6 +338,72 @@ class StripeService:
                         linked_inv.paid_at = now
                         linked_inv.stripe_invoice_id = stripe_object_id
                         linked_inv.payment_journal_entry_id = entry.id
+
+                # If Stripe payment settles an in-flight AutoTopupAttempt, mark SUCCEEDED & release lock
+                if (
+                    linked_attempt is not None
+                    and linked_attempt.org_id == org_id
+                    and linked_attempt.status in ("PENDING", "CHARGING")
+                ):
+                    linked_attempt.status = "SUCCEEDED"
+                    linked_attempt.stripe_payment_intent_id = stripe_object_id
+                    linked_attempt.stripe_event_id = stripe_event_id
+                    linked_attempt.journal_entry_id = entry.id
+                    linked_attempt.completed_at = now
+                    linked_attempt.updated_at = now
+                    cfg = await session.get(AutoTopupConfig, org_id)
+                    if cfg is not None:
+                        if cfg.active_attempt_id == linked_attempt.id:
+                            cfg.active_attempt_id = None
+                            cfg.in_flight_lock_expires_at = None
+                        cfg.last_succeeded_at = now
+                        cfg.last_failure_reason = None
+                        cfg.updated_at = now
+
+            elif event_type == "payment_intent.payment_failed":
+                # Declined off-session charge moves $0 in ledger, fails the attempt & releases lock
+                journal_id = None
+                last_err = data_obj.get("last_payment_error") or {}
+                err_code = str(
+                    (last_err.get("code") if isinstance(last_err, dict) else None)
+                    or "payment_failed"
+                )
+                err_msg = str(
+                    (last_err.get("message") if isinstance(last_err, dict) else None)
+                    or "Stripe PaymentIntent failed"
+                )[:500]
+
+                failed_attempt: AutoTopupAttempt | None = None
+                if linked_attempt_id:
+                    failed_attempt = await session.get(AutoTopupAttempt, str(linked_attempt_id))
+                elif stripe_object_id.startswith("pi_"):
+                    failed_attempt = (
+                        await session.execute(
+                            select(AutoTopupAttempt).where(
+                                AutoTopupAttempt.stripe_payment_intent_id == stripe_object_id
+                            )
+                        )
+                    ).scalar_one_or_none()
+                if (
+                    failed_attempt is not None
+                    and failed_attempt.org_id == org_id
+                    and failed_attempt.status in ("PENDING", "CHARGING")
+                ):
+                    failed_attempt.status = "FAILED"
+                    failed_attempt.stripe_payment_intent_id = stripe_object_id
+                    failed_attempt.stripe_event_id = stripe_event_id
+                    failed_attempt.failure_code = err_code
+                    failed_attempt.failure_reason = err_msg
+                    failed_attempt.completed_at = now
+                    failed_attempt.updated_at = now
+                    cfg = await session.get(AutoTopupConfig, org_id)
+                    if cfg is not None:
+                        if cfg.active_attempt_id == failed_attempt.id:
+                            cfg.active_attempt_id = None
+                            cfg.in_flight_lock_expires_at = None
+                        cfg.last_failed_at = now
+                        cfg.last_failure_reason = err_msg
+                        cfg.updated_at = now
 
             elif event_type == "charge.refunded":
                 prepaid_acc_id = org_prepaid_account(org_id)

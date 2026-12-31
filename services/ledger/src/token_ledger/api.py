@@ -31,6 +31,13 @@ from token_ledger.auth_service import (
     AuthService,
     serialize_api_key,
 )
+from token_ledger.auto_topup_service import (
+    AutoTopupCharger,
+    AutoTopupService,
+    DeferredWebhookCharger,
+    StripePaymentIntentCharger,
+    serialize_auto_topup_attempt,
+)
 from token_ledger.budget_service import BudgetService
 from token_ledger.config import Settings, settings
 from token_ledger.credits_service import CreditsService
@@ -82,6 +89,7 @@ from token_ledger.rollup_service import (
 from token_ledger.schemas import (
     ApplyMigrationsRequest,
     CloseBillingPeriodRequest,
+    ConfigureAutoTopupRequest,
     CreateApiKeyRequest,
     CreateBudgetPolicyRequest,
     CreateCheckpointsRequest,
@@ -103,6 +111,7 @@ from token_ledger.schemas import (
     PublishPricingOverrideRequest,
     PublishPricingRequest,
     PublishVolumeTiersRequest,
+    ReleaseAutoTopupLockRequest,
     ReleaseHoldRequest,
     RevokeLeasesRequest,
     RotateApiKeyRequest,
@@ -110,6 +119,7 @@ from token_ledger.schemas import (
     SimulateChaosRequest,
     ToggleBudgetPolicyRequest,
     ToggleWebhookEndpointRequest,
+    TriggerAutoTopupRequest,
     UpdateOrgAlertsRequest,
     VoidInvoiceRequest,
 )
@@ -142,6 +152,7 @@ class LedgerContainer:
     admission: HoldAdmissionBackend
     rollup: RollupSettlementService
     invoices: InvoiceService
+    auto_topup: AutoTopupService
 
 
 def _parse_usd_nanos(value: str, field_name: str = "amount_usd") -> int:
@@ -261,6 +272,28 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
 
     ledger.register_freeze_listener(_on_org_freeze_change)
 
+    stripe = StripeService(
+        db,
+        ledger,
+        webhook_secret=c.stripe_webhook_secret,
+        require_custom_secret=(c.app_env.strip().lower() == "production"),
+        webhooks=webhooks,
+        admission_backend=admission,
+    )
+    topup_charger: AutoTopupCharger = (
+        StripePaymentIntentCharger(
+            secret_key=c.stripe_secret_key,
+            api_base_url=c.stripe_api_base_url,
+        )
+        if c.stripe_secret_key
+        else DeferredWebhookCharger()
+    )
+    auto_topup = AutoTopupService(
+        db,
+        stripe,
+        charger=topup_charger,
+        in_flight_ttl_seconds=c.auto_topup_in_flight_ttl_seconds,
+    )
     holds = HoldsService(
         db,
         ledger,
@@ -268,9 +301,18 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         default_ttl_seconds=c.default_hold_ttl_seconds,
         webhooks=webhooks,
         admission_backend=admission,
+        auto_topup=auto_topup,
     )
     pricing = PricingService(db)
-    metering = MeteringService(db, ledger, credits, holds, pricing, webhooks=webhooks)
+    metering = MeteringService(
+        db,
+        ledger,
+        credits,
+        holds,
+        pricing,
+        webhooks=webhooks,
+        auto_topup=auto_topup,
+    )
     gateway = GatewayService(
         db,
         pricing,
@@ -282,14 +324,6 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         allow_upstream_override=c.gateway_allow_upstream_override,
         default_max_output_tokens=c.gateway_default_max_output_tokens,
         default_hold_compute_ms=c.gateway_default_hold_compute_ms,
-    )
-    stripe = StripeService(
-        db,
-        ledger,
-        webhook_secret=c.stripe_webhook_secret,
-        require_custom_secret=(c.app_env.strip().lower() == "production"),
-        webhooks=webhooks,
-        admission_backend=admission,
     )
     reconciliation = ReconciliationService(db, ledger, webhooks=webhooks)
     migrations = MigrationRunner(db)
@@ -329,6 +363,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         admission=admission,
         rollup=rollup,
         invoices=invoices,
+        auto_topup=auto_topup,
     )
 
 
@@ -2351,6 +2386,105 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             line_items=rec.line_items,
             include_stripe_payload=True,
         )
+
+    # --- Automated Prepaid Low-Balance Auto-Topup ---
+    @app.put("/v1/orgs/{org_id}/auto-topup")
+    async def configure_org_auto_topup(
+        org_id: str,
+        body: ConfigureAutoTopupRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        await container.auto_topup.configure_org(
+            org_id=org_id,
+            is_enabled=body.is_enabled,
+            auto_topup_threshold_nanos=_parse_usd_nanos(
+                body.auto_topup_threshold_usd, "auto_topup_threshold_usd"
+            ),
+            auto_topup_amount_nanos=_parse_usd_nanos(
+                body.auto_topup_amount_usd, "auto_topup_amount_usd"
+            ),
+            monthly_topup_cap_nanos=_parse_usd_nanos(
+                body.monthly_topup_cap_usd, "monthly_topup_cap_usd"
+            ),
+            cooldown_seconds=body.cooldown_seconds,
+            stripe_customer_id=body.stripe_customer_id,
+            stripe_payment_method_id=body.stripe_payment_method_id,
+            currency=body.currency,
+        )
+        return await container.auto_topup.get_status(org_id)
+
+    @app.get("/v1/orgs/{org_id}/auto-topup")
+    async def get_org_auto_topup(
+        org_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        return await container.auto_topup.get_status(org_id)
+
+    @app.post("/v1/orgs/{org_id}/auto-topup/evaluate")
+    async def evaluate_org_auto_topup(
+        org_id: str,
+        request: Request,
+        body: TriggerAutoTopupRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        dec = await container.auto_topup.maybe_trigger(
+            org_id=org_id,
+            trigger_source=body.trigger_source if body else "manual_evaluate",
+            trigger_reference_id=body.trigger_reference_id if body else None,
+        )
+        return {
+            "org_id": org_id,
+            "triggered": dec.triggered,
+            "skip_reason": dec.skip_reason,
+            "available_balance_nanos": dec.available_balance_nanos,
+            "available_balance_usd": nanos_to_usd_str(dec.available_balance_nanos),
+            "threshold_nanos": dec.threshold_nanos,
+            "threshold_usd": nanos_to_usd_str(dec.threshold_nanos),
+            "attempt": serialize_auto_topup_attempt(dec.attempt) if dec.attempt else None,
+        }
+
+    @app.post("/v1/orgs/{org_id}/auto-topup/release-lock")
+    async def release_org_auto_topup_lock(
+        org_id: str,
+        request: Request,
+        body: ReleaseAutoTopupLockRequest | None = None,
+    ) -> dict[str, object]:
+        _principal(request).require_scope(SCOPE_ADMIN)
+        await container.auto_topup.release_in_flight_lock(
+            org_id,
+            reason=body.reason if body else "admin_released",
+        )
+        return await container.auto_topup.get_status(org_id)
+
+    @app.get("/v1/orgs/{org_id}/auto-topup/attempts")
+    async def list_org_auto_topup_attempts(
+        org_id: str,
+        request: Request,
+        status: str | None = Query(
+            default=None, pattern="^(PENDING|CHARGING|SUCCEEDED|FAILED|CANCELED)$"
+        ),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.auto_topup.list_attempts(
+            org_id=org_id,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "org_id": org_id,
+            "attempts": [serialize_auto_topup_attempt(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
     @app.post("/v1/demo/stripe-webhook")
