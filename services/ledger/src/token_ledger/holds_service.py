@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from token_ledger.auto_topup_service import AutoTopupService
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,12 +84,14 @@ class HoldsService:
         default_ttl_seconds: int = 300,
         webhooks: WebhookDispatcher | None = None,
         admission_backend: HoldAdmissionBackend | None = None,
+        auto_topup: AutoTopupService | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
         self.credits = credits
         self.default_ttl_seconds = default_ttl_seconds
         self.webhooks = webhooks
+        self.auto_topup = auto_topup
         self.admission: HoldAdmissionBackend = admission_backend or PostgresHoldAdmissionBackend()
         self.admission.bind_holds_service(self)
 
@@ -268,7 +273,15 @@ class HoldsService:
             )
             session.add(backing)
             await session.flush()
-            return backing
+
+        if self.auto_topup is not None:
+            await self.auto_topup.maybe_trigger_best_effort(
+                org_id=org_id,
+                trigger_source="quota_tranche_lease",
+                trigger_reference_id=backing.id,
+                now=now,
+            )
+        return backing
 
     async def _shrink_backing_hold_db(
         self,
@@ -507,6 +520,15 @@ class HoldsService:
                     project_id=project_id,
                     as_of=ts,
                 )
+        except InsufficientCreditsError:
+            if self.auto_topup is not None:
+                await self.auto_topup.maybe_trigger_best_effort(
+                    org_id=org_id,
+                    trigger_source="hold_insufficient_credits",
+                    trigger_reference_id=idempotency_key,
+                    now=ts,
+                )
+            raise
         except (SpendCapExceededError, VelocityLimitExceededError) as exc:
             if self.webhooks is not None:
                 await self.webhooks.emit_event(
@@ -532,6 +554,13 @@ class HoldsService:
 
         if pending_wh_ids and self.webhooks is not None:
             await self.webhooks.deliver_by_ids(pending_wh_ids, now=ts)
+        if self.auto_topup is not None:
+            await self.auto_topup.maybe_trigger_best_effort(
+                org_id=org_id,
+                trigger_source="place_hold",
+                trigger_reference_id=hold.id,
+                now=ts,
+            )
         return hold
 
     async def settle_hold_in_tx(

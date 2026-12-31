@@ -837,3 +837,91 @@ class InvoiceLineItem(Base):
             name="uq_invoice_line_group",
         ),
     )
+
+
+class AutoTopupConfig(Base):
+    """Per-organization prepaid low-balance auto-topup policy & in-flight cooldown lock state."""
+
+    __tablename__ = "auto_topup_configs"
+
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), primary_key=True)
+    is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    auto_topup_threshold_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    auto_topup_amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    monthly_topup_cap_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cooldown_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=300)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False, default="usd")
+    stripe_customer_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    stripe_payment_method_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+
+    # Durable in-flight & cooldown concurrency lock state
+    active_attempt_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    in_flight_lock_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_triggered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_succeeded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint("auto_topup_threshold_nanos >= 0", name="ck_atu_cfg_threshold_nonneg"),
+        CheckConstraint("auto_topup_amount_nanos >= 0", name="ck_atu_cfg_amount_nonneg"),
+        CheckConstraint("monthly_topup_cap_nanos >= 0", name="ck_atu_cfg_monthly_cap_nonneg"),
+        CheckConstraint("cooldown_seconds >= 0", name="ck_atu_cfg_cooldown_nonneg"),
+    )
+
+
+class AutoTopupAttempt(Base):
+    """Idempotent audit log of every automated low-balance prepaid recharge attempt."""
+
+    __tablename__ = "auto_topup_attempts"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    trigger_source: Mapped[str] = mapped_column(String(64), nullable=False)
+    trigger_reference_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    available_balance_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    threshold_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    requested_amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    requested_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False, default="usd")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    stripe_payment_intent_id: Mapped[str | None] = mapped_column(
+        String(256), unique=True, nullable=True
+    )
+    stripe_event_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    journal_entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
+    failure_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING', 'CHARGING', 'SUCCEEDED', 'FAILED', 'CANCELED')",
+            name="ck_atu_att_status",
+        ),
+        CheckConstraint("requested_amount_nanos > 0", name="ck_atu_att_amount_nanos_pos"),
+        CheckConstraint("requested_amount_cents > 0", name="ck_atu_att_amount_cents_pos"),
+        Index("idx_atu_attempts_org_created", "org_id", "created_at"),
+        Index("idx_atu_attempts_org_status", "org_id", "status"),
+    )

@@ -324,3 +324,23 @@ class MarkInvoicePaidRequest(BaseModel):
     stripe_invoice_id: str | None = Field(default=None, min_length=1, max_length=240)
     payment_journal_entry_id: str | None = Field(default=None, min_length=1, max_length=120)
     paid_at: datetime | None = None
+
+
+class ConfigureAutoTopupRequest(BaseModel):
+    is_enabled: bool = True
+    auto_topup_threshold_usd: str
+    auto_topup_amount_usd: str
+    monthly_topup_cap_usd: str = "0"
+    cooldown_seconds: int = Field(default=300, ge=0, le=86400)
+    stripe_customer_id: str | None = Field(default=None, min_length=1, max_length=240)
+    stripe_payment_method_id: str | None = Field(default=None, min_length=1, max_length=240)
+    currency: str = Field(default="usd", pattern="^[a-zA-Z]{3}$")
+
+
+class TriggerAutoTopupRequest(BaseModel):
+    trigger_source: str = Field(default="manual_evaluate", min_length=1, max_length=64)
+    trigger_reference_id: str | None = Field(default=None, min_length=1, max_length=240)
+
+
+class ReleaseAutoTopupLockRequest(BaseModel):
+    reason: str = Field(default="admin_released", min_length=1, max_length=240)

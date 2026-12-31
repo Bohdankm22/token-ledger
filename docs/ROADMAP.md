@@ -113,7 +113,7 @@ flowchart LR
   - **Scope:** `models.py`, `invoice_service.py`, `api.py`, `tests/test_invoicing.py`.
   - **Deliverables:** Close an organization's postpaid billing period into immutable `billing_invoices` and `invoice_line_items` grouped by `(provider, model, deployment, pricing_version_id)`, reconciling directly against `org:<id>:postpaid_ar` and generating Stripe-ready invoice payloads.
 
-- [ ] **Day 17 — Automated Prepaid Low-Balance Auto-Topup Engine**
+- [x] **Day 17 — Automated Prepaid Low-Balance Auto-Topup Engine** ([#61](https://github.com/Bohdankm22/token-ledger/issues/61))
   - **Scope:** `models.py`, `auto_topup_service.py`, `holds_service.py`, `metering_service.py`, `stripe_service.py`.
   - **Deliverables:** Configurable per-org `auto_topup_threshold_nanos`, `auto_topup_amount_nanos`, and `monthly_topup_cap_nanos` with idempotent in-flight cooldown locks and pluggable Stripe PaymentIntent charging / webhook settlement.
 

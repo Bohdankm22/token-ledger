@@ -21,7 +21,10 @@ import json
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from token_ledger.auto_topup_service import AutoTopupService
 
 from sqlalchemy import case, func, select
 
@@ -160,6 +163,7 @@ class MeteringService:
         holds: HoldsService,
         pricing: PricingService,
         webhooks: WebhookDispatcher | None = None,
+        auto_topup: AutoTopupService | None = None,
     ) -> None:
         self.db = db
         self.ledger = ledger
@@ -167,6 +171,7 @@ class MeteringService:
         self.holds = holds
         self.pricing = pricing
         self.webhooks = webhooks
+        self.auto_topup = auto_topup
 
     async def ingest_usage(
         self,
@@ -639,6 +644,13 @@ class MeteringService:
             await self.holds.commit_leased_settlements(pending_leased)
         if pending_wh_ids and self.webhooks is not None:
             await self.webhooks.deliver_by_ids(pending_wh_ids, now=eff_ts)
+        if self.auto_topup is not None:
+            await self.auto_topup.maybe_trigger_best_effort(
+                org_id=org_id,
+                trigger_source="ingest_usage",
+                trigger_reference_id=ev.id,
+                now=eff_ts,
+            )
         return MeteringResult(event=ev, idempotent_replay=False, breakdown=breakdown)
 
     async def get_usage_summary(

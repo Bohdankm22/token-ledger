@@ -199,13 +199,13 @@ async def test_repo_migrations_from_empty_database_and_ledger_roundtrip(
             )
 
         run_rep = await container.db.run_migrations()
-        assert [a.version for a in run_rep.applied_now] == ["001", "002", "003"]
+        assert [a.version for a in run_rep.applied_now] == ["001", "002", "003", "004"]
         assert run_rep.skipped == []
 
         # Second call is idempotent
         repeat_rep = await container.db.run_migrations()
         assert repeat_rep.applied_now == []
-        assert repeat_rep.already_applied == ["001", "002", "003"]
+        assert repeat_rep.already_applied == ["001", "002", "003", "004"]
 
         # Full ledger + checkpoint + reconciliation roundtrip on migration-bootstrapped Postgres 16
         await container.ledger.bootstrap_system_accounts()
@@ -231,14 +231,14 @@ async def test_repo_migrations_from_empty_database_and_ledger_roundtrip(
         assert recon.run.status == "CLEAN"
         assert recon.details["checkpoint_drift_nanos"] == 0
     else:
-        # On SQLite WAL: 001 is PostgreSQL-dialect skipped; 002 & 003 apply cleanly & idempotently
+        # On SQLite WAL: 001 is PostgreSQL-dialect skipped; 002..004 apply cleanly & idempotently
         run_rep = await container.db.run_migrations()
-        assert [a.version for a in run_rep.applied_now] == ["002", "003"]
+        assert [a.version for a in run_rep.applied_now] == ["002", "003", "004"]
         assert run_rep.skipped == ["001"]
 
         repeat_rep = await container.db.run_migrations()
         assert repeat_rep.applied_now == []
-        assert repeat_rep.already_applied == ["002", "003"]
+        assert repeat_rep.already_applied == ["002", "003", "004"]
         assert repeat_rep.skipped == ["001"]
 
 
@@ -562,15 +562,15 @@ async def test_admin_schema_migrations_and_storage_partitions_api_and_rbac(
     # 1. Inspect & apply migrations via REST API / Python SDK
     status_before = await admin_sdk.get_schema_migrations()
     assert status_before["dialect"] == "sqlite"
-    assert status_before["pending_count"] == 2
+    assert status_before["pending_count"] == 3
     assert status_before["skipped_count"] == 1
 
     applied = await admin_sdk.apply_schema_migrations()
-    assert applied["applied_now_count"] == 2
-    assert [a["version"] for a in applied["applied_now"]] == ["002", "003"]
+    assert applied["applied_now_count"] == 3
+    assert [a["version"] for a in applied["applied_now"]] == ["002", "003", "004"]
 
     status_after = await admin_sdk.get_schema_migrations()
-    assert status_after["applied_count"] == 2
+    assert status_after["applied_count"] == 3
     assert status_after["pending_count"] == 0
     assert status_after["checksum_mismatches"] == []
 

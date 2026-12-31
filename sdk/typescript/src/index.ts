@@ -29,7 +29,10 @@ export {
 export {
   TokenLedgerApiError,
   TokenLedgerClient,
+  type AutoTopupAttemptResponse,
+  type AutoTopupStatusResponse,
   type CloseBillingPeriodParams,
+  type ConfigureAutoTopupParams,
   type CreateBudgetPolicyParams,
   type CreateCheckpointsParams,
   type CreateOrgParams,

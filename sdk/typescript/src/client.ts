@@ -384,6 +384,76 @@ export interface InvoiceResponse {
   stripe_payload?: Record<string, unknown>;
 }
 
+export interface ConfigureAutoTopupParams {
+  orgId: string;
+  autoTopupThresholdUsd: string;
+  autoTopupAmountUsd: string;
+  monthlyTopupCapUsd?: string;
+  cooldownSeconds?: number;
+  isEnabled?: boolean;
+  stripeCustomerId?: string;
+  stripePaymentMethodId?: string;
+  currency?: string;
+}
+
+export interface AutoTopupStatusResponse {
+  org_id: string;
+  configured: boolean;
+  is_enabled: boolean;
+  auto_topup_threshold_nanos?: number;
+  auto_topup_threshold_nanos_str?: string;
+  auto_topup_threshold_nanos_bigint?: bigint;
+  auto_topup_threshold_usd?: string;
+  auto_topup_amount_nanos?: number;
+  auto_topup_amount_nanos_str?: string;
+  auto_topup_amount_nanos_bigint?: bigint;
+  auto_topup_amount_usd?: string;
+  monthly_topup_cap_nanos?: number;
+  monthly_topup_cap_nanos_str?: string;
+  monthly_topup_cap_nanos_bigint?: bigint;
+  monthly_topup_cap_usd?: string;
+  cooldown_seconds?: number;
+  cooldown_remaining_seconds?: number;
+  is_in_flight?: boolean;
+  active_attempt_id?: string | null;
+  available_prepaid_nanos: number;
+  available_prepaid_nanos_str: string;
+  available_prepaid_nanos_bigint: bigint;
+  available_prepaid_usd: string;
+  monthly_used_nanos: number;
+  monthly_used_usd: string;
+  monthly_remaining_cap_nanos?: number | null;
+  monthly_remaining_cap_usd?: string | null;
+  stripe_customer_id?: string | null;
+  stripe_payment_method_id?: string | null;
+  last_failure_reason?: string | null;
+}
+
+export interface AutoTopupAttemptResponse {
+  attempt_id: string;
+  idempotency_key: string;
+  org_id: string;
+  trigger_source: string;
+  trigger_reference_id: string | null;
+  available_balance_nanos: number;
+  threshold_nanos: number;
+  requested_amount_nanos: number;
+  requested_amount_nanos_str: string;
+  requested_amount_nanos_bigint: bigint;
+  requested_amount_usd: string;
+  requested_amount_cents: number;
+  currency: string;
+  status: "PENDING" | "CHARGING" | "SUCCEEDED" | "FAILED" | "CANCELED";
+  stripe_payment_intent_id: string | null;
+  stripe_event_id: string | null;
+  journal_entry_id: string | null;
+  failure_code: string | null;
+  failure_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
 export class TokenLedgerClient {
   public readonly baseUrl: string;
   private readonly apiKey: string | undefined;
@@ -1008,5 +1078,132 @@ export class TokenLedgerClient {
       ...raw,
       amount_due_nanos_bigint: parseNanos(raw.amount_due_nanos_str ?? raw.amount_due_nanos),
     };
+  }
+
+  private hydrateAutoTopupStatus(raw: Record<string, unknown>): AutoTopupStatusResponse {
+    const out: AutoTopupStatusResponse = {
+      ...(raw as unknown as AutoTopupStatusResponse),
+      available_prepaid_nanos_bigint: parseNanos(
+        (raw["available_prepaid_nanos_str"] as string | undefined) ??
+          (raw["available_prepaid_nanos"] as number),
+      ),
+    };
+    if (
+      raw["auto_topup_threshold_nanos_str"] !== undefined ||
+      raw["auto_topup_threshold_nanos"] !== undefined
+    ) {
+      out.auto_topup_threshold_nanos_bigint = parseNanos(
+        (raw["auto_topup_threshold_nanos_str"] as string | undefined) ??
+          (raw["auto_topup_threshold_nanos"] as number),
+      );
+    }
+    if (
+      raw["auto_topup_amount_nanos_str"] !== undefined ||
+      raw["auto_topup_amount_nanos"] !== undefined
+    ) {
+      out.auto_topup_amount_nanos_bigint = parseNanos(
+        (raw["auto_topup_amount_nanos_str"] as string | undefined) ??
+          (raw["auto_topup_amount_nanos"] as number),
+      );
+    }
+    if (
+      raw["monthly_topup_cap_nanos_str"] !== undefined ||
+      raw["monthly_topup_cap_nanos"] !== undefined
+    ) {
+      out.monthly_topup_cap_nanos_bigint = parseNanos(
+        (raw["monthly_topup_cap_nanos_str"] as string | undefined) ??
+          (raw["monthly_topup_cap_nanos"] as number),
+      );
+    }
+    return out;
+  }
+
+  public async configureAutoTopup(
+    params: ConfigureAutoTopupParams,
+  ): Promise<AutoTopupStatusResponse> {
+    const body: Record<string, unknown> = {
+      is_enabled: params.isEnabled ?? true,
+      auto_topup_threshold_usd: params.autoTopupThresholdUsd,
+      auto_topup_amount_usd: params.autoTopupAmountUsd,
+      monthly_topup_cap_usd: params.monthlyTopupCapUsd ?? "0",
+      cooldown_seconds: params.cooldownSeconds ?? 300,
+      currency: params.currency ?? "usd",
+    };
+    if (params.stripeCustomerId !== undefined)
+      body["stripe_customer_id"] = params.stripeCustomerId;
+    if (params.stripePaymentMethodId !== undefined)
+      body["stripe_payment_method_id"] = params.stripePaymentMethodId;
+    const raw = await this.request<Record<string, unknown>>(
+      "PUT",
+      `/v1/orgs/${encodeURIComponent(params.orgId)}/auto-topup`,
+      { body },
+    );
+    return this.hydrateAutoTopupStatus(raw);
+  }
+
+  public async getAutoTopupStatus(orgId: string): Promise<AutoTopupStatusResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      "GET",
+      `/v1/orgs/${encodeURIComponent(orgId)}/auto-topup`,
+    );
+    return this.hydrateAutoTopupStatus(raw);
+  }
+
+  public async evaluateAutoTopup(
+    orgId: string,
+    options?: { triggerSource?: string; triggerReferenceId?: string },
+  ): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      trigger_source: options?.triggerSource ?? "manual_evaluate",
+    };
+    if (options?.triggerReferenceId !== undefined) {
+      body["trigger_reference_id"] = options.triggerReferenceId;
+    }
+    return this.request("POST", `/v1/orgs/${encodeURIComponent(orgId)}/auto-topup/evaluate`, {
+      body,
+    });
+  }
+
+  public async listAutoTopupAttempts(
+    orgId: string,
+    options?: {
+      status?: "PENDING" | "CHARGING" | "SUCCEEDED" | "FAILED" | "CANCELED";
+      limit?: number;
+      offset?: number;
+    },
+  ): Promise<{ org_id: string; attempts: AutoTopupAttemptResponse[]; limit: number; offset: number }> {
+    const raw = await this.request<{
+      org_id: string;
+      attempts: Array<Omit<AutoTopupAttemptResponse, "requested_amount_nanos_bigint">>;
+      limit: number;
+      offset: number;
+    }>("GET", `/v1/orgs/${encodeURIComponent(orgId)}/auto-topup/attempts`, {
+      query: {
+        status: options?.status,
+        limit: options?.limit ?? 50,
+        offset: options?.offset ?? 0,
+      },
+    });
+    return {
+      ...raw,
+      attempts: raw.attempts.map((a) => ({
+        ...a,
+        requested_amount_nanos_bigint: parseNanos(
+          a.requested_amount_nanos_str ?? a.requested_amount_nanos,
+        ),
+      })),
+    };
+  }
+
+  public async releaseAutoTopupLock(
+    orgId: string,
+    options?: { reason?: string },
+  ): Promise<AutoTopupStatusResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/orgs/${encodeURIComponent(orgId)}/auto-topup/release-lock`,
+      { body: { reason: options?.reason ?? "admin_released" } },
+    );
+    return this.hydrateAutoTopupStatus(raw);
   }
 }

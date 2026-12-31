@@ -608,6 +608,109 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (
+      (method === "PUT" || method === "GET") &&
+      url.pathname === "/v1/orgs/org_ent_ts/auto-topup"
+    ) {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          configured: true,
+          is_enabled: true,
+          auto_topup_threshold_nanos: 10000000000,
+          auto_topup_threshold_nanos_str: "10000000000",
+          auto_topup_threshold_usd: "10.000000",
+          auto_topup_amount_nanos: 50000000000,
+          auto_topup_amount_nanos_str: "50000000000",
+          auto_topup_amount_usd: "50.000000",
+          monthly_topup_cap_nanos: 15000000000000000,
+          monthly_topup_cap_nanos_str: "15000000000000001",
+          monthly_topup_cap_usd: "15000000.000000",
+          cooldown_seconds: 300,
+          is_in_flight: false,
+          active_attempt_id: null,
+          available_prepaid_nanos: 5000000000,
+          available_prepaid_nanos_str: "5000000000",
+          available_prepaid_usd: "5.000000",
+          monthly_used_nanos: 50000000000,
+          monthly_used_usd: "50.000000",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/orgs/org_ent_ts/auto-topup/evaluate") {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          triggered: true,
+          skip_reason: null,
+          attempt: {
+            attempt_id: "atu_ts_mock_1",
+            status: "CHARGING",
+            requested_amount_nanos: 50000000000,
+            requested_amount_nanos_str: "50000000000",
+            requested_amount_cents: 5000,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/orgs/org_ent_ts/auto-topup/attempts") {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          attempts: [
+            {
+              attempt_id: "atu_ts_mock_1",
+              idempotency_key: "autotopup:org_ent_ts:atu_ts_mock_1",
+              org_id: "org_ent_ts",
+              trigger_source: "manual_evaluate",
+              trigger_reference_id: null,
+              available_balance_nanos: 5000000000,
+              threshold_nanos: 10000000000,
+              requested_amount_nanos: 50000000000,
+              requested_amount_nanos_str: "50000000000",
+              requested_amount_usd: "50.000000",
+              requested_amount_cents: 5000,
+              currency: "usd",
+              status: "SUCCEEDED",
+              stripe_payment_intent_id: "pi_ts_mock_1",
+              stripe_event_id: "evt_ts_mock_1",
+              journal_entry_id: "je_ts_mock_1",
+              failure_code: null,
+              failure_reason: null,
+              created_at: "2026-06-01T00:00:00Z",
+              updated_at: "2026-06-01T00:00:01Z",
+              completed_at: "2026-06-01T00:00:01Z",
+            },
+          ],
+          limit: 50,
+          offset: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "POST" && url.pathname === "/v1/orgs/org_ent_ts/auto-topup/release-lock") {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          configured: true,
+          is_enabled: true,
+          is_in_flight: false,
+          active_attempt_id: null,
+          available_prepaid_nanos: 5000000000,
+          available_prepaid_nanos_str: "5000000000",
+          available_prepaid_usd: "5.000000",
+          monthly_used_nanos: 0,
+          monthly_used_usd: "0.000000",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -1183,6 +1286,39 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
     const voided = await ledger.voidInvoice("inv_ts_mock_1", { reason: "rate_card_adjustment" });
     expect(voided.status).toBe("VOID");
     expect(voided.void_reason).toBe("rate_card_adjustment");
+  });
+
+  it("configures prepaid auto-topup policies with BigInt precision, evaluates, lists attempts & releases locks", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const cfg = await ledger.configureAutoTopup({
+      orgId: "org_ent_ts",
+      autoTopupThresholdUsd: "10.00",
+      autoTopupAmountUsd: "50.00",
+      monthlyTopupCapUsd: "15000000.00",
+      cooldownSeconds: 300,
+      stripeCustomerId: "cus_ts_atu",
+      stripePaymentMethodId: "pm_ts_atu",
+    });
+    expect(cfg.configured).toBe(true);
+    expect(cfg.auto_topup_amount_nanos_bigint).toBe(50_000_000_000n);
+    expect(cfg.monthly_topup_cap_nanos_bigint).toBe(15_000_000_000_000_001n);
+
+    const status = await ledger.getAutoTopupStatus("org_ent_ts");
+    expect(status.available_prepaid_nanos_bigint).toBe(5_000_000_000n);
+
+    const evaluated = await ledger.evaluateAutoTopup("org_ent_ts", {
+      triggerReferenceId: "ts_manual_1",
+    });
+    expect(evaluated["triggered"]).toBe(true);
+
+    const attempts = await ledger.listAutoTopupAttempts("org_ent_ts");
+    expect(attempts.attempts).toHaveLength(1);
+    expect(attempts.attempts[0]?.requested_amount_nanos_bigint).toBe(50_000_000_000n);
+
+    const released = await ledger.releaseAutoTopupLock("org_ent_ts", { reason: "ops_clear" });
+    expect(released.is_in_flight).toBe(false);
   });
 });
 
