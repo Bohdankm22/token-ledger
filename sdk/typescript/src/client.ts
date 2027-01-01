@@ -41,6 +41,8 @@ export interface GrantCreditsParams {
   expiresAt?: string;
   idempotencyKey?: string;
   referenceId?: string;
+  taxRateBps?: number;
+  taxUsd?: string;
 }
 
 export interface CreateProjectParams {
@@ -307,6 +309,7 @@ export interface CloseBillingPeriodParams {
   idempotencyKey?: string;
   stripeCustomerId?: string;
   currency?: string;
+  taxRateBps?: number;
 }
 
 export interface InvoiceLineItemResponse {
@@ -362,6 +365,10 @@ export interface InvoiceResponse {
   postpaid_ar_accrued_usd: string;
   other_ar_adjustments_nanos: number;
   period_ar_payments_nanos: number;
+  tax_rate_bps?: number;
+  tax_nanos?: number;
+  tax_nanos_str?: string;
+  tax_usd?: string;
   closing_ar_nanos: number;
   closing_ar_nanos_str: string;
   closing_ar_usd: string;
@@ -452,6 +459,59 @@ export interface AutoTopupAttemptResponse {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+}
+
+export type CreditMemoType = "PREPAID_CREDIT" | "AR_CREDIT_MEMO" | "AR_WRITEOFF";
+
+export type CreditMemoReasonCode =
+  | "SLA_BREACH"
+  | "BILLING_ERROR"
+  | "SERVICE_OUTAGE"
+  | "GOODWILL"
+  | "BAD_DEBT_WRITEOFF"
+  | "DUPLICATE_CHARGE"
+  | "CONTRACT_ADJUSTMENT";
+
+export interface CreateCreditMemoParams {
+  orgId: string;
+  memoType: CreditMemoType;
+  amountUsd: string;
+  reasonCode: CreditMemoReasonCode;
+  reasonDetail: string;
+  idempotencyKey: string;
+  taxAdjustmentUsd?: string;
+  invoiceId?: string;
+  referenceId?: string;
+  expiresAt?: string;
+  effectiveAt?: string;
+}
+
+export interface CreditMemoResponse {
+  credit_memo_id: string;
+  idempotency_key: string;
+  org_id: string;
+  memo_type: CreditMemoType;
+  reason_code: CreditMemoReasonCode;
+  reason_detail: string;
+  operator_id: string;
+  invoice_id: string | null;
+  reference_id: string | null;
+  amount_nanos: number;
+  amount_nanos_str: string;
+  amount_nanos_bigint: bigint;
+  amount_usd: string;
+  tax_adjustment_nanos: number;
+  tax_adjustment_nanos_str: string;
+  tax_adjustment_usd: string;
+  total_adjustment_nanos: number;
+  total_adjustment_nanos_str: string;
+  total_adjustment_nanos_bigint: bigint;
+  total_adjustment_usd: string;
+  credit_grant_id: string | null;
+  journal_entry_id: string;
+  effective_at: string;
+  created_at: string;
+  idempotent_replay?: boolean;
 }
 
 export class TokenLedgerClient {
@@ -593,6 +653,8 @@ export class TokenLedgerClient {
     if (params.expiresAt !== undefined) body["expires_at"] = params.expiresAt;
     if (params.idempotencyKey !== undefined) body["idempotency_key"] = params.idempotencyKey;
     if (params.referenceId !== undefined) body["reference_id"] = params.referenceId;
+    if (params.taxRateBps !== undefined) body["tax_rate_bps"] = params.taxRateBps;
+    if (params.taxUsd !== undefined) body["tax_usd"] = params.taxUsd;
     return this.request("POST", `/v1/orgs/${encodeURIComponent(params.orgId)}/credits`, { body });
   }
 
@@ -997,6 +1059,7 @@ export class TokenLedgerClient {
       period_end: params.periodEnd,
       due_days: params.dueDays ?? 30,
       currency: params.currency ?? "usd",
+      tax_rate_bps: params.taxRateBps ?? 0,
     };
     if (params.idempotencyKey !== undefined) body["idempotency_key"] = params.idempotencyKey;
     if (params.stripeCustomerId !== undefined) body["stripe_customer_id"] = params.stripeCustomerId;
@@ -1205,5 +1268,73 @@ export class TokenLedgerClient {
       { body: { reason: options?.reason ?? "admin_released" } },
     );
     return this.hydrateAutoTopupStatus(raw);
+  }
+
+  private hydrateCreditMemo(
+    raw: Omit<CreditMemoResponse, "amount_nanos_bigint" | "total_adjustment_nanos_bigint">,
+  ): CreditMemoResponse {
+    return {
+      ...raw,
+      amount_nanos_bigint: parseNanos(raw.amount_nanos_str ?? raw.amount_nanos),
+      total_adjustment_nanos_bigint: parseNanos(
+        raw.total_adjustment_nanos_str ?? raw.total_adjustment_nanos,
+      ),
+    };
+  }
+
+  public async createCreditMemo(params: CreateCreditMemoParams): Promise<CreditMemoResponse> {
+    const body: Record<string, unknown> = {
+      memo_type: params.memoType,
+      amount_usd: params.amountUsd,
+      tax_adjustment_usd: params.taxAdjustmentUsd ?? "0",
+      reason_code: params.reasonCode,
+      reason_detail: params.reasonDetail,
+      idempotency_key: params.idempotencyKey,
+    };
+    if (params.invoiceId !== undefined) body["invoice_id"] = params.invoiceId;
+    if (params.referenceId !== undefined) body["reference_id"] = params.referenceId;
+    if (params.expiresAt !== undefined) body["expires_at"] = params.expiresAt;
+    if (params.effectiveAt !== undefined) body["effective_at"] = params.effectiveAt;
+    const raw = await this.request<
+      Omit<CreditMemoResponse, "amount_nanos_bigint" | "total_adjustment_nanos_bigint">
+    >("POST", `/v1/orgs/${encodeURIComponent(params.orgId)}/credit-memos`, { body });
+    return this.hydrateCreditMemo(raw);
+  }
+
+  public async listCreditMemos(params?: {
+    orgId?: string;
+    memoType?: CreditMemoType;
+    reasonCode?: CreditMemoReasonCode;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ credit_memos: CreditMemoResponse[]; limit: number; offset: number }> {
+    const path = params?.orgId
+      ? `/v1/orgs/${encodeURIComponent(params.orgId)}/credit-memos`
+      : "/v1/credit-memos";
+    const raw = await this.request<{
+      credit_memos: Array<
+        Omit<CreditMemoResponse, "amount_nanos_bigint" | "total_adjustment_nanos_bigint">
+      >;
+      limit: number;
+      offset: number;
+    }>("GET", path, {
+      query: {
+        memo_type: params?.memoType,
+        reason_code: params?.reasonCode,
+        limit: params?.limit ?? 50,
+        offset: params?.offset ?? 0,
+      },
+    });
+    return {
+      ...raw,
+      credit_memos: raw.credit_memos.map((m) => this.hydrateCreditMemo(m)),
+    };
+  }
+
+  public async getCreditMemo(memoId: string): Promise<CreditMemoResponse> {
+    const raw = await this.request<
+      Omit<CreditMemoResponse, "amount_nanos_bigint" | "total_adjustment_nanos_bigint">
+    >("GET", `/v1/credit-memos/${encodeURIComponent(memoId)}`);
+    return this.hydrateCreditMemo(raw);
   }
 }

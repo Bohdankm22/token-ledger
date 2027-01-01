@@ -133,6 +133,45 @@ def apply_bps(amount_nanos: int, bps: int) -> int:
     return (amount_nanos * bps + (BPS_DENOMINATOR // 2)) // BPS_DENOMINATOR
 
 
+def compute_tax_nanos(subtotal_nanos: int, tax_rate_bps: int) -> int:
+    """Compute exclusive tax/VAT on a net subtotal in exact integer nanodollars (half-up)."""
+    if subtotal_nanos < 0:
+        raise ValueError("subtotal_nanos must be non-negative")
+    if not (0 <= tax_rate_bps <= BPS_DENOMINATOR):
+        raise ValueError("tax_rate_bps must be between 0 and 10000")
+    if subtotal_nanos == 0 or tax_rate_bps == 0:
+        return 0
+    return (subtotal_nanos * tax_rate_bps + (BPS_DENOMINATOR // 2)) // BPS_DENOMINATOR
+
+
+def compute_tax_from_gross_nanos(gross_nanos: int, tax_rate_bps: int) -> int:
+    """Extract tax/VAT from a tax-inclusive gross amount (`gross = subtotal * (1 + rate)`)."""
+    if gross_nanos < 0:
+        raise ValueError("gross_nanos must be non-negative")
+    if not (0 <= tax_rate_bps <= BPS_DENOMINATOR):
+        raise ValueError("tax_rate_bps must be between 0 and 10000")
+    if gross_nanos == 0 or tax_rate_bps == 0:
+        return 0
+    denom = BPS_DENOMINATOR + tax_rate_bps
+    return (gross_nanos * tax_rate_bps + (denom // 2)) // denom
+
+
+def compute_proportional_tax_nanos(
+    refund_gross_nanos: int,
+    original_tax_nanos: int,
+    original_gross_nanos: int,
+) -> int:
+    """Compute exact integer half-up proportional tax reversal for a full or partial refund."""
+    if refund_gross_nanos < 0 or original_tax_nanos < 0 or original_gross_nanos <= 0:
+        raise ValueError("Invalid proportional tax parameters")
+    if refund_gross_nanos == 0 or original_tax_nanos == 0:
+        return 0
+    raw = (refund_gross_nanos * original_tax_nanos + (original_gross_nanos // 2)) // (
+        original_gross_nanos
+    )
+    return min(raw, refund_gross_nanos, original_tax_nanos)
+
+
 def compute_gross_margin_bps(revenue_nanos: int, cogs_nanos: int) -> int:
     """Compute signed GAAP gross margin in basis points (`(revenue - cogs) / revenue * 10_000`)."""
     if revenue_nanos < 0 or cogs_nanos < 0:

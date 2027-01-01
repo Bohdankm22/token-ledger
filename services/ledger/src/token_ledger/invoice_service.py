@@ -29,7 +29,12 @@ from token_ledger.errors import (
     InvoiceConflictError,
     TenantIsolationError,
 )
-from token_ledger.ledger_service import org_postpaid_ar_account
+from token_ledger.ledger_service import (
+    SYS_TAX_PAYABLE,
+    LedgerService,
+    PostingLine,
+    org_postpaid_ar_account,
+)
 from token_ledger.models import (
     BillingInvoice,
     InvoiceLineItem,
@@ -38,7 +43,7 @@ from token_ledger.models import (
     Organization,
     UsageEvent,
 )
-from token_ledger.money import nanos_to_cents_half_up, nanos_to_usd_str
+from token_ledger.money import compute_tax_nanos, nanos_to_cents_half_up, nanos_to_usd_str
 
 _USAGE_AR_ENTRY_TYPES = ("USAGE_CHARGE", "CREDIT_HOLD_SETTLE", "USAGE_ROLLUP_SETTLE")
 
@@ -100,6 +105,8 @@ def build_stripe_invoice_payload(
     period_ar_payments_nanos: int,
     amount_due_nanos: int,
     amount_due_cents: int,
+    tax_rate_bps: int = 0,
+    tax_nanos: int = 0,
     stripe_customer_id: str | None = None,
 ) -> dict[str, object]:
     """Build a Stripe-API-ready invoice & invoice_items payload with exact cent conservation."""
@@ -201,6 +208,26 @@ def build_stripe_invoice_payload(
                 }
             )
 
+    if tax_nanos > 0:
+        tax_cents = nanos_to_cents_half_up(tax_nanos)
+        if tax_cents > 0:
+            rate_pct = f"{tax_rate_bps / 100:.2f}%"
+            stripe_items.append(
+                {
+                    "currency": currency,
+                    "amount": tax_cents,
+                    "description": f"Tax / VAT ({rate_pct})",
+                    "period": {"start": p_start_ts, "end": p_end_ts},
+                    "metadata": {
+                        "invoice_id": invoice_id,
+                        "org_id": org_id,
+                        "adjustment_type": "tax_vat",
+                        "tax_rate_bps": str(tax_rate_bps),
+                        "tax_nanos": str(tax_nanos),
+                    },
+                }
+            )
+
     # Guarantee exact integer cent conservation: SUM(invoice_items[*].amount) == amount_due_cents
     summed_cents = sum(int(item["amount"]) for item in stripe_items)  # type: ignore[arg-type]
     rounding_delta = amount_due_cents - summed_cents
@@ -232,12 +259,15 @@ def build_stripe_invoice_payload(
         ),
         "amount_due": amount_due_cents,
         "amount_due_nanos": str(amount_due_nanos),
+        "tax": nanos_to_cents_half_up(tax_nanos) if tax_nanos > 0 else 0,
         "metadata": {
             "org_id": org_id,
             "invoice_id": invoice_id,
             "invoice_number": invoice_number,
             "period_start": period_start.isoformat(),
             "period_end": period_end.isoformat(),
+            "tax_rate_bps": str(tax_rate_bps),
+            "tax_nanos": str(tax_nanos),
         },
     }
     return {
@@ -316,6 +346,10 @@ def serialize_invoice(
         "postpaid_ar_accrued_usd": nanos_to_usd_str(inv.postpaid_ar_accrued_nanos),
         "other_ar_adjustments_nanos": inv.other_ar_adjustments_nanos,
         "period_ar_payments_nanos": inv.period_ar_payments_nanos,
+        "tax_rate_bps": inv.tax_rate_bps,
+        "tax_nanos": inv.tax_nanos,
+        "tax_nanos_str": str(inv.tax_nanos),
+        "tax_usd": nanos_to_usd_str(inv.tax_nanos),
         "closing_ar_nanos": inv.closing_ar_nanos,
         "closing_ar_nanos_str": str(inv.closing_ar_nanos),
         "closing_ar_usd": nanos_to_usd_str(inv.closing_ar_nanos),
@@ -328,6 +362,8 @@ def serialize_invoice(
         "usage_event_count": inv.usage_event_count,
         "stripe_invoice_id": inv.stripe_invoice_id,
         "payment_journal_entry_id": inv.payment_journal_entry_id,
+        "tax_journal_entry_id": inv.tax_journal_entry_id,
+        "tax_reversal_journal_entry_id": inv.tax_reversal_journal_entry_id,
         "void_reason": inv.void_reason,
         "finalized_at": _norm(inv.finalized_at).isoformat(),
         "paid_at": _norm(inv.paid_at).isoformat() if inv.paid_at else None,
@@ -345,8 +381,9 @@ def serialize_invoice(
 class InvoiceService:
     """Closes postpaid billing periods into immutable line-item invoices reconciled to AR."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, ledger: LedgerService | None = None) -> None:
         self.db = db
+        self.ledger = ledger
 
     async def close_billing_period(
         self,
@@ -358,6 +395,7 @@ class InvoiceService:
         idempotency_key: str | None = None,
         stripe_customer_id: str | None = None,
         currency: str = "usd",
+        tax_rate_bps: int = 0,
         now: datetime | None = None,
     ) -> InvoiceRecord:
         p_start = _norm(period_start)
@@ -366,6 +404,8 @@ class InvoiceService:
             raise InvalidRequestError("period_end must be strictly greater than period_start.")
         if not (0 <= due_days <= 365):
             raise InvalidRequestError("due_days must be between 0 and 365.")
+        if not (0 <= tax_rate_bps <= 10_000):
+            raise InvalidRequestError("tax_rate_bps must be between 0 and 10000.")
         norm_currency = currency.strip().lower()
         if norm_currency != "usd":
             raise InvalidRequestError(f"Unsupported invoice currency '{currency}'; expected 'usd'.")
@@ -373,6 +413,8 @@ class InvoiceService:
         ts = _norm(now)
         ar_acc_id = org_postpaid_ar_account(org_id)
         lock_keys = [f"invoice:{org_id}", org_id, ar_acc_id]
+        if tax_rate_bps > 0:
+            lock_keys.append(SYS_TAX_PAYABLE)
 
         async with self.db.transaction(lock_keys=lock_keys) as session:
             org = await session.get(Organization, org_id)
@@ -595,18 +637,48 @@ class InvoiceService:
             other_ar_adjustments_nanos = int(period_ar_stats[1] or 0)
             period_ar_payments_nanos = int(period_ar_stats[2] or 0)
 
-            closing_ar_nanos = (
+            pre_tax_closing_ar_nanos = (
                 opening_ar_nanos
                 + usage_ar_accrued_nanos
                 + other_ar_adjustments_nanos
                 - period_ar_payments_nanos
             )
-            ar_reconciliation_diff_nanos = closing_ar_nanos - ledger_closing_ar_nanos
 
             # 5. Materialize immutable invoice & line items
             invoice_id = f"inv_{uuid.uuid4().hex[:16]}"
             invoice_number = f"INV-{p_start.strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
             due_at = p_end + timedelta(days=due_days)
+
+            # Accrue Tax / VAT liability onto org:<id>:postpaid_ar + sys:tax_payable if configured
+            pre_tax_due = max(0, pre_tax_closing_ar_nanos)
+            tax_nanos = compute_tax_nanos(pre_tax_due, tax_rate_bps) if tax_rate_bps > 0 else 0
+            tax_journal_entry_id: str | None = None
+            if tax_nanos > 0:
+                if self.ledger is None:
+                    raise InvalidRequestError(
+                        "InvoiceService requires LedgerService to accrue invoice tax/VAT."
+                    )
+                tax_eff = p_end - timedelta(microseconds=1)
+                tax_entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="INVOICE_TAX_ACCRUAL",
+                    description=(
+                        f"Invoice {invoice_number} tax/VAT ({tax_rate_bps} bps) for {org_id}"
+                    ),
+                    org_id=org_id,
+                    reference_id=invoice_id,
+                    idempotency_key=f"inv_tax:{invoice_id}",
+                    effective_at=tax_eff,
+                    lines=[
+                        PostingLine(ar_acc_id, "DEBIT", tax_nanos),
+                        PostingLine(SYS_TAX_PAYABLE, "CREDIT", tax_nanos),
+                    ],
+                )
+                tax_journal_entry_id = tax_entry.id
+                ledger_closing_ar_nanos += tax_nanos
+
+            closing_ar_nanos = pre_tax_closing_ar_nanos + tax_nanos
+            ar_reconciliation_diff_nanos = closing_ar_nanos - ledger_closing_ar_nanos
 
             line_items: list[InvoiceLineItem] = []
             total_usage_nanos = 0
@@ -702,6 +774,8 @@ class InvoiceService:
                 period_ar_payments_nanos=period_ar_payments_nanos,
                 amount_due_nanos=amount_due_nanos,
                 amount_due_cents=amount_due_cents,
+                tax_rate_bps=tax_rate_bps,
+                tax_nanos=tax_nanos,
                 stripe_customer_id=stripe_customer_id,
             )
 
@@ -723,6 +797,8 @@ class InvoiceService:
                 postpaid_ar_accrued_nanos=usage_ar_accrued_nanos,
                 other_ar_adjustments_nanos=other_ar_adjustments_nanos,
                 period_ar_payments_nanos=period_ar_payments_nanos,
+                tax_rate_bps=tax_rate_bps,
+                tax_nanos=tax_nanos,
                 closing_ar_nanos=closing_ar_nanos,
                 amount_due_nanos=amount_due_nanos,
                 amount_due_cents=amount_due_cents,
@@ -730,6 +806,7 @@ class InvoiceService:
                 line_item_count=len(line_items),
                 usage_event_count=total_event_count,
                 stripe_payload_json=json.dumps(stripe_payload, separators=(",", ":")),
+                tax_journal_entry_id=tax_journal_entry_id,
                 finalized_at=ts,
                 created_at=ts,
             )
@@ -841,7 +918,18 @@ class InvoiceService:
         now: datetime | None = None,
     ) -> InvoiceRecord:
         ts = _norm(now)
-        async with self.db.transaction(lock_keys=[f"invoice:state:{invoice_id}"]) as session:
+        async with self.db.session_factory() as peek_session:
+            peek_inv = await peek_session.get(BillingInvoice, invoice_id)
+            if peek_inv is None:
+                raise EntityNotFoundError(f"Invoice not found: {invoice_id}")
+            peek_org_id = peek_inv.org_id
+
+        ar_acc_id = org_postpaid_ar_account(peek_org_id)
+        lock_keys = [f"invoice:state:{invoice_id}", f"invoice:{peek_org_id}", ar_acc_id]
+        if peek_inv.tax_nanos > 0:
+            lock_keys.append(SYS_TAX_PAYABLE)
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
             inv = await session.get(BillingInvoice, invoice_id)
             if inv is None:
                 raise EntityNotFoundError(f"Invoice not found: {invoice_id}")
@@ -852,6 +940,37 @@ class InvoiceService:
                     f"Invoice '{invoice_id}' cannot be voided from status '{inv.status}'."
                 )
             else:
+                if (
+                    inv.tax_nanos > 0
+                    and inv.tax_journal_entry_id is not None
+                    and inv.tax_reversal_journal_entry_id is None
+                    and self.ledger is not None
+                ):
+                    accs = await self.ledger.lock_accounts(session, [ar_acc_id, SYS_TAX_PAYABLE])
+                    reversible_tax = min(
+                        inv.tax_nanos,
+                        max(0, accs[SYS_TAX_PAYABLE].balance_nanos),
+                    )
+                    if reversible_tax > 0:
+                        rev_eff = _norm(inv.period_end) - timedelta(microseconds=1)
+                        rev_entry = await self.ledger.post_entry_in_tx(
+                            session,
+                            entry_type="INVOICE_TAX_REVERSAL",
+                            description=(
+                                f"Reverse tax/VAT on voided invoice {inv.invoice_number} ({reason})"
+                            ),
+                            org_id=inv.org_id,
+                            reference_id=inv.id,
+                            idempotency_key=f"inv_tax_rev:{inv.id}",
+                            effective_at=rev_eff,
+                            lines=[
+                                PostingLine(SYS_TAX_PAYABLE, "DEBIT", reversible_tax),
+                                PostingLine(ar_acc_id, "CREDIT", reversible_tax),
+                            ],
+                            locked_accounts=accs,
+                        )
+                        inv.tax_reversal_journal_entry_id = rev_entry.id
+
                 inv.status = "VOID"
                 inv.void_reason = reason
                 inv.voided_at = ts

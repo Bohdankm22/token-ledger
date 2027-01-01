@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from token_ledger.admission_backend import HoldAdmissionBackend
@@ -30,6 +30,7 @@ from token_ledger.errors import EntityNotFoundError, InvalidRequestError, Webhoo
 from token_ledger.ledger_service import (
     SYS_CHARGEBACK_LOSS,
     SYS_REFUND_CONTRA_REVENUE,
+    SYS_TAX_PAYABLE,
     LedgerService,
     PostingLine,
     org_disputed_ar_account,
@@ -47,7 +48,12 @@ from token_ledger.models import (
     StripeEvent,
     UsageEvent,
 )
-from token_ledger.money import cents_to_nanos, nanos_to_usd_str
+from token_ledger.money import (
+    cents_to_nanos,
+    compute_proportional_tax_nanos,
+    compute_tax_from_gross_nanos,
+    nanos_to_usd_str,
+)
 from token_ledger.webhook_dispatcher import EVENT_ORG_FROZEN, WebhookDispatcher
 
 
@@ -171,6 +177,137 @@ class StripeService:
         )
         return max(0, recognized - already_refunded)
 
+    @staticmethod
+    def _extract_payment_tax_nanos(
+        data_obj: dict[str, object],
+        metadata: dict[str, object],
+        gross_nanos: int,
+    ) -> int:
+        raw_tax = data_obj.get("tax")
+        if raw_tax is not None and int(str(raw_tax)) > 0:
+            return cents_to_nanos(int(str(raw_tax)))
+
+        tax_amounts = data_obj.get("total_tax_amounts")
+        if isinstance(tax_amounts, list) and tax_amounts:
+            total_cents = sum(
+                int(str(item.get("amount", 0)))
+                for item in tax_amounts
+                if isinstance(item, dict) and item.get("amount") is not None
+            )
+            if total_cents > 0:
+                return cents_to_nanos(total_cents)
+
+        if metadata.get("tax_nanos") is not None:
+            val = int(str(metadata["tax_nanos"]))
+            if val < 0:
+                raise InvalidRequestError("metadata.tax_nanos cannot be negative")
+            return val
+        if metadata.get("tax_cents") is not None:
+            val = int(str(metadata["tax_cents"]))
+            if val < 0:
+                raise InvalidRequestError("metadata.tax_cents cannot be negative")
+            return cents_to_nanos(val)
+        if metadata.get("tax_rate_bps") is not None:
+            bps = int(str(metadata["tax_rate_bps"]))
+            if not (0 <= bps <= 10_000):
+                raise InvalidRequestError("metadata.tax_rate_bps must be between 0 and 10000")
+            return compute_tax_from_gross_nanos(gross_nanos, bps)
+        return 0
+
+    async def _resolve_refund_tax_nanos_in_tx(
+        self,
+        session: AsyncSession,
+        *,
+        org_id: str,
+        data_obj: dict[str, object],
+        metadata: dict[str, object],
+        stripe_object_id: str,
+        refund_gross_nanos: int,
+    ) -> tuple[int, str | None]:
+        """Compute proportional tax reversal for a full or partial Stripe refund."""
+        candidate_refs = [
+            str(ref)
+            for ref in (
+                metadata.get("original_payment_id"),
+                data_obj.get("charge"),
+                data_obj.get("payment_intent"),
+                data_obj.get("invoice"),
+                stripe_object_id,
+            )
+            if ref
+        ]
+        primary_ref = candidate_refs[0] if candidate_refs else stripe_object_id
+
+        # 1. Explicit tax reversal override from Stripe Tax / caller metadata
+        if metadata.get("tax_refund_nanos") is not None:
+            val = int(str(metadata["tax_refund_nanos"]))
+            if val < 0:
+                raise InvalidRequestError("metadata.tax_refund_nanos cannot be negative")
+            return val, primary_ref
+        if metadata.get("tax_refund_cents") is not None:
+            val = int(str(metadata["tax_refund_cents"]))
+            if val < 0:
+                raise InvalidRequestError("metadata.tax_refund_cents cannot be negative")
+            return cents_to_nanos(val), primary_ref
+
+        # 2. Match original taxed Stripe payment to reverse exact proportional tax
+        if candidate_refs:
+            orig = (
+                await session.execute(
+                    select(StripeEvent)
+                    .where(
+                        StripeEvent.org_id == org_id,
+                        StripeEvent.event_type.in_(("invoice.paid", "payment_intent.succeeded")),
+                        StripeEvent.tax_nanos > 0,
+                        or_(
+                            StripeEvent.stripe_object_id.in_(candidate_refs),
+                            StripeEvent.stripe_charge_id.in_(candidate_refs),
+                        ),
+                    )
+                    .order_by(StripeEvent.processed_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if orig is not None and orig.amount_nanos > 0:
+                orig_keys = [k for k in (orig.stripe_object_id, orig.stripe_charge_id) if k]
+                prior_stats = (
+                    await session.execute(
+                        select(
+                            func.coalesce(func.sum(StripeEvent.amount_nanos), 0),
+                            func.coalesce(func.sum(StripeEvent.tax_nanos), 0),
+                        ).where(
+                            StripeEvent.org_id == org_id,
+                            StripeEvent.event_type == "charge.refunded",
+                            or_(
+                                StripeEvent.stripe_object_id.in_(orig_keys),
+                                StripeEvent.stripe_charge_id.in_(orig_keys),
+                            ),
+                        )
+                    )
+                ).one()
+                prior_gross = int(prior_stats[0] or 0)
+                prior_tax = int(prior_stats[1] or 0)
+                remaining_tax = max(0, orig.tax_nanos - prior_tax)
+                if remaining_tax <= 0:
+                    return 0, orig.stripe_charge_id or orig.stripe_object_id
+                if prior_gross + refund_gross_nanos >= orig.amount_nanos:
+                    return min(remaining_tax, refund_gross_nanos), (
+                        orig.stripe_charge_id or orig.stripe_object_id
+                    )
+                prop = compute_proportional_tax_nanos(
+                    refund_gross_nanos, orig.tax_nanos, orig.amount_nanos
+                )
+                return min(prop, remaining_tax), orig.stripe_charge_id or orig.stripe_object_id
+
+        # 3. Fallback: explicit tax_rate_bps on refund metadata
+        if metadata.get("tax_rate_bps") is not None:
+            bps = int(str(metadata["tax_rate_bps"]))
+            if not (0 <= bps <= 10_000):
+                raise InvalidRequestError("metadata.tax_rate_bps must be between 0 and 10000")
+            return compute_tax_from_gross_nanos(refund_gross_nanos, bps), primary_ref
+
+        return 0, primary_ref
+
     async def process_webhook(
         self,
         *,
@@ -222,6 +359,7 @@ class StripeService:
             clearing_acc_id,
             SYS_REFUND_CONTRA_REVENUE,
             SYS_CHARGEBACK_LOSS,
+            SYS_TAX_PAYABLE,
             org_prepaid_account(org_id),
             org_postpaid_ar_account(org_id),
             org_disputed_ar_account(org_id),
@@ -252,6 +390,8 @@ class StripeService:
                 raise EntityNotFoundError(f"Organization not found for Stripe event: {org_id}")
 
             journal_id: str | None = None
+            recorded_tax_nanos = 0
+            recorded_charge_ref: str | None = None
 
             if event_type in ("invoice.paid", "payment_intent.succeeded"):
                 # Deduplicate if an auto-topup PaymentIntent already settled via sync or prior webhook
@@ -282,16 +422,46 @@ class StripeService:
                     if prior_ev is not None:
                         return StripeWebhookResult(event=prior_ev, idempotent_replay=True)
 
+                # Extract tax/VAT component if present; skip cash-basis tax booking when a linked
+                # postpaid BillingInvoice ALREADY accrued tax onto postpaid_ar + sys:tax_payable.
+                linked_inv: BillingInvoice | None = None
+                if linked_invoice_id:
+                    linked_inv = await session.get(BillingInvoice, str(linked_invoice_id))
+                invoice_already_accrued_tax = (
+                    linked_inv is not None
+                    and linked_inv.org_id == org_id
+                    and linked_inv.tax_journal_entry_id is not None
+                )
+                collected_tax_nanos = (
+                    0
+                    if invoice_already_accrued_tax
+                    else self._extract_payment_tax_nanos(data_obj, metadata, amount_nanos)
+                )
+                if collected_tax_nanos >= amount_nanos:
+                    raise InvalidRequestError(
+                        f"Stripe event {stripe_event_id} tax ({collected_tax_nanos}) must be "
+                        f"strictly less than gross payment ({amount_nanos})."
+                    )
+                recorded_tax_nanos = collected_tax_nanos
+                recorded_charge_ref = str(
+                    data_obj.get("charge") or data_obj.get("payment_intent") or stripe_object_id
+                )
+
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 prepaid_acc_id = org_prepaid_account(org_id)
-                accs = await self.ledger.lock_accounts(
-                    session, [ar_acc_id, prepaid_acc_id, clearing_acc_id]
-                )
+                acc_ids_to_lock = [ar_acc_id, prepaid_acc_id, clearing_acc_id]
+                if collected_tax_nanos > 0:
+                    acc_ids_to_lock.append(SYS_TAX_PAYABLE)
+                accs = await self.ledger.lock_accounts(session, acc_ids_to_lock)
+
+                net_payment_nanos = amount_nanos - collected_tax_nanos
                 ar_owed = max(0, accs[ar_acc_id].balance_nanos)
-                ar_payment = min(amount_nanos, ar_owed)
-                prepaid_topup = amount_nanos - ar_payment
+                ar_payment = min(net_payment_nanos, ar_owed)
+                prepaid_topup = net_payment_nanos - ar_payment
 
                 lines = [PostingLine(clearing_acc_id, "DEBIT", amount_nanos)]
+                if collected_tax_nanos > 0:
+                    lines.append(PostingLine(SYS_TAX_PAYABLE, "CREDIT", collected_tax_nanos))
                 if ar_payment > 0:
                     lines.append(PostingLine(ar_acc_id, "CREDIT", ar_payment))
                 if prepaid_topup > 0:
@@ -326,18 +496,16 @@ class StripeService:
                     )
 
                 # If Stripe payment covers a finalized BillingInvoice, atomically mark it PAID
-                if linked_invoice_id:
-                    linked_inv = await session.get(BillingInvoice, str(linked_invoice_id))
-                    if (
-                        linked_inv is not None
-                        and linked_inv.org_id == org_id
-                        and linked_inv.status == "FINALIZED"
-                        and amount_cents >= linked_inv.amount_due_cents
-                    ):
-                        linked_inv.status = "PAID"
-                        linked_inv.paid_at = now
-                        linked_inv.stripe_invoice_id = stripe_object_id
-                        linked_inv.payment_journal_entry_id = entry.id
+                if (
+                    linked_inv is not None
+                    and linked_inv.org_id == org_id
+                    and linked_inv.status == "FINALIZED"
+                    and amount_cents >= linked_inv.amount_due_cents
+                ):
+                    linked_inv.status = "PAID"
+                    linked_inv.paid_at = now
+                    linked_inv.stripe_invoice_id = stripe_object_id
+                    linked_inv.payment_journal_entry_id = entry.id
 
                 # If Stripe payment settles an in-flight AutoTopupAttempt, mark SUCCEEDED & release lock
                 if (
@@ -410,18 +578,39 @@ class StripeService:
                 ar_acc_id = org_postpaid_ar_account(org_id)
                 accs = await self.ledger.lock_accounts(
                     session,
-                    [ar_acc_id, prepaid_acc_id, SYS_REFUND_CONTRA_REVENUE, clearing_acc_id],
+                    [
+                        ar_acc_id,
+                        prepaid_acc_id,
+                        SYS_REFUND_CONTRA_REVENUE,
+                        SYS_TAX_PAYABLE,
+                        clearing_acc_id,
+                    ],
                 )
                 prepaid_grants = await self._lock_prepaid_grants(session, org_id)
                 prepaid_grants_sum = sum(g.remaining_nanos for g in prepaid_grants)
 
+                # Compute proportional tax reversal (explicit, linked-payment ratio, or tax_rate_bps)
+                tax_refund_nanos, matched_charge_ref = await self._resolve_refund_tax_nanos_in_tx(
+                    session,
+                    org_id=org_id,
+                    data_obj=data_obj,
+                    metadata=metadata,
+                    stripe_object_id=stripe_object_id,
+                    refund_gross_nanos=amount_nanos,
+                )
+                available_tax_liability = max(0, accs[SYS_TAX_PAYABLE].balance_nanos)
+                tax_refund_nanos = min(tax_refund_nanos, amount_nanos, available_tax_liability)
+                recorded_tax_nanos = tax_refund_nanos
+                recorded_charge_ref = matched_charge_ref
+                net_refund_nanos = amount_nanos - tax_refund_nanos
+
                 # Only reverse up to unheld PREPAID balance backed by actual PREPAID grants
                 refundable_from_prepaid = min(
-                    amount_nanos,
+                    net_refund_nanos,
                     max(0, accs[prepaid_acc_id].balance_nanos),
                     prepaid_grants_sum,
                 )
-                remainder = amount_nanos - refundable_from_prepaid
+                remainder = net_refund_nanos - refundable_from_prepaid
 
                 # Any remainder up to actual recognized org usage books to contra-revenue;
                 # anything still uncovered (e.g., locked in active holds) books to customer AR.
@@ -432,6 +621,8 @@ class StripeService:
                 to_customer_ar = remainder - from_contra_revenue
 
                 lines = [PostingLine(clearing_acc_id, "CREDIT", amount_nanos)]
+                if tax_refund_nanos > 0:
+                    lines.append(PostingLine(SYS_TAX_PAYABLE, "DEBIT", tax_refund_nanos))
                 if refundable_from_prepaid > 0:
                     lines.append(PostingLine(prepaid_acc_id, "DEBIT", refundable_from_prepaid))
                 if from_contra_revenue > 0:
@@ -560,7 +751,9 @@ class StripeService:
                 event_type=event_type,
                 org_id=org_id,
                 amount_nanos=amount_nanos,
+                tax_nanos=recorded_tax_nanos,
                 stripe_object_id=stripe_object_id,
+                stripe_charge_id=recorded_charge_ref,
                 status="PROCESSED",
                 journal_entry_id=journal_id,
                 raw_payload=raw_body.decode("utf-8"),

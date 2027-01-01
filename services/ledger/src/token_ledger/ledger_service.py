@@ -35,6 +35,9 @@ SYS_PROVIDER_PAYABLE = "sys:provider_payable"
 SYS_CHARGEBACK_LOSS = "sys:chargeback_loss"
 SYS_REFUND_CONTRA_REVENUE = "sys:refund_contra_revenue"
 SYS_EXPIRED_CREDIT_BREAKAGE = "sys:expired_credit_breakage"
+SYS_TAX_PAYABLE = "sys:tax_payable"
+SYS_CREDIT_MEMO_ALLOWANCE = "sys:credit_memo_allowance"
+SYS_BAD_DEBT_WRITEOFF = "sys:bad_debt_writeoff"
 
 DEFAULT_USAGE_REVENUE_SHARDS = 64
 DEFAULT_STRIPE_CLEARING_SHARDS = 16
@@ -48,6 +51,9 @@ SYSTEM_ACCOUNTS: list[tuple[str, str, str]] = [
     (SYS_CHARGEBACK_LOSS, "EXPENSE", "DEBIT"),
     (SYS_REFUND_CONTRA_REVENUE, "EXPENSE", "DEBIT"),
     (SYS_EXPIRED_CREDIT_BREAKAGE, "REVENUE", "CREDIT"),
+    (SYS_TAX_PAYABLE, "LIABILITY", "CREDIT"),
+    (SYS_CREDIT_MEMO_ALLOWANCE, "EXPENSE", "DEBIT"),
+    (SYS_BAD_DEBT_WRITEOFF, "EXPENSE", "DEBIT"),
 ]
 
 SYSTEM_ACCOUNT_META: dict[str, tuple[str, str]] = {

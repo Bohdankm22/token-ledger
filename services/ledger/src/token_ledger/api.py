@@ -40,7 +40,7 @@ from token_ledger.auto_topup_service import (
 )
 from token_ledger.budget_service import BudgetService
 from token_ledger.config import Settings, settings
-from token_ledger.credits_service import CreditsService
+from token_ledger.credits_service import CreditsService, serialize_credit_memo
 from token_ledger.db import Database
 from token_ledger.errors import (
     DemoDisabledError,
@@ -93,6 +93,7 @@ from token_ledger.schemas import (
     CreateApiKeyRequest,
     CreateBudgetPolicyRequest,
     CreateCheckpointsRequest,
+    CreateCreditMemoRequest,
     CreateOrgApiKeyRequest,
     CreateOrgRequest,
     CreateProjectRequest,
@@ -343,7 +344,7 @@ def build_container(cfg: Settings | None = None) -> LedgerContainer:
         sink=usage_sink,
         window_seconds=c.rollup_window_seconds,
     )
-    invoices = InvoiceService(db)
+    invoices = InvoiceService(db, ledger)
     return LedgerContainer(
         db=db,
         auth=auth,
@@ -705,6 +706,8 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             expires_at=body.expires_at,
             idempotency_key=body.idempotency_key,
             reference_id=body.reference_id,
+            tax_rate_bps=body.tax_rate_bps,
+            tax_nanos=_parse_usd_nanos(body.tax_usd, "tax_usd"),
         )
         return {
             "grant_id": grant.id,
@@ -2279,6 +2282,7 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             idempotency_key=body.idempotency_key,
             stripe_customer_id=body.stripe_customer_id,
             currency=body.currency,
+            tax_rate_bps=body.tax_rate_bps,
         )
         return serialize_invoice(
             rec.invoice,
@@ -2485,6 +2489,102 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
             "limit": limit,
             "offset": offset,
         }
+
+    # --- Auditable Credit Memos & AR Write-Offs ---
+    @app.post("/v1/orgs/{org_id}/credit-memos", status_code=201)
+    async def create_org_credit_memo(
+        org_id: str,
+        body: CreateCreditMemoRequest,
+        request: Request,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ADMIN)
+        res = await container.credits.issue_credit_memo(
+            org_id=org_id,
+            memo_type=body.memo_type,
+            amount_nanos=_parse_usd_nanos(body.amount_usd, "amount_usd"),
+            tax_adjustment_nanos=_parse_usd_nanos(body.tax_adjustment_usd, "tax_adjustment_usd"),
+            reason_code=body.reason_code,
+            reason_detail=body.reason_detail,
+            operator_id=p.key_id,
+            idempotency_key=body.idempotency_key,
+            invoice_id=body.invoice_id,
+            reference_id=body.reference_id,
+            expires_at=body.expires_at,
+            effective_at=body.effective_at,
+        )
+        return serialize_credit_memo(res.memo, idempotent_replay=res.idempotent_replay)
+
+    @app.get("/v1/orgs/{org_id}/credit-memos")
+    async def list_org_credit_memos(
+        org_id: str,
+        request: Request,
+        memo_type: str | None = Query(
+            default=None, pattern="^(PREPAID_CREDIT|AR_CREDIT_MEMO|AR_WRITEOFF)$"
+        ),
+        reason_code: str | None = Query(
+            default=None,
+            pattern="^(SLA_BREACH|BILLING_ERROR|SERVICE_OUTAGE|GOODWILL|BAD_DEBT_WRITEOFF|DUPLICATE_CHARGE|CONTRACT_ADJUSTMENT)$",
+        ),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        p.enforce_org(org_id)
+        rows = await container.credits.list_credit_memos(
+            org_id=org_id,
+            memo_type=memo_type,
+            reason_code=reason_code,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "org_id": org_id,
+            "credit_memos": [serialize_credit_memo(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/credit-memos")
+    async def list_credit_memos(
+        request: Request,
+        org_id: str | None = None,
+        memo_type: str | None = Query(
+            default=None, pattern="^(PREPAID_CREDIT|AR_CREDIT_MEMO|AR_WRITEOFF)$"
+        ),
+        reason_code: str | None = Query(
+            default=None,
+            pattern="^(SLA_BREACH|BILLING_ERROR|SERVICE_OUTAGE|GOODWILL|BAD_DEBT_WRITEOFF|DUPLICATE_CHARGE|CONTRACT_ADJUSTMENT)$",
+        ),
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        effective_org = p.effective_org_filter(org_id)
+        rows = await container.credits.list_credit_memos(
+            org_id=effective_org,
+            memo_type=memo_type,
+            reason_code=reason_code,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            "credit_memos": [serialize_credit_memo(r) for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/v1/credit-memos/{memo_id}")
+    async def get_credit_memo(
+        memo_id: str,
+        request: Request,
+    ) -> dict[str, object]:
+        p = _principal(request)
+        p.require_scope(SCOPE_ORG_READ)
+        memo = await container.credits.get_credit_memo(memo_id, expected_org_id=p.org_id)
+        return serialize_credit_memo(memo)
 
     # --- Interactive Demo / Chaos Endpoints (gated by enable_demo_endpoints) ---
     @app.post("/v1/demo/stripe-webhook")

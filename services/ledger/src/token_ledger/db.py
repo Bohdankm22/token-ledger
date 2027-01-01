@@ -105,11 +105,27 @@ _SQLITE_TRIGGERS = (
       OR OLD.period_start != NEW.period_start
       OR OLD.period_end != NEW.period_end
       OR OLD.total_usage_nanos != NEW.total_usage_nanos
+      OR OLD.tax_rate_bps != NEW.tax_rate_bps
+      OR OLD.tax_nanos != NEW.tax_nanos
       OR OLD.closing_ar_nanos != NEW.closing_ar_nanos
       OR OLD.amount_due_nanos != NEW.amount_due_nanos
       OR OLD.amount_due_cents != NEW.amount_due_cents
     BEGIN
         SELECT RAISE(ABORT, 'billing_invoices financial fields are immutable after finalization');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_credit_memos_no_update
+    BEFORE UPDATE ON credit_memos
+    BEGIN
+        SELECT RAISE(ABORT, 'credit_memos is append-only; UPDATE is prohibited');
+    END;
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_credit_memos_no_delete
+    BEFORE DELETE ON credit_memos
+    BEGIN
+        SELECT RAISE(ABORT, 'credit_memos is append-only; DELETE is prohibited');
     END;
     """,
 )
@@ -161,6 +177,8 @@ _POSTGRES_TRIGGER_STATEMENTS = (
             OR OLD.period_start IS DISTINCT FROM NEW.period_start
             OR OLD.period_end IS DISTINCT FROM NEW.period_end
             OR OLD.total_usage_nanos IS DISTINCT FROM NEW.total_usage_nanos
+            OR OLD.tax_rate_bps IS DISTINCT FROM NEW.tax_rate_bps
+            OR OLD.tax_nanos IS DISTINCT FROM NEW.tax_nanos
             OR OLD.closing_ar_nanos IS DISTINCT FROM NEW.closing_ar_nanos
             OR OLD.amount_due_nanos IS DISTINCT FROM NEW.amount_due_nanos
             OR OLD.amount_due_cents IS DISTINCT FROM NEW.amount_due_cents THEN
@@ -175,6 +193,12 @@ _POSTGRES_TRIGGER_STATEMENTS = (
     CREATE TRIGGER trg_billing_invoices_immutable_amounts
     BEFORE UPDATE ON billing_invoices
     FOR EACH ROW EXECUTE FUNCTION prevent_invoice_financial_mutation();
+    """,
+    "DROP TRIGGER IF EXISTS trg_credit_memos_append_only ON credit_memos;",
+    """
+    CREATE TRIGGER trg_credit_memos_append_only
+    BEFORE UPDATE OR DELETE ON credit_memos
+    FOR EACH ROW EXECUTE FUNCTION prevent_ledger_mutation();
     """,
     """
     CREATE OR REPLACE FUNCTION enforce_journal_entry_balanced()

@@ -16,16 +16,32 @@ from token_ledger.errors import (
     InvalidRequestError,
     OrganizationFrozenError,
     SpendCapExceededError,
+    TenantIsolationError,
 )
 from token_ledger.ledger_service import (
+    SYS_BAD_DEBT_WRITEOFF,
+    SYS_CREDIT_MEMO_ALLOWANCE,
     SYS_EXPIRED_CREDIT_BREAKAGE,
     SYS_PROMO_EXPENSE,
+    SYS_TAX_PAYABLE,
     LedgerService,
     PostingLine,
     org_postpaid_ar_account,
     org_prepaid_account,
 )
-from token_ledger.models import CreditGrant, CreditHold, Organization
+from token_ledger.models import BillingInvoice, CreditGrant, CreditHold, CreditMemo, Organization
+from token_ledger.money import compute_tax_nanos, nanos_to_usd_str
+
+VALID_CREDIT_MEMO_TYPES: tuple[str, ...] = ("PREPAID_CREDIT", "AR_CREDIT_MEMO", "AR_WRITEOFF")
+VALID_CREDIT_MEMO_REASON_CODES: tuple[str, ...] = (
+    "SLA_BREACH",
+    "BILLING_ERROR",
+    "SERVICE_OUTAGE",
+    "GOODWILL",
+    "BAD_DEBT_WRITEOFF",
+    "DUPLICATE_CHARGE",
+    "CONTRACT_ADJUSTMENT",
+)
 
 
 def _utcnow() -> datetime:
@@ -55,6 +71,50 @@ class GrantExpirationResult:
     journal_entry_id: str
 
 
+@dataclass(frozen=True)
+class CreditMemoResult:
+    memo: CreditMemo
+    grant: CreditGrant | None
+    idempotent_replay: bool = False
+
+
+def serialize_credit_memo(
+    memo: CreditMemo,
+    *,
+    idempotent_replay: bool | None = None,
+) -> dict[str, object]:
+    eff = _norm(memo.effective_at) or _utcnow()
+    created = _norm(memo.created_at) or _utcnow()
+    total_nanos = memo.amount_nanos + memo.tax_adjustment_nanos
+    out: dict[str, object] = {
+        "credit_memo_id": memo.id,
+        "idempotency_key": memo.idempotency_key,
+        "org_id": memo.org_id,
+        "memo_type": memo.memo_type,
+        "reason_code": memo.reason_code,
+        "reason_detail": memo.reason_detail,
+        "operator_id": memo.operator_id,
+        "invoice_id": memo.invoice_id,
+        "reference_id": memo.reference_id,
+        "amount_nanos": memo.amount_nanos,
+        "amount_nanos_str": str(memo.amount_nanos),
+        "amount_usd": nanos_to_usd_str(memo.amount_nanos),
+        "tax_adjustment_nanos": memo.tax_adjustment_nanos,
+        "tax_adjustment_nanos_str": str(memo.tax_adjustment_nanos),
+        "tax_adjustment_usd": nanos_to_usd_str(memo.tax_adjustment_nanos),
+        "total_adjustment_nanos": total_nanos,
+        "total_adjustment_nanos_str": str(total_nanos),
+        "total_adjustment_usd": nanos_to_usd_str(total_nanos),
+        "credit_grant_id": memo.credit_grant_id,
+        "journal_entry_id": memo.journal_entry_id,
+        "effective_at": eff.isoformat(),
+        "created_at": created.isoformat(),
+    }
+    if idempotent_replay is not None:
+        out["idempotent_replay"] = idempotent_replay
+    return out
+
+
 class CreditsService:
     def __init__(self, db: Database, ledger: LedgerService) -> None:
         self.db = db
@@ -70,11 +130,22 @@ class CreditsService:
         idempotency_key: str | None = None,
         reference_id: str | None = None,
         effective_at: datetime | None = None,
+        tax_rate_bps: int = 0,
+        tax_nanos: int = 0,
     ) -> CreditGrant:
         if amount_nanos <= 0:
             raise InvalidRequestError("Grant amount must be positive")
         if grant_type not in ("PREPAID", "PROMOTIONAL"):
             raise InvalidRequestError(f"Unsupported grant_type: {grant_type}")
+        if tax_rate_bps < 0 or tax_rate_bps > 10_000:
+            raise InvalidRequestError("tax_rate_bps must be between 0 and 10000")
+        if tax_nanos < 0:
+            raise InvalidRequestError("tax_nanos cannot be negative")
+        if tax_rate_bps > 0 and tax_nanos > 0:
+            raise InvalidRequestError("Specify either tax_rate_bps or tax_nanos, not both.")
+        computed_tax = tax_nanos if tax_nanos > 0 else compute_tax_nanos(amount_nanos, tax_rate_bps)
+        if computed_tax > 0 and grant_type != "PREPAID":
+            raise InvalidRequestError("Tax/VAT liability can only be collected on PREPAID top-ups.")
 
         routing_key = idempotency_key or reference_id or f"grant:{org_id}:{uuid.uuid4().hex}"
         debit_account = (
@@ -86,25 +157,34 @@ class CreditsService:
         priority = 1 if grant_type == "PROMOTIONAL" else 10
         eff = _norm(effective_at) or _utcnow()
 
-        async with self.db.transaction(
-            lock_keys=[org_id, debit_account, credit_account]
-        ) as session:
+        lock_keys = [org_id, debit_account, credit_account]
+        if computed_tax > 0:
+            lock_keys.append(SYS_TAX_PAYABLE)
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
             org = await session.get(Organization, org_id)
             if org is None:
                 raise EntityNotFoundError(f"Organization not found: {org_id}")
 
+            lines = [
+                PostingLine(debit_account, "DEBIT", amount_nanos + computed_tax),
+                PostingLine(credit_account, "CREDIT", amount_nanos),
+            ]
+            if computed_tax > 0:
+                lines.append(PostingLine(SYS_TAX_PAYABLE, "CREDIT", computed_tax))
+
             entry = await self.ledger.post_entry_in_tx(
                 session,
                 entry_type=f"CREDIT_GRANT_{grant_type}",
-                description=f"{grant_type.title()} credit grant for {org_id}",
+                description=(
+                    f"{grant_type.title()} credit grant for {org_id}"
+                    + (f" (+${nanos_to_usd_str(computed_tax)} tax)" if computed_tax > 0 else "")
+                ),
                 org_id=org_id,
                 reference_id=reference_id,
                 idempotency_key=idempotency_key,
                 effective_at=eff,
-                lines=[
-                    PostingLine(debit_account, "DEBIT", amount_nanos),
-                    PostingLine(credit_account, "CREDIT", amount_nanos),
-                ],
+                lines=lines,
             )
             existing_grant = (
                 await session.execute(
@@ -172,9 +252,12 @@ class CreditsService:
             expire_amt = min(g.remaining_nanos, unheld_prepaid)
             if expire_amt <= 0:
                 continue
-            contra_account = (
-                SYS_PROMO_EXPENSE if g.grant_type == "PROMOTIONAL" else SYS_EXPIRED_CREDIT_BREAKAGE
-            )
+            if g.grant_type == "PROMOTIONAL":
+                contra_account = SYS_PROMO_EXPENSE
+            elif g.grant_type == "CREDIT_MEMO":
+                contra_account = SYS_CREDIT_MEMO_ALLOWANCE
+            else:
+                contra_account = SYS_EXPIRED_CREDIT_BREAKAGE
             g.remaining_nanos -= expire_amt
             unheld_prepaid -= expire_amt
             entry = await self.ledger.post_entry_in_tx(
@@ -229,6 +312,7 @@ class CreditsService:
                 org_id,
                 org_prepaid_account(org_id),
                 SYS_PROMO_EXPENSE,
+                SYS_CREDIT_MEMO_ALLOWANCE,
                 SYS_EXPIRED_CREDIT_BREAKAGE,
             ]
             async with self.db.transaction(lock_keys=lock_keys) as session:
@@ -448,3 +532,246 @@ class CreditsService:
                 .all()
             )
             return list(rows)
+
+    async def issue_credit_memo(
+        self,
+        *,
+        org_id: str,
+        memo_type: str,
+        amount_nanos: int,
+        reason_code: str,
+        reason_detail: str,
+        operator_id: str,
+        idempotency_key: str,
+        tax_adjustment_nanos: int = 0,
+        invoice_id: str | None = None,
+        reference_id: str | None = None,
+        expires_at: datetime | None = None,
+        effective_at: datetime | None = None,
+    ) -> CreditMemoResult:
+        """Post an operator-authenticated, append-only credit memo or bad-debt AR write-off."""
+        if memo_type not in VALID_CREDIT_MEMO_TYPES:
+            raise InvalidRequestError(
+                f"Invalid memo_type '{memo_type}'; expected one of {VALID_CREDIT_MEMO_TYPES}."
+            )
+        if reason_code not in VALID_CREDIT_MEMO_REASON_CODES:
+            raise InvalidRequestError(
+                f"Invalid reason_code '{reason_code}'; expected one of "
+                f"{VALID_CREDIT_MEMO_REASON_CODES}."
+            )
+        clean_detail = reason_detail.strip()
+        if len(clean_detail) < 3:
+            raise InvalidRequestError("reason_detail must be at least 3 characters.")
+        clean_operator = operator_id.strip()
+        if not clean_operator:
+            raise InvalidRequestError("operator_id is required for auditable credit memos.")
+        clean_idem = idempotency_key.strip()
+        if not clean_idem:
+            raise InvalidRequestError("idempotency_key is required for credit memos.")
+        if amount_nanos <= 0:
+            raise InvalidRequestError("Credit memo amount_nanos must be positive.")
+        if tax_adjustment_nanos < 0:
+            raise InvalidRequestError("tax_adjustment_nanos cannot be negative.")
+        if memo_type == "PREPAID_CREDIT" and tax_adjustment_nanos > 0:
+            raise InvalidRequestError(
+                "PREPAID_CREDIT memos cannot include tax_adjustment_nanos; use AR_CREDIT_MEMO "
+                "or AR_WRITEOFF to reverse uncollected tax on AR."
+            )
+
+        eff = _norm(effective_at) or _utcnow()
+        prepaid_acc_id = org_prepaid_account(org_id)
+        ar_acc_id = org_postpaid_ar_account(org_id)
+        expense_acc_id = (
+            SYS_BAD_DEBT_WRITEOFF if memo_type == "AR_WRITEOFF" else SYS_CREDIT_MEMO_ALLOWANCE
+        )
+
+        lock_keys = [
+            f"credit_memo:{clean_idem}",
+            org_id,
+            prepaid_acc_id,
+            ar_acc_id,
+            expense_acc_id,
+        ]
+        if tax_adjustment_nanos > 0:
+            lock_keys.append(SYS_TAX_PAYABLE)
+
+        async with self.db.transaction(lock_keys=lock_keys) as session:
+            existing = (
+                await session.execute(
+                    select(CreditMemo).where(CreditMemo.idempotency_key == clean_idem)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                if (
+                    existing.org_id != org_id
+                    or existing.memo_type != memo_type
+                    or existing.amount_nanos != amount_nanos
+                    or existing.tax_adjustment_nanos != tax_adjustment_nanos
+                ):
+                    raise InvalidRequestError(
+                        f"Idempotency key '{clean_idem}' already used for a different credit memo."
+                    )
+                existing_grant = (
+                    await session.get(CreditGrant, existing.credit_grant_id)
+                    if existing.credit_grant_id
+                    else None
+                )
+                return CreditMemoResult(
+                    memo=existing,
+                    grant=existing_grant,
+                    idempotent_replay=True,
+                )
+
+            org = await session.get(Organization, org_id)
+            if org is None:
+                raise EntityNotFoundError(f"Organization not found: {org_id}")
+
+            if invoice_id is not None:
+                inv = await session.get(BillingInvoice, invoice_id)
+                if inv is None:
+                    raise EntityNotFoundError(f"Invoice not found: {invoice_id}")
+                if inv.org_id != org_id:
+                    raise TenantIsolationError(
+                        f"Invoice '{invoice_id}' belongs to org '{inv.org_id}', not '{org_id}'."
+                    )
+
+            grant: CreditGrant | None = None
+            if memo_type == "PREPAID_CREDIT":
+                accs = await self.ledger.lock_accounts(session, [expense_acc_id, prepaid_acc_id])
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type="CREDIT_MEMO_GRANT",
+                    description=(
+                        f"Credit memo ({reason_code}) by {clean_operator} for {org_id}: "
+                        f"{clean_detail}"
+                    ),
+                    org_id=org_id,
+                    reference_id=reference_id or invoice_id,
+                    idempotency_key=f"cm:{clean_idem}",
+                    effective_at=eff,
+                    lines=[
+                        PostingLine(expense_acc_id, "DEBIT", amount_nanos),
+                        PostingLine(prepaid_acc_id, "CREDIT", amount_nanos),
+                    ],
+                    locked_accounts=accs,
+                )
+                grant = CreditGrant(
+                    id=f"cg_{uuid.uuid4().hex[:16]}",
+                    org_id=org_id,
+                    grant_type="CREDIT_MEMO",
+                    priority=5,
+                    initial_nanos=amount_nanos,
+                    remaining_nanos=amount_nanos,
+                    effective_at=eff,
+                    expires_at=_norm(expires_at),
+                    journal_entry_id=entry.id,
+                )
+                session.add(grant)
+                await session.flush()
+            else:
+                acc_ids = [expense_acc_id, ar_acc_id]
+                if tax_adjustment_nanos > 0:
+                    acc_ids.append(SYS_TAX_PAYABLE)
+                accs = await self.ledger.lock_accounts(session, acc_ids)
+
+                total_ar_reduction = amount_nanos + tax_adjustment_nanos
+                current_ar = max(0, accs[ar_acc_id].balance_nanos)
+                if total_ar_reduction > current_ar:
+                    raise InvalidRequestError(
+                        f"Total AR adjustment ({total_ar_reduction} nanos) exceeds org '{org_id}' "
+                        f"current postpaid_ar balance ({current_ar} nanos)."
+                    )
+                if tax_adjustment_nanos > 0:
+                    current_tax = max(0, accs[SYS_TAX_PAYABLE].balance_nanos)
+                    if tax_adjustment_nanos > current_tax:
+                        raise InvalidRequestError(
+                            f"tax_adjustment_nanos ({tax_adjustment_nanos}) exceeds current "
+                            f"sys:tax_payable balance ({current_tax})."
+                        )
+
+                lines = [
+                    PostingLine(expense_acc_id, "DEBIT", amount_nanos),
+                    PostingLine(ar_acc_id, "CREDIT", total_ar_reduction),
+                ]
+                if tax_adjustment_nanos > 0:
+                    lines.append(PostingLine(SYS_TAX_PAYABLE, "DEBIT", tax_adjustment_nanos))
+
+                entry_type = (
+                    "AR_BAD_DEBT_WRITEOFF" if memo_type == "AR_WRITEOFF" else "AR_CREDIT_MEMO"
+                )
+                entry = await self.ledger.post_entry_in_tx(
+                    session,
+                    entry_type=entry_type,
+                    description=(
+                        f"{memo_type} ({reason_code}) by {clean_operator} for {org_id}: "
+                        f"{clean_detail}"
+                    ),
+                    org_id=org_id,
+                    reference_id=reference_id or invoice_id,
+                    idempotency_key=f"cm:{clean_idem}",
+                    effective_at=eff,
+                    lines=lines,
+                    locked_accounts=accs,
+                )
+
+            memo = CreditMemo(
+                id=f"cm_{uuid.uuid4().hex[:16]}",
+                idempotency_key=clean_idem,
+                org_id=org_id,
+                memo_type=memo_type,
+                reason_code=reason_code,
+                reason_detail=clean_detail,
+                operator_id=clean_operator,
+                invoice_id=invoice_id,
+                reference_id=reference_id,
+                amount_nanos=amount_nanos,
+                tax_adjustment_nanos=tax_adjustment_nanos,
+                credit_grant_id=grant.id if grant is not None else None,
+                journal_entry_id=entry.id,
+                effective_at=eff,
+                created_at=_utcnow(),
+            )
+            session.add(memo)
+            await session.flush()
+            return CreditMemoResult(memo=memo, grant=grant, idempotent_replay=False)
+
+    async def get_credit_memo(
+        self,
+        memo_id: str,
+        *,
+        expected_org_id: str | None = None,
+    ) -> CreditMemo:
+        async with self.db.session_factory() as session:
+            memo = await session.get(CreditMemo, memo_id)
+            if memo is None:
+                raise EntityNotFoundError(f"Credit memo not found: {memo_id}")
+            if expected_org_id is not None and memo.org_id != expected_org_id:
+                raise TenantIsolationError(
+                    f"Credit memo '{memo_id}' belongs to org '{memo.org_id}', "
+                    f"not '{expected_org_id}'."
+                )
+            return memo
+
+    async def list_credit_memos(
+        self,
+        *,
+        org_id: str | None = None,
+        memo_type: str | None = None,
+        reason_code: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[CreditMemo]:
+        async with self.db.session_factory() as session:
+            stmt = (
+                select(CreditMemo)
+                .order_by(CreditMemo.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            if org_id is not None:
+                stmt = stmt.where(CreditMemo.org_id == org_id)
+            if memo_type is not None:
+                stmt = stmt.where(CreditMemo.memo_type == memo_type)
+            if reason_code is not None:
+                stmt = stmt.where(CreditMemo.reason_code == reason_code)
+            return list((await session.execute(stmt)).scalars().all())
