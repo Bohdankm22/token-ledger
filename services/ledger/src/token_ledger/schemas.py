@@ -21,6 +21,8 @@ class GrantCreditsRequest(BaseModel):
     expires_at: datetime | None = None
     idempotency_key: str | None = None
     reference_id: str | None = None
+    tax_rate_bps: int = Field(default=0, ge=0, le=10000)
+    tax_usd: str = "0"
 
 
 class PlaceHoldRequest(BaseModel):
@@ -314,6 +316,7 @@ class CloseBillingPeriodRequest(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=240)
     stripe_customer_id: str | None = Field(default=None, min_length=1, max_length=240)
     currency: str = Field(default="usd", pattern="^[a-zA-Z]{3}$")
+    tax_rate_bps: int = Field(default=0, ge=0, le=10000)
 
 
 class VoidInvoiceRequest(BaseModel):
@@ -344,3 +347,19 @@ class TriggerAutoTopupRequest(BaseModel):
 
 class ReleaseAutoTopupLockRequest(BaseModel):
     reason: str = Field(default="admin_released", min_length=1, max_length=240)
+
+
+class CreateCreditMemoRequest(BaseModel):
+    memo_type: str = Field(..., pattern="^(PREPAID_CREDIT|AR_CREDIT_MEMO|AR_WRITEOFF)$")
+    amount_usd: str
+    tax_adjustment_usd: str = "0"
+    reason_code: str = Field(
+        ...,
+        pattern="^(SLA_BREACH|BILLING_ERROR|SERVICE_OUTAGE|GOODWILL|BAD_DEBT_WRITEOFF|DUPLICATE_CHARGE|CONTRACT_ADJUSTMENT)$",
+    )
+    reason_detail: str = Field(..., min_length=3, max_length=1000)
+    idempotency_key: str = Field(..., min_length=1, max_length=240)
+    invoice_id: str | None = Field(default=None, min_length=1, max_length=120)
+    reference_id: str | None = Field(default=None, min_length=1, max_length=240)
+    expires_at: datetime | None = None
+    effective_at: datetime | None = None

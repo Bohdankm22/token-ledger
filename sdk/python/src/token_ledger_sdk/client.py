@@ -160,6 +160,38 @@ class TokenLedgerClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def grant_credits(
+        self,
+        *,
+        org_id: str,
+        amount_usd: str,
+        grant_type: str = "PREPAID",
+        expires_at: str | None = None,
+        idempotency_key: str | None = None,
+        reference_id: str | None = None,
+        tax_rate_bps: int = 0,
+        tax_usd: str = "0",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "amount_usd": amount_usd,
+            "grant_type": grant_type,
+            "tax_rate_bps": tax_rate_bps,
+            "tax_usd": tax_usd,
+        }
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+        if reference_id is not None:
+            body["reference_id"] = reference_id
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/credits",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
     async def place_hold(
         self,
         *,
@@ -456,12 +488,14 @@ class TokenLedgerClient:
         idempotency_key: str | None = None,
         stripe_customer_id: str | None = None,
         currency: str = "usd",
+        tax_rate_bps: int = 0,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "period_start": period_start,
             "period_end": period_end,
             "due_days": due_days,
             "currency": currency,
+            "tax_rate_bps": tax_rate_bps,
         }
         if idempotency_key is not None:
             body["idempotency_key"] = idempotency_key
@@ -623,6 +657,72 @@ class TokenLedgerClient:
         resp = await self._client.post(
             f"/v1/orgs/{org_id}/auto-topup/release-lock",
             json={"reason": reason},
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def create_credit_memo(
+        self,
+        *,
+        org_id: str,
+        memo_type: str,
+        amount_usd: str,
+        reason_code: str,
+        reason_detail: str,
+        idempotency_key: str,
+        tax_adjustment_usd: str = "0",
+        invoice_id: str | None = None,
+        reference_id: str | None = None,
+        expires_at: str | None = None,
+        effective_at: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "memo_type": memo_type,
+            "amount_usd": amount_usd,
+            "tax_adjustment_usd": tax_adjustment_usd,
+            "reason_code": reason_code,
+            "reason_detail": reason_detail,
+            "idempotency_key": idempotency_key,
+        }
+        if invoice_id is not None:
+            body["invoice_id"] = invoice_id
+        if reference_id is not None:
+            body["reference_id"] = reference_id
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        if effective_at is not None:
+            body["effective_at"] = effective_at
+        resp = await self._client.post(
+            f"/v1/orgs/{org_id}/credit-memos",
+            json=body,
+            headers=self._req_headers(),
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def list_credit_memos(
+        self,
+        *,
+        org_id: str | None = None,
+        memo_type: str | None = None,
+        reason_code: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit, "offset": offset}
+        if memo_type is not None:
+            params["memo_type"] = memo_type
+        if reason_code is not None:
+            params["reason_code"] = reason_code
+        path = f"/v1/orgs/{org_id}/credit-memos" if org_id is not None else "/v1/credit-memos"
+        resp = await self._client.get(path, params=params, headers=self._req_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_credit_memo(self, memo_id: str) -> dict[str, Any]:
+        resp = await self._client.get(
+            f"/v1/credit-memos/{memo_id}",
             headers=self._req_headers(),
         )
         resp.raise_for_status()

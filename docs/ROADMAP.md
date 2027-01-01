@@ -117,7 +117,7 @@ flowchart LR
   - **Scope:** `models.py`, `auto_topup_service.py`, `holds_service.py`, `metering_service.py`, `stripe_service.py`.
   - **Deliverables:** Configurable per-org `auto_topup_threshold_nanos`, `auto_topup_amount_nanos`, and `monthly_topup_cap_nanos` with idempotent in-flight cooldown locks and pluggable Stripe PaymentIntent charging / webhook settlement.
 
-- [ ] **Day 18 — Tax / VAT Liability Accounting & Auditable Credit-Memo Adjustments**
+- [x] **Day 18 — Tax / VAT Liability Accounting & Auditable Credit-Memo Adjustments** ([#63](https://github.com/Bohdankm22/token-ledger/issues/63))
   - **Scope:** `ledger_service.py`, `credits_service.py`, `invoice_service.py`, `stripe_service.py`, `api.py`.
   - **Deliverables:** Add `sys:tax_payable` liability accounting for taxed top-ups/invoices, proportional tax reversal on refunds, and operator-authenticated credit-memo / write-off journal entries requiring structured reason codes.
 

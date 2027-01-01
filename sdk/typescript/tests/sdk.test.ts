@@ -711,6 +711,107 @@ function createMockLedgerFetch() {
       );
     }
 
+    if (method === "POST" && url.pathname === "/v1/orgs/org_ent_ts/credit-memos") {
+      return new Response(
+        JSON.stringify({
+          credit_memo_id: "cm_ts_mock_1",
+          idempotency_key: body?.["idempotency_key"],
+          org_id: "org_ent_ts",
+          memo_type: body?.["memo_type"] ?? "AR_CREDIT_MEMO",
+          reason_code: body?.["reason_code"] ?? "SLA_BREACH",
+          reason_detail: body?.["reason_detail"] ?? "SLA adjustment",
+          operator_id: "ak_finance_ops",
+          invoice_id: body?.["invoice_id"] ?? null,
+          reference_id: body?.["reference_id"] ?? null,
+          amount_nanos: 12000000000000000,
+          amount_nanos_str: "12000000000000001",
+          amount_usd: "12000000.000000",
+          tax_adjustment_nanos: 1000000000000000,
+          tax_adjustment_nanos_str: "1000000000000000",
+          tax_adjustment_usd: "1000000.000000",
+          total_adjustment_nanos: 13000000000000000,
+          total_adjustment_nanos_str: "13000000000000001",
+          total_adjustment_usd: "13000000.000000",
+          credit_grant_id: null,
+          journal_entry_id: "je_cm_ts_1",
+          effective_at: "2026-06-15T00:00:00+00:00",
+          created_at: "2026-06-15T00:00:00+00:00",
+          idempotent_replay: false,
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (
+      method === "GET" &&
+      (url.pathname === "/v1/orgs/org_ent_ts/credit-memos" || url.pathname === "/v1/credit-memos")
+    ) {
+      return new Response(
+        JSON.stringify({
+          org_id: "org_ent_ts",
+          credit_memos: [
+            {
+              credit_memo_id: "cm_ts_mock_1",
+              idempotency_key: "cm_ts_idem_1",
+              org_id: "org_ent_ts",
+              memo_type: "AR_CREDIT_MEMO",
+              reason_code: "SLA_BREACH",
+              reason_detail: "SLA adjustment",
+              operator_id: "ak_finance_ops",
+              invoice_id: null,
+              reference_id: "INC-100",
+              amount_nanos: 12000000000000000,
+              amount_nanos_str: "12000000000000001",
+              amount_usd: "12000000.000000",
+              tax_adjustment_nanos: 1000000000000000,
+              tax_adjustment_nanos_str: "1000000000000000",
+              tax_adjustment_usd: "1000000.000000",
+              total_adjustment_nanos: 13000000000000000,
+              total_adjustment_nanos_str: "13000000000000001",
+              total_adjustment_usd: "13000000.000000",
+              credit_grant_id: null,
+              journal_entry_id: "je_cm_ts_1",
+              effective_at: "2026-06-15T00:00:00+00:00",
+              created_at: "2026-06-15T00:00:00+00:00",
+            },
+          ],
+          limit: 50,
+          offset: 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
+    if (method === "GET" && url.pathname === "/v1/credit-memos/cm_ts_mock_1") {
+      return new Response(
+        JSON.stringify({
+          credit_memo_id: "cm_ts_mock_1",
+          idempotency_key: "cm_ts_idem_1",
+          org_id: "org_ent_ts",
+          memo_type: "AR_CREDIT_MEMO",
+          reason_code: "SLA_BREACH",
+          reason_detail: "SLA adjustment",
+          operator_id: "ak_finance_ops",
+          invoice_id: null,
+          reference_id: "INC-100",
+          amount_nanos: 12000000000000000,
+          amount_nanos_str: "12000000000000001",
+          amount_usd: "12000000.000000",
+          tax_adjustment_nanos: 1000000000000000,
+          tax_adjustment_nanos_str: "1000000000000000",
+          tax_adjustment_usd: "1000000.000000",
+          total_adjustment_nanos: 13000000000000000,
+          total_adjustment_nanos_str: "13000000000000001",
+          total_adjustment_usd: "13000000.000000",
+          credit_grant_id: null,
+          journal_entry_id: "je_cm_ts_1",
+          effective_at: "2026-06-15T00:00:00+00:00",
+          created_at: "2026-06-15T00:00:00+00:00",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     return new Response(JSON.stringify({ error: "not_found", detail: url.pathname }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -1319,6 +1420,33 @@ describe("TokenLedgerClient, Vercel AI SDK Middleware & Streaming Provider Wrapp
 
     const released = await ledger.releaseAutoTopupLock("org_ent_ts", { reason: "ops_clear" });
     expect(released.is_in_flight).toBe(false);
+  });
+
+  it("issues auditable credit memos with BigInt adjustment precision and queries credit memo history", async () => {
+    const mock = createMockLedgerFetch();
+    const ledger = new TokenLedgerClient({ fetchImpl: mock.fetchImpl });
+
+    const created = await ledger.createCreditMemo({
+      orgId: "org_ent_ts",
+      memoType: "AR_CREDIT_MEMO",
+      amountUsd: "12000000.00",
+      taxAdjustmentUsd: "1000000.00",
+      reasonCode: "SLA_BREACH",
+      reasonDetail: "Regional outage SLA credit",
+      idempotencyKey: "cm_ts_idem_1",
+      referenceId: "INC-100",
+    });
+    expect(created.credit_memo_id).toBe("cm_ts_mock_1");
+    expect(created.operator_id).toBe("ak_finance_ops");
+    expect(created.amount_nanos_bigint).toBe(12_000_000_000_000_001n);
+    expect(created.total_adjustment_nanos_bigint).toBe(13_000_000_000_000_001n);
+
+    const listed = await ledger.listCreditMemos({ orgId: "org_ent_ts", reasonCode: "SLA_BREACH" });
+    expect(listed.credit_memos).toHaveLength(1);
+    expect(listed.credit_memos[0]?.total_adjustment_nanos_bigint).toBe(13_000_000_000_000_001n);
+
+    const fetched = await ledger.getCreditMemo("cm_ts_mock_1");
+    expect(fetched.amount_nanos_bigint).toBe(12_000_000_000_000_001n);
   });
 });
 

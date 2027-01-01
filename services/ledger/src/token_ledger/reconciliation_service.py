@@ -26,6 +26,7 @@ from token_ledger.ledger_service import (
     SYS_INFERENCE_COGS,
     SYS_PROVIDER_PAYABLE,
     SYS_STRIPE_CLEARING,
+    SYS_TAX_PAYABLE,
     SYS_USAGE_REVENUE,
     LedgerService,
     system_account_filter,
@@ -228,7 +229,31 @@ class ReconciliationService:
                 ).scalar_one()
                 or 0
             )
-            expected_clearing = stripe_webhook_net + direct_prepaid_grants
+            direct_grant_tax_nanos = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(func.sum(LedgerLine.amount_nanos), 0))
+                        .join(JournalEntry, LedgerLine.journal_entry_id == JournalEntry.id)
+                        .where(
+                            LedgerLine.account_id == SYS_TAX_PAYABLE,
+                            LedgerLine.side == "CREDIT",
+                            JournalEntry.entry_type == "CREDIT_GRANT_PREPAID",
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            actual_tax_payable_nanos = int(
+                (
+                    await session.execute(
+                        select(func.coalesce(LedgerAccount.balance_nanos, 0)).where(
+                            LedgerAccount.id == SYS_TAX_PAYABLE
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            expected_clearing = stripe_webhook_net + direct_prepaid_grants + direct_grant_tax_nanos
             actual_clearing = int(
                 (
                     await session.execute(
@@ -242,7 +267,9 @@ class ReconciliationService:
 
             if external_stripe_net_settled_nanos is not None:
                 stripe_diff = (
-                    external_stripe_net_settled_nanos + direct_prepaid_grants
+                    external_stripe_net_settled_nanos
+                    + direct_prepaid_grants
+                    + direct_grant_tax_nanos
                 ) - actual_clearing
             else:
                 stripe_diff = expected_clearing - actual_clearing
@@ -323,6 +350,8 @@ class ReconciliationService:
             "stripe_events_count": stripe_events_count,
             "stripe_webhook_net_nanos": stripe_webhook_net,
             "direct_prepaid_grants_nanos": direct_prepaid_grants,
+            "direct_grant_tax_nanos": direct_grant_tax_nanos,
+            "actual_tax_payable_nanos": actual_tax_payable_nanos,
             "actual_stripe_clearing_nanos": actual_clearing,
             "external_stripe_net_settled_nanos": external_stripe_net_settled_nanos,
             "stripe_vs_ledger_diff_nanos": stripe_diff,

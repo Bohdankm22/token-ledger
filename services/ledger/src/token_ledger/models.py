@@ -160,7 +160,9 @@ class CreditGrant(Base):
 
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
-    grant_type: Mapped[str] = mapped_column(String(32), nullable=False)  # PROMOTIONAL | PREPAID
+    grant_type: Mapped[str] = mapped_column(
+        String(32), nullable=False
+    )  # PROMOTIONAL | CREDIT_MEMO | PREPAID
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     initial_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
     remaining_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -174,7 +176,9 @@ class CreditGrant(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("grant_type IN ('PROMOTIONAL', 'PREPAID')", name="ck_grant_type"),
+        CheckConstraint(
+            "grant_type IN ('PROMOTIONAL', 'PREPAID', 'CREDIT_MEMO')", name="ck_grant_type"
+        ),
         CheckConstraint("initial_nanos > 0", name="ck_grant_initial_pos"),
         CheckConstraint(
             "remaining_nanos >= 0 AND remaining_nanos <= initial_nanos", name="ck_grant_rem_bounds"
@@ -393,7 +397,9 @@ class StripeEvent(Base):
     event_type: Mapped[str] = mapped_column(String(128), nullable=False)
     org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
     amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tax_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     stripe_object_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    stripe_charge_id: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(64), nullable=False)
     journal_entry_id: Mapped[str | None] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=True
@@ -403,7 +409,10 @@ class StripeEvent(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
-    __table_args__ = (CheckConstraint("amount_nanos >= 0", name="ck_stripe_amount_nonneg"),)
+    __table_args__ = (
+        CheckConstraint("amount_nanos >= 0", name="ck_stripe_amount_nonneg"),
+        CheckConstraint("tax_nanos >= 0", name="ck_stripe_tax_nonneg"),
+    )
 
 
 class ReconciliationRun(Base):
@@ -743,6 +752,8 @@ class BillingInvoice(Base):
     postpaid_ar_accrued_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     other_ar_adjustments_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     period_ar_payments_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    tax_rate_bps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tax_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     closing_ar_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     amount_due_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     amount_due_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -754,6 +765,12 @@ class BillingInvoice(Base):
     stripe_payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     stripe_invoice_id: Mapped[str | None] = mapped_column(String(256), nullable=True, index=True)
     payment_journal_entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
+    tax_journal_entry_id: Mapped[str | None] = mapped_column(
+        ForeignKey("journal_entries.id"), nullable=True
+    )
+    tax_reversal_journal_entry_id: Mapped[str | None] = mapped_column(
         ForeignKey("journal_entries.id"), nullable=True
     )
     void_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -776,6 +793,8 @@ class BillingInvoice(Base):
         CheckConstraint("postpaid_ar_accrued_nanos >= 0", name="ck_inv_ar_accrued_nonneg"),
         CheckConstraint("other_ar_adjustments_nanos >= 0", name="ck_inv_other_ar_nonneg"),
         CheckConstraint("period_ar_payments_nanos >= 0", name="ck_inv_payments_nonneg"),
+        CheckConstraint("tax_rate_bps BETWEEN 0 AND 10000", name="ck_inv_tax_bps_bounds"),
+        CheckConstraint("tax_nanos >= 0", name="ck_inv_tax_nonneg"),
         CheckConstraint("amount_due_nanos >= 0", name="ck_inv_due_nanos_nonneg"),
         CheckConstraint("amount_due_cents >= 0", name="ck_inv_due_cents_nonneg"),
         CheckConstraint("line_item_count >= 0", name="ck_inv_line_cnt_nonneg"),
@@ -924,4 +943,49 @@ class AutoTopupAttempt(Base):
         CheckConstraint("requested_amount_cents > 0", name="ck_atu_att_amount_cents_pos"),
         Index("idx_atu_attempts_org_created", "org_id", "created_at"),
         Index("idx_atu_attempts_org_status", "org_id", "status"),
+    )
+
+
+class CreditMemo(Base):
+    """Append-only, operator-authenticated credit-memo & AR write-off audit record."""
+
+    __tablename__ = "credit_memos"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256), unique=True, nullable=False)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), nullable=False, index=True)
+    memo_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason_detail: Mapped[str] = mapped_column(Text, nullable=False)
+    operator_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    invoice_id: Mapped[str | None] = mapped_column(
+        ForeignKey("billing_invoices.id"), nullable=True, index=True
+    )
+    reference_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    amount_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    tax_adjustment_nanos: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    credit_grant_id: Mapped[str | None] = mapped_column(
+        ForeignKey("credit_grants.id"), nullable=True
+    )
+    journal_entry_id: Mapped[str] = mapped_column(ForeignKey("journal_entries.id"), nullable=False)
+    effective_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "memo_type IN ('PREPAID_CREDIT', 'AR_CREDIT_MEMO', 'AR_WRITEOFF')",
+            name="ck_cm_memo_type",
+        ),
+        CheckConstraint(
+            "reason_code IN ('SLA_BREACH', 'BILLING_ERROR', 'SERVICE_OUTAGE', 'GOODWILL', "
+            "'BAD_DEBT_WRITEOFF', 'DUPLICATE_CHARGE', 'CONTRACT_ADJUSTMENT')",
+            name="ck_cm_reason_code",
+        ),
+        CheckConstraint("amount_nanos > 0", name="ck_cm_amount_pos"),
+        CheckConstraint("tax_adjustment_nanos >= 0", name="ck_cm_tax_adj_nonneg"),
+        Index("idx_credit_memos_org_created", "org_id", "created_at"),
     )
